@@ -302,7 +302,25 @@
         {% endfor %}
       </div>
     </div>
-    {% if row.system is defined %}
+    {% if row.compare is defined %}
+    {#- After the reveal, a number the system read: both answers, cell by cell, in words. -#}
+    <div class="pair-system">
+      <p class="pair-head">{{ w.ROW_COMPARE_HEAD }}</p>
+      <div class="compare" role="group" aria-label="{{ row.compare_label }}">
+        {% for c in row.compare %}
+        <div class="compare-cell{{ ' differs' if c.differs else '' }}" role="group" aria-labelledby="cmp-{{ row.anchor }}-{{ c.column }}">
+          <p class="compare-label" id="cmp-{{ row.anchor }}-{{ c.column }}">{{ c.label }}{% if c.differs %} <span class="differs-mark">{{ icon("attention") }}{{ w.CELL_DIFFERS }}</span>{% endif %}</p>
+          <dl class="compare-pair">
+            <div><dt>{{ w.ROW_YOURS }}</dt><dd>{{ c.mine }}</dd></div>
+            <div><dt>{{ w.ROW_SYSTEMS }}</dt><dd>{{ c.system }}</dd></div>
+          </dl>
+          {% if c.same_note %}<p class="note compare-same">{{ c.same_note }}</p>{% endif %}
+        </div>
+        {% endfor %}
+      </div>
+      {% if row.verdict %}{{ verdict(row.verdict) }}{% endif %}
+    </div>
+    {% elif row.system is defined %}
     <div class="pair-system">
       <p class="pair-head">The system's answer</p>
       <p class="system-answer">{{ row.system }}</p>

@@ -6,6 +6,7 @@ place on a database of invented bundles only."""
 from __future__ import annotations
 
 import importlib.util
+import re
 
 import hosted_pg
 import pytest
@@ -54,9 +55,13 @@ def test_seed_puts_the_named_reviewer_into_the_acceptance_state(seeding, store, 
     row = {r.alias: r for r in store.reviewers()}["ACCEPT-1"]
     assert not row.is_test and row.login_shown == seeding.LOGIN
     bundle, records = store.bundle_for(row), store.records_of(row)
-    assert [r["phase"] for r in records] == [A.INDEPENDENT, A.SYSTEM_SHOWN, A.AFTER_REVEAL,
-                                             A.APPROVAL]
-    assert records[-1]["decision"] == "RETURN" and records[-1]["notes"] == seeding.NOTE
+    returned = [r for r in records if r["item_id"] == "s01a"]
+    assert [r["phase"] for r in returned] == [A.INDEPENDENT, A.SYSTEM_SHOWN, A.AFTER_REVEAL,
+                                              A.APPROVAL]
+    assert returned[-1]["decision"] == "RETURN" and returned[-1]["notes"] == seeding.NOTE
+    # The futures month: the tester's own readings of m01a and m02a, nothing else.
+    assert [(r["item_id"], r["phase"]) for r in records if r["item_id"] != "s01a"] == [
+        ("m01a", A.INDEPENDENT), ("m02a", A.INDEPENDENT)]
     assert F.next_step(bundle, row.session(), records) == "s01a"
     dash = P.dashboard(bundle, row.session(), records)
     first = dash["sequences"][0]
@@ -124,3 +129,64 @@ def test_several_testers_are_seeded_on_one_preview(seeding, store, tmp_path):  #
         post = bundle.items[item]["post_ref"]
         assert bundle.items[item]["context_refs"] == list(
             seeding.POSTS[:seeding.POSTS.index(post)]), item
+
+
+def test_the_futures_month_cases_wait_for_the_tester_after_the_reveal(
+        seeding, store, dsn, tmp_path):  # noqa: F811
+    """The acceptance of the futures month after the reveal, on the site itself: m01a (Sequence
+    2) opens at the assessment with Number 1 pre-set to disagree on the futures month alone
+    (the tester's "The posts shown don't say" against the system's "Doesn't apply") and
+    Number 2 the same on both sides; m02a (Sequence 3) with Number 1 pre-set to agree beside
+    the sentence that the two count as the same, and Number 2 against no month from the
+    system; m03a (Sequence 4) is blind and shows nothing of the system's months."""
+    import html
+
+    from hosted_web_site import ORIGIN
+    from reviewer_web import app as web
+    from reviewer_web import forms as F
+    from reviewer_web import mail
+    from reviewer_web import progress as P
+    from reviewer_web import wording as W
+    from reviewer_web.store import Store
+
+    store.mark_preview()
+    found = seeding.seed(store, seeding.write(tmp_path / "a"), "ACCEPT-1")
+    assert (found["month"], found["blind"]) == (["m01a", "m02a"], "m03a")
+    row = {r.alias: r for r in store.reviewers()}["ACCEPT-1"]
+    bundle, records = store.bundle_for(row), store.records_of(row)
+    states = F.states(bundle, row.session(), records)
+    assert (states["m01a"], states["m02a"], states["m03a"]) == (
+        F.AFTER_REVEAL_DUE, F.AFTER_REVEAL_DUE, F.INDEPENDENT_DUE)
+    dash = P.dashboard(bundle, row.session(), records)
+    assert [s["id"] for s in dash["sequences"][:4]] == ["scs01", *seeding.MONTH_SEQUENCES]
+    outbox = mail.Outbox()
+    app = web.create_app(Store(dsn), outbox, {"SESSION_SECRET": "x" * 40, "SITE_ENV": "test",
+                                              "SIGN_IN_FLOOR_SECONDS": 0})
+    client = app.test_client()
+    head = {"Origin": ORIGIN, "Sec-Fetch-Site": "same-origin"}
+    client.post("/sign-in", data={"address": seeding.LOGIN}, base_url=ORIGIN, headers=head)
+    code = outbox.sent[-1][2].split("code is ")[1][:6]
+    client.post("/sign-in/verify", data={"address": seeding.LOGIN, "code": code},
+                base_url=ORIGIN, headers=head)
+
+    def page(item_id):
+        text = html.unescape(client.get(f"/form/{item_id}", base_url=ORIGIN).get_data(
+            as_text=True))
+        return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text))
+
+    one = page("m01a")
+    assert (f"Futures month {W.CELL_DIFFERS} {W.ROW_YOURS} {W.POSTS_SILENT} {W.ROW_SYSTEMS} "
+            f"{W.DOESNT_APPLY}") in one
+    assert W.verdict_preset_row(["contract_month"]) in one
+    assert (f"Futures month {W.ROW_YOURS} {W.POSTS_SILENT} {W.ROW_SYSTEMS} "
+            f"{W.POSTS_SILENT}") in one
+    two = page("m02a")
+    assert (f"Futures month {W.ROW_YOURS} {W.DOESNT_APPLY} {W.ROW_SYSTEMS} {W.POSTS_SILENT} "
+            f"{W.COUNTED_SAME_MONTH}") in two
+    assert (f"Futures month {W.ROW_YOURS} {W.DOESNT_APPLY} {W.ROW_SYSTEMS} "
+            f"{W.SYSTEM_NO_ANSWER} {W.COUNTED_SAME_EMPTY}") in two
+    assert W.CELL_DIFFERS not in two
+    blind = page("m03a")
+    assert W.SAVE["INDEPENDENT"] in blind
+    for word in (W.ROW_COMPARE_HEAD, W.DOESNT_APPLY, W.CELL_DIFFERS, "front) month"):
+        assert word not in blind.replace(W.OPTIONS["contract_month"]["FRONT"], ""), word
