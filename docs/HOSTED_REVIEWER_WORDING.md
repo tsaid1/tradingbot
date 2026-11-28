@@ -223,6 +223,7 @@ Under "Your answer and the system's", one line per cell, "Yours" beside "The sys
 | the mark of a cell a pre-set "No, my answer is right" comes from | Differs |
 | two answers counted as the same: the system's empty | These count as the same answer: the system gave none here, and yours gives none either. |
 | two answers counted as the same: the month | These count as the same answer: neither ties this number to a futures month. |
+| two answers counted as the same: a named month on both sides | These count as the same answer: both say the post names a month. The system doesn't record which month, so yours is not compared with it. |
 | two answers counted as the same: otherwise | These count as the same answer. |
 | the pre-set note of a number (`CORRECT`) | Pre-set to “No, my answer is right” because your answer differs from the system's in (the cells, in a sentence). Compare both with the post, and change this if the system is right. |
 

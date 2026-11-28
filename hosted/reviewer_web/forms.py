@@ -407,6 +407,8 @@ def row_comparison(completed: dict, sys_row: dict, pre: str) -> list[dict]:
                 "system": _cell_words(c, theirs, system=True), "same_note": ""}
         if cell["mine"] != cell["system"] and R.same(c, mine, theirs):
             cell["same_note"] = (W.COUNTED_SAME_EMPTY if theirs in ("", None) else
+                                 W.COUNTED_SAME_NAMED if c == "contract_month"
+                                 and mine == theirs == "NAMED" else
                                  W.COUNTED_SAME_MONTH if c == "contract_month" else
                                  W.COUNTED_SAME)
         out.append(cell)

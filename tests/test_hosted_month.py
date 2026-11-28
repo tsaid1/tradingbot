@@ -93,6 +93,10 @@ def test_an_empty_month_of_the_system_and_a_named_month_have_their_words():
     assert pre == "CONFIRM" and cells["contract_month"]["mine"] == \
         "Yes, a month the post names: Z6"
     assert cells["contract_month"]["system"] == "Yes, a month the post names"
+    # Two named months count as the same and look different (only the reviewer's shows the month
+    # as typed): the sentence says that, never that neither ties the number to a month.
+    assert cells["contract_month"]["same_note"] == W.COUNTED_SAME_NAMED
+    assert "both say the post names a month" in W.COUNTED_SAME_NAMED
     cells, pre = _cells(_row(month="NAMED", named="Z6"), _sys(month="FRONT"))
     assert pre == "CORRECT" and cells["contract_month"]["differs"]
     assert cells["contract_month"]["system"] == "Yes, the nearest (front) month"
@@ -131,6 +135,17 @@ def test_the_note_names_a_cell_exactly_when_the_rule_presets_a_disagreement():
                 assert c["same_note"], (completed, sys_row, c)
             if c["same_note"]:
                 assert R.same(c["column"], completed[c["column"]], sys_row[c["column"]])
+            # Each sentence is true of the two answers it stands under: "neither ties this number
+            # to a futures month" only where neither side holds a month; "the system gave none"
+            # only where its cell is empty; "both say the post names a month" only for two NAMED.
+            mine_v, theirs_v = completed[c["column"]], sys_row[c["column"]]
+            if c["same_note"] == W.COUNTED_SAME_MONTH:
+                assert c["column"] == "contract_month"
+                assert not {mine_v, theirs_v} & {"FRONT", "NEXT", "NAMED"}, (completed, sys_row)
+            if c["same_note"] == W.COUNTED_SAME_EMPTY:
+                assert theirs_v == "" and mine_v not in ("FRONT", "NEXT", "NAMED")
+            if c["same_note"] == W.COUNTED_SAME_NAMED:
+                assert mine_v == theirs_v == "NAMED"
 
 
 def test_two_answers_that_read_the_same_are_never_preset_to_disagree():

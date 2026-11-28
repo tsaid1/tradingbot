@@ -442,6 +442,10 @@ CELL_DIFFERS = "Differs"  # the text mark of a cell the pre-set judgment comes f
 # Two different-looking answers the comparison counts as the same (the rubric's ``same``).
 COUNTED_SAME_MONTH = ("These count as the same answer: neither ties this number to a futures "
                       "month.")
+# Both say the post names a month: the system's level holds no month name, so the two always look
+# different (only the reviewer's shows the month as typed) and the typed month is not compared.
+COUNTED_SAME_NAMED = ("These count as the same answer: both say the post names a month. The system "
+                      "doesn't record which month, so yours is not compared with it.")
 COUNTED_SAME_EMPTY = ("These count as the same answer: the system gave none here, and yours "
                       "gives none either.")
 COUNTED_SAME = "These count as the same answer."
@@ -872,6 +876,8 @@ def wording_table_markdown() -> str:
                f"{CELL_DIFFERS} |"),
               f"| two answers counted as the same: the system's empty | {cell(COUNTED_SAME_EMPTY)} |",
               f"| two answers counted as the same: the month | {cell(COUNTED_SAME_MONTH)} |",
+              (f"| two answers counted as the same: a named month on both sides | "
+               f"{cell(COUNTED_SAME_NAMED)} |"),
               f"| two answers counted as the same: otherwise | {cell(COUNTED_SAME)} |",
               (f"| the pre-set note of a number (`CORRECT`) | "
                f"{cell(VERDICT_PRESET_ROW.format(cells='(the cells, in a sentence)'))} |")]
