@@ -1763,6 +1763,7 @@ def test_the_site_s_role_covers_every_write_of_the_sign_in_the_save_and_the_send
     reveal, by a reviewer and by a test identity; the cookie's renewal, the end of a session,
     sign-out; an invitation that fails and is sent at the next call."""
     import logging
+    from datetime import UTC, datetime
 
     import psycopg
     from hosted_web_site import FIRST, ORIGIN, SECOND, Site, scenario_reading
@@ -1772,6 +1773,10 @@ def test_the_site_s_role_covers_every_write_of_the_sign_in_the_save_and_the_send
 
     caplog.set_level(logging.DEBUG)
     site = Site(tmp_path / "site", store, dsn)  # the invented bundle and its two reviewers
+    # The operator's commands read the real clock (``status`` shows a lock that is in force
+    # NOW), so the site of this test runs on the real clock too: on the fixed date of the other
+    # tests its lock was a day old, and not shown, on every later day (seen 2026-11-28).
+    site.clock.now = datetime.now(UTC)
     store.upsert_reviewer("TEST-1", TESTER, name="Test Identity", scope_sequences=40,
                           is_test=True)
     role, address = f"site_{conninfo_to_dict(dsn)['dbname']}", tmp_path / "keys" / "site-address"
