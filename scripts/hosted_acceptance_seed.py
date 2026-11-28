@@ -15,7 +15,10 @@ that is not demonstration data: NOT_A_DEMO_DATABASE), writes the invented review
 reviewer row, not a test identity: a return reaches a reviewer only), records an empty local log
 as imported when no log is, and stores for that reviewer: the independent reading of s01's
 form s01a, the reveal, the reading after it (both mapping questions answered), and the
-approver's RETURN of that reading with an invented note, in the shape ``push-returns`` stores. The tester then works
+approver's RETURN of that reading with an invented note, in the shape ``push-returns`` stores. For
+the futures month after the reveal (``MONTH_POSTS``: three invented posts m01, m02, m03, the
+dashboard's Sequences 2 to 4) it stores the tester's independent readings of m01a and m02a, so
+both open at the assessment; m03a stays unread (blind). The tester then works
 through the rest with the interface alone. The development server does the same with
 ``scripts/hosted_dev_server.py --acceptance ACCEPT-1``. Prints ids and counts only.
 """
@@ -40,6 +43,93 @@ CHART = "chart-s01.png"
 RETURNED = "s01a"  # the form of s01: the tester's reading that the approver returned
 NOTE = "Please look again at the stop: is 69.50 the stop of this trade?"
 LOGIN = "acceptance.tester@example.invalid"
+
+# The futures month after the reveal: three invented posts, each an idea of its own, right
+# after the acceptance sequence in review order (the dashboard's Sequences 2, 3 and 4). The
+# tester's own independent readings of m01 and m02 are stored, so both open at the assessment
+# after the reveal; m03 is left for the tester, blind.
+#   m01 (Sequence 2): a futures series, the month not stated. Number 1 (71.40): the tester's
+#       "The posts shown don't say" against the system's "Doesn't apply": pre-set to disagree,
+#       the note names the futures month. Number 2 (70.20): both "The posts shown don't say".
+#   m02 (Sequence 3): spot gold, the month doesn't apply to the tester. Number 1 (2,410): the
+#       system's "The posts shown don't say": pre-set to agree, with the sentence that the two
+#       count as the same. Number 2 (2,385): the system gave no month at all.
+#   m03 (Sequence 4): not read by the tester; the system's months NOT_APPLICABLE, NOT_STATED,
+#       FRONT, none of which the independent form may show.
+MONTH_SEQUENCES = ("scm01", "scm02", "scm03")
+MONTH_POSTS = {
+    "m01": ("2026-03-04T09:00:00+00:00", "Long crude oil futures at 71.40 on a limit. Stop 70.20."),
+    "m02": ("2026-03-04T09:20:00+00:00", "Buying spot gold around 2,410 now. Stop 2,385."),
+    "m03": ("2026-03-04T09:40:00+00:00",
+            "Long natural gas futures at 3.42 on a limit, stop 3.31, first target 3.70."),
+}
+MONTH_READ = ("m01a", "m02a")  # the tester's independent readings, stored by the seed
+MONTH_BLIND = "m03a"
+
+
+def _month_forms() -> dict:
+    """The tester's invented independent readings of m01a and m02a (``adjudication_scenarios``'
+    shape), and the system's invented reading of each month form: (answers, rows, ai levels)."""
+    from tradingbot.runtime import adjudication_scenarios as SC
+
+    NS, NA = SC.NS, SC.NA
+    crude = SC.act(timing="CURRENT", action="OPEN", family="CRUDE",
+                   instrument_as_read="crude oil futures", quoted_series="FUTURES",
+                   traded_instrument="FUTURES", side="LONG", position_state="FLAT",
+                   effect="OPENS", entry_price="71.4", entry_role="INTENDED_ENTRY",
+                   entry_exactness="EXACT", stop_price="70.2", targets=NS)
+    gold = SC.act(timing="CURRENT", action="OPEN", family="GOLD", instrument_as_read="spot gold",
+                  quoted_series="SPOT_OR_INDEX", traded_instrument="CFD_OR_SPOT", side="LONG",
+                  position_state="FLAT", effect="OPENS", entry_price="2410",
+                  entry_role="CURRENT_MARKET", entry_exactness="APPROXIMATE", stop_price="2385",
+                  targets=NS)
+    gas = SC.act(timing="CURRENT", action="OPEN", family="NATGAS",
+                 instrument_as_read="natural gas futures", quoted_series="FUTURES",
+                 traded_instrument="FUTURES", side="LONG", position_state="FLAT", effect="OPENS",
+                 entry_price="3.42", entry_role="INTENDED_ENTRY", entry_exactness="EXACT",
+                 stop_price="3.31", targets="3.7")
+    return {
+        "m01a": SC.form(crude, rows=[SC.R("INTENDED_ENTRY", "EXACT", NS),
+                                     SC.R("STOP", "EXACT", NS)])
+        | {"levels": [("INTENDED_ENTRY", "EXACT", NA), ("STOP", "EXACT", NS)]},
+        "m02a": SC.form(gold, rows=[SC.R("CURRENT_MARKET", "APPROXIMATE"), SC.R("STOP")])
+        | {"levels": [("CURRENT_MARKET", "APPROXIMATE", NS), ("STOP", "EXACT", None)]},
+        "m03a": SC.form(gas, rows=[SC.R("INTENDED_ENTRY", "EXACT", NS), SC.R("STOP", "EXACT", NS),
+                                   SC.R("TARGET", "EXACT", NS)])
+        | {"levels": [("INTENDED_ENTRY", "EXACT", NA), ("STOP", "EXACT", NS),
+                      ("TARGET", "EXACT", "FRONT")]},
+    }
+
+
+def _add_month_posts(items: list, posts: list, sequences: list, demo) -> None:
+    """The three month posts, their forms and their sequences (each an idea of its own), right
+    after the acceptance sequence. The system's reading of each agrees with the tester's but
+    for the levels' months."""
+    for (ref, (at, text)), sid in zip(MONTH_POSTS.items(), MONTH_SEQUENCES, strict=True):
+        f = _month_forms()[f"{ref}a"]
+        numbers = demo._numbers(text)
+        a = f["answers"]
+        posts.append({"post_ref": ref, "published_at": at, "text": text, "media": [],
+                      "revision": 0, "reply_to": None, "quotes": None, "numbers": numbers})
+        sequences.append({"sequence_id": sid, "set": "DESIGN", "post_refs": [ref],
+                          "review_order": 0})
+        levels = [demo.lv(k, numbers[k]["token"].replace(",", ""), role, exactness, month)
+                  for k, (role, exactness, month) in enumerate(f["levels"])]
+        items.append({
+            "item_id": f"{ref}a", "kind": "INSTRUCTION", "sequence_id": sid, "set": "DESIGN",
+            "post_ref": ref, "slot": 0, "order_in_sequence": 1, "context_refs": [],
+            "ai": demo._ai(action="OPEN", family=a["family"],
+                           instrument_as_read=a["instrument_as_read"], side="LONG",
+                           effect="OPENS", entry={"price": a["entry_price"],
+                                                  "role": a["entry_role"],
+                                                  "exactness": a["entry_exactness"]},
+                           stop={"price": a["stop_price"]},
+                           targets=[{"price": t} for t in a["targets"].split(",")
+                                    if t != "NOT_STATED"],
+                           levels=levels),
+            "holds": {"SHIPPED": {"status": "NOT_DECIDED", "reasons": []}},
+            "mapping": {"reference_series": a["family"], "proposed_execution_instrument": "FUT",
+                        "basis_treatment": "DIRECT", "approved": False}})
 
 
 def _module(name: str, path: Path):
@@ -84,8 +174,10 @@ def write(directory: Path) -> Path:
         if seq["sequence_id"] == SEQUENCE:
             seq["post_refs"] = list(POSTS)
         kept.append(seq)
+    month: list = []
+    _add_month_posts(items, posts, month, demo)
     first = next(s for s in kept if s["sequence_id"] == SEQUENCE)
-    kept = [first] + [s for s in kept if s is not first]
+    kept = [first] + month + [s for s in kept if s is not first]
     for order, seq in enumerate(kept, 1):
         seq["review_order"] = order
     for item in items:  # an idea that named a merged sequence names the one it joined
@@ -99,6 +191,8 @@ def write(directory: Path) -> Path:
     os.chmod(root / "media" / CHART, 0o600)
     put("items.jsonl", items), put("posts.jsonl", posts), put("sequences.jsonl", kept)
     manifest = json.loads((root / "manifest.json").read_text())
+    manifest["counts"].update(sequences=len(kept), posts=len(posts), items={
+        k: sum(i["kind"] == k for i in items) for k in ("INSTRUCTION", "LABEL_ONLY")})
     manifest["bundle_id"] = A.bundle_digest(root)
     (root / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
     A.load_bundle(root, A.FULL)  # the loader's own checks
@@ -112,8 +206,9 @@ def _reading(bundle, item_id: str, *, after: bool):
     from tradingbot.runtime import adjudication_rubric as R
     from tradingbot.runtime import adjudication_scenarios as SC
 
-    form = next(sc["forms"][k] for sc in SC.SCENARIOS for k in range(len(sc["forms"]))
-                if SC.item_id(sc, k) == item_id)
+    form = _month_forms().get(item_id) or next(
+        sc["forms"][k] for sc in SC.SCENARIOS for k in range(len(sc["forms"]))
+        if SC.item_id(sc, k) == item_id)
     item, reading = bundle.items[item_id], dict(form["answers"])
     if form["kind"] == "INSTRUCTION":
         reading[A.LEVELS] = [{"row": key, **row} for (key, _), row in zip(
@@ -210,9 +305,11 @@ def seed(admin, base: Path, alias: str, login: str | None = None) -> dict:
                 "bundle_id": bundle.bundle_id, "item_id": RETURNED, "notes": NOTE}
     record = tool.return_record(approval, "0" * 64, reviewed)
     admin.insert_events([EventLine(row.id, "RETURN", encode_line(record))])
+    for item_id in MONTH_READ:  # the futures month: the tester's own readings, before the reveal
+        _save(admin, row, item_id, after=False)
     return {"alias": alias, "bundle": bundle.bundle_id, "sequence": SEQUENCE,
             "forms": [i for i, x in bundle.items.items() if x["sequence_id"] == SEQUENCE],
-            "returned": RETURNED}
+            "returned": RETURNED, "month": list(MONTH_READ), "blind": MONTH_BLIND}
 
 
 def main(argv=None) -> int:
@@ -243,7 +340,8 @@ def main(argv=None) -> int:
         print(f"refused: {exc.code}", file=sys.stderr)
         return 2
     print(f"{found['alias']}: bundle {found['bundle'][:12]} (demonstration data); sequence "
-          f"{found['sequence']}: forms {', '.join(found['forms'])}; returned: {found['returned']}")
+          f"{found['sequence']}: forms {', '.join(found['forms'])}; returned: {found['returned']}; "
+          f"month: {', '.join(found['month'])} (read), {found['blind']} (blind)")
     return 0
 
 
