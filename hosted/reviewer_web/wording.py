@@ -425,6 +425,41 @@ VERDICT_PRESETS = {
 VERDICT_PRESET_EMPTY = ("Pre-set to “Yes, the system is right”: the system read nothing here, "
                         "which counts as the same as your “{mine}”. You can change it.")
 SYSTEM_NOTHING = "The system read nothing here"
+
+# After the reveal, each number the system read: the two answers side by side, cell by cell
+# (what the number is, how exactly it is given, its futures month), each in words, never blank.
+ROW_COMPARE_HEAD = "Your answer and the system's"
+ROW_YOURS = "Yours"
+ROW_SYSTEMS = "The system's"
+ROW_CELLS = {"role": "What the number is", "exactness": "How exactly it is given",
+             "contract_month": "Futures month"}
+# The same cells inside a sentence ("... differs from the system's in the futures month").
+ROW_CELL_NAMES = {"role": "what the number is", "exactness": "how exactly it is given",
+                  "contract_month": "the futures month"}
+DOESNT_APPLY = "Doesn't apply"  # the owner's words for a cell that is not asked (NOT_APPLICABLE)
+SYSTEM_NO_ANSWER = "No answer from the system"  # an empty cell of a level the system read
+CELL_DIFFERS = "Differs"  # the text mark of a cell the pre-set judgment comes from
+# Two different-looking answers the comparison counts as the same (the rubric's ``same``).
+COUNTED_SAME_MONTH = ("These count as the same answer: neither ties this number to a futures "
+                      "month.")
+COUNTED_SAME_EMPTY = ("These count as the same answer: the system gave none here, and yours "
+                      "gives none either.")
+COUNTED_SAME = "These count as the same answer."
+VERDICT_PRESET_ROW = ("Pre-set to “No, my answer is right” because your answer differs from the "
+                      "system's in {cells}. Compare both with the post, and change this if the "
+                      "system is right.")
+
+
+def listed(parts) -> str:
+    """"a", "a and b", "a, b and c"."""
+    parts = list(parts)
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def verdict_preset_row(cells) -> str:
+    """The pre-set note of a number whose judgment starts at "No, my answer is right", naming
+    the cells (of ``ROW_CELLS``) the two answers differ in."""
+    return VERDICT_PRESET_ROW.format(cells=listed(ROW_CELL_NAMES[c] for c in cells))
 ASSESSMENT_RETURNED = "Your assessment of {hhmm} UTC was returned for changes"
 
 # The idea choices: the reviewer's own sequences by their dashboard number.
@@ -820,6 +855,26 @@ def wording_table_markdown() -> str:
     lines += [f"| {VERDICTS[c]} | `{c}` | {cell(R.VERDICT_TEXT[c])} |" for c in R.VERDICTS]
     lines += [(f"| {VERDICT_FIXED} | `{R.NOT_APPLICABLE}` | NOT_APPLICABLE (does not apply to your "
               "reading) |")]
+    lines += ["", "### Each number the system read (after the reveal)", "",
+              (f"Under \"{ROW_COMPARE_HEAD}\", one line per cell, \"{ROW_YOURS}\" beside "
+               f"\"{ROW_SYSTEMS}\"; the reviewer's answer is that of the completed row, the one "
+               "the comparison uses. Display only: nothing here is posted or stored."), "",
+              "| Cell | Label as shown | In a sentence |", "|---|---|---|"]
+    lines += [f"| `{c}` | {ROW_CELLS[c]} | {ROW_CELL_NAMES[c]} |" for c in ROW_CELLS]
+    lines += ["", "| Value | As shown |", "|---|---|",
+              f"| `{R.NOT_APPLICABLE}` (either side) | {DOESNT_APPLY} |",
+              f"| `{R.NOT_STATED}` (the month, either side) | {POSTS_SILENT} |",
+              (f"| `NAMED` with a typed month (the reviewer's) | "
+               f"{OPTIONS['contract_month']['NAMED']}: the month as typed |"),
+              f"| empty (the system's) | {SYSTEM_NO_ANSWER} |",
+              f"| empty (the reviewer's) | {NOT_ANSWERED} |",
+              (f"| the mark of a cell a pre-set \"{VERDICTS['CORRECT']}\" comes from | "
+               f"{CELL_DIFFERS} |"),
+              f"| two answers counted as the same: the system's empty | {cell(COUNTED_SAME_EMPTY)} |",
+              f"| two answers counted as the same: the month | {cell(COUNTED_SAME_MONTH)} |",
+              f"| two answers counted as the same: otherwise | {cell(COUNTED_SAME)} |",
+              (f"| the pre-set note of a number (`CORRECT`) | "
+               f"{cell(VERDICT_PRESET_ROW.format(cells='(the cells, in a sentence)'))} |")]
     lines += ["", "## Sections", "", "| Group | Title as shown | The title before |", "|---|---|---|"]
     lines += [f"| {g} | {SECTIONS[g]} | {cell(t)} |" for g, t in R.GROUPS]
     lines += ["", "## What blocks a submission", "", "| Code | Message as shown | The message before |",

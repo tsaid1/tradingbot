@@ -53,6 +53,21 @@ shown with it, oldest first), 2. your reading, 3. the system's reading.
    comparison and editable. Change your own answer only for evidence you missed. Flags, confidence
    and notes are given anew at every save. Then "Save reading after reveal".
 
+**Each number after the reveal.** For a number the system read a level for, "Your answer and
+the system's" shows both answers cell by cell, side by side (also on a phone): what the number
+is, how exactly it is given, and the futures month. Each is in words and never blank: a cell not
+asked of you (or `NOT_APPLICABLE` from the system) is "Doesn't apply", `NOT_STATED` is "The posts
+shown don't say", a named month shows the month you typed, an empty cell of the system's level is
+"No answer from the system". The reviewer's side is the completed row the rule compares. When the
+judgment is pre-set to "No, my answer is right", its note names the cells it comes from
+(`forms.row_differs`: the cells `c` with `not R.same(c, ...)` over the same two rows
+`R.prefill_row_verdict` receives) and those cells carry the words "Differs". Two answers that
+look different but that `R.same` counts as the same (your "Doesn't apply" against the system's
+"The posts shown don't say"; an empty system cell) carry one sentence saying so. Display only:
+built inside the revealed branch, it changes nothing that is posted, pre-set, stored or scored,
+and the blind form stays the same bytes whatever the system read. A number the system typed no
+level for still says "The system didn't read this number" and carries no judgment.
+
 **The two questions after the reveal.** They stand in two blocks of their own, each showing what
 the system proposes with your answer beside it (below it on a phone):
 

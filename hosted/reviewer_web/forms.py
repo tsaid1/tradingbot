@@ -370,6 +370,49 @@ def _row_words(row: dict) -> str:
                       if row.get(c) not in (None, "", R.NOT_APPLICABLE)) or W.NOT_ANSWERED
 
 
+def _cell_words(c: str, value, named: str = "", *, system: bool) -> str:
+    """One cell of a price row in words, never blank: a cell that is not asked "Doesn't apply";
+    the month "The posts shown don't say"; a named month with the month as typed; an empty cell
+    of the system's level "No answer from the system", of the reviewer's row "I haven't
+    answered yet"."""
+    value = "" if value is None else str(value)
+    if value == R.NOT_APPLICABLE:
+        return W.DOESNT_APPLY
+    if value == "":
+        return W.SYSTEM_NO_ANSWER if system else W.NOT_ANSWERED
+    words = W.option(c, value)
+    return f"{words}: {named}" if c == "contract_month" and value == "NAMED" and named else words
+
+
+def row_differs(completed: dict, sys_row: dict) -> list[str]:
+    """The cells of ``A.LEVEL_KEYS`` in which the reviewer's completed row and the system's
+    level differ, by the rubric's own comparison (``R.same``): the cells a pre-set "No, my
+    answer is right" (``R.prefill_row_verdict``) comes from."""
+    return [c for c in A.LEVEL_KEYS
+            if not R.same(c, completed.get(c, ""), sys_row.get(c, ""))]
+
+
+def row_comparison(completed: dict, sys_row: dict, pre: str) -> list[dict]:
+    """After the reveal, a number the system read: per cell of ``A.LEVEL_KEYS`` the reviewer's
+    answer (of the completed row: what the rule compares) beside the system's, in words. A cell
+    the pre-set judgment comes from is marked (``differs``: only when the pre-set is "No, my
+    answer is right"); two answers that look different but count as the same carry a sentence
+    that says so. Display only: built from the two rows, it changes neither."""
+    responsible = row_differs(completed, sys_row) if pre == "CORRECT" else []
+    out = []
+    for c in A.LEVEL_KEYS:
+        mine, theirs = completed.get(c, ""), sys_row.get(c, "")
+        cell = {"column": c, "label": W.ROW_CELLS[c], "differs": c in responsible,
+                "mine": _cell_words(c, mine, completed.get("month_named", ""), system=False),
+                "system": _cell_words(c, theirs, system=True), "same_note": ""}
+        if cell["mine"] != cell["system"] and R.same(c, mine, theirs):
+            cell["same_note"] = (W.COUNTED_SAME_EMPTY if theirs in ("", None) else
+                                 W.COUNTED_SAME_MONTH if c == "contract_month" else
+                                 W.COUNTED_SAME)
+        out.append(cell)
+    return out
+
+
 def system_block(bundle: A.Bundle, item: dict) -> dict:
     """Area 3, the system's reading (``_system``). Built only after the markers are stored.
     ``fields``: (question, answer in words); the codes as the system wrote them stay in
@@ -633,16 +676,20 @@ def build(bundle: A.Bundle, item: dict, records: list[dict], session: A.Session,
     anchors: dict[str, str] = {}  # field or row key -> the id of the element showing it
     order: list[tuple[str, bool]] = []  # (anchor, answered) of every asked control, in page order
 
-    def verdict(name: str, tag: str, pre: str, nothing: str = "") -> dict:
+    def verdict(name: str, tag: str, pre: str, nothing: str = "", cells=()) -> dict:
         """A judgment of the system's answer, pre-set by the rubric's rule; a pre-set one says
-        why. ``nothing``: the reviewer's own answer in words when the system read nothing."""
+        why. ``nothing``: the reviewer's own answer in words when the system read nothing.
+        ``cells``: of a price row pre-set to CORRECT, the cells the two answers differ in (the
+        note names them; display only)."""
         chosen = given.get(f"v.{name}") if given.get(f"vt.{name}") == tag else None
         # Still the pre-set one when the page sent back the judgment it was given (ui.vp.*:
         # the interface's own note of it, never stored).
         mine = chosen in A.VERDICTS and not (chosen == pre == given.get(f"ui.vp.{name}"))
         chosen = chosen if chosen in A.VERDICTS else pre
         why = "" if mine else (W.VERDICT_PRESET_EMPTY.format(mine=nothing)
-                               if nothing and pre == "CONFIRM" else W.VERDICT_PRESETS.get(pre, ""))
+                               if nothing and pre == "CONFIRM" else
+                               W.verdict_preset_row(cells) if cells and pre == "CORRECT" else
+                               W.VERDICT_PRESETS.get(pre, ""))
         return {"name": f"v.{name}", "tag_name": f"vt.{name}", "tag": tag, "chosen": chosen,
                 "preset": why, "pre": pre if not mine else "", "pre_name": f"ui.vp.{name}",
                 "options": [(c, W.VERDICTS[c], c == chosen) for c in A.VERDICTS]}
@@ -807,8 +854,14 @@ def build(bundle: A.Bundle, item: dict, records: list[dict], session: A.Session,
                 shown["system"], row_verdicts[key] = NOT_READ_TEXT, A.NOT_READ
                 continue
             shown["system"] = _row_words(sr)
+            pre = R.prefill_row_verdict(completed, sr)
+            # Display only: the two answers side by side, and the cells a pre-set "No, my
+            # answer is right" comes from (the judgment and its inputs are the rule's, as before).
+            shown["compare"] = row_comparison(completed, sr, pre)
+            shown["compare_label"] = f"Number {n} ({shown['label']}): {W.ROW_COMPARE_HEAD}"
             shown["verdict"] = verdict(f"row.{key}", _tag("|".join(row[c] for c in R.ROW_KEYS)),
-                                       R.prefill_row_verdict(completed, sr))
+                                       pre, cells=[c["column"] for c in shown["compare"]
+                                                   if c["differs"]])
             row_verdicts[key] = shown["verdict"]["chosen"]
         if revealed:
             verdicts[A.LEVELS] = row_verdicts

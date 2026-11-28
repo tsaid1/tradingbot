@@ -203,6 +203,29 @@ Question: "Is the system's answer right?" (before: "verdict on the system's <fie
 | Unsure | `UNSURE` | UNSURE |
 | No judgment needed: this question doesn't apply to your reading. | `NOT_APPLICABLE` | NOT_APPLICABLE (does not apply to your reading) |
 
+### Each number the system read (after the reveal)
+
+Under "Your answer and the system's", one line per cell, "Yours" beside "The system's"; the reviewer's answer is that of the completed row, the one the comparison uses. Display only: nothing here is posted or stored.
+
+| Cell | Label as shown | In a sentence |
+|---|---|---|
+| `role` | What the number is | what the number is |
+| `exactness` | How exactly it is given | how exactly it is given |
+| `contract_month` | Futures month | the futures month |
+
+| Value | As shown |
+|---|---|
+| `NOT_APPLICABLE` (either side) | Doesn't apply |
+| `NOT_STATED` (the month, either side) | The posts shown don't say |
+| `NAMED` with a typed month (the reviewer's) | Yes, a month the post names: the month as typed |
+| empty (the system's) | No answer from the system |
+| empty (the reviewer's) | I haven't answered yet |
+| the mark of a cell a pre-set "No, my answer is right" comes from | Differs |
+| two answers counted as the same: the system's empty | These count as the same answer: the system gave none here, and yours gives none either. |
+| two answers counted as the same: the month | These count as the same answer: neither ties this number to a futures month. |
+| two answers counted as the same: otherwise | These count as the same answer. |
+| the pre-set note of a number (`CORRECT`) | Pre-set to “No, my answer is right” because your answer differs from the system's in (the cells, in a sentence). Compare both with the post, and change this if the system is right. |
+
 ## Sections
 
 | Group | Title as shown | The title before |

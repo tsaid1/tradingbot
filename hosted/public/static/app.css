@@ -472,6 +472,25 @@ select, input[type="text"] { border-color: var(--line-strong); }
 .cell label, .cell-label { font-size: 0.86rem; font-weight: 600; color: var(--text-quiet); }
 .cell select, .cell input[type="text"] { max-width: none; }
 .cell .note { margin: 0; }
+/* After the reveal, a number the system read: both answers cell by cell, side by side (also at
+   phone width); a cell the pre-set disagreement comes from carries the words "Differs". */
+.compare { display: grid; margin: 0 0 var(--space-3); min-width: 0; }
+.compare-cell { padding: var(--space-2) 0; border-bottom: 1px solid var(--line); min-width: 0; }
+.compare-cell:first-child { padding-top: 0; }
+.compare-cell:last-child { border-bottom: 0; }
+.compare-cell.differs { border-left: 3px solid var(--attention); padding-left: var(--space-2);
+  padding-top: var(--space-2); }
+.compare-label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2);
+  margin: 0 0 var(--space-1); font-size: 0.86rem; font-weight: 600; color: var(--text-quiet); }
+.differs-mark { display: inline-flex; align-items: center; gap: 0.3em; padding: 0 0.5rem;
+  border-radius: 999px; border: 1px solid var(--attention); background: var(--attention-surface);
+  color: var(--attention); font-size: 0.8rem; font-weight: 700; line-height: 1.5; }
+.compare-pair { margin: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-1) var(--space-3); }
+.compare-pair > div { min-width: 0; }
+.compare-pair dt { font-size: 0.8rem; color: var(--text-quiet); }
+.compare-pair dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.compare-same { margin: var(--space-1) 0 0; font-size: 0.9rem; }
 
 /* What still stands before a submission, and the refused submission. */
 .problems { margin: 0 0 var(--space-4); }
