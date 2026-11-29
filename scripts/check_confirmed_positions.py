@@ -8,8 +8,8 @@ migrated), and prints, per asset and side, the lots the bot still holds (ledger 
 of ideas whose close the publisher stated: idea ids and counts only, never post text.
 
 Exit code 0: no asset and side has two or more such lots. Exit code 1: at least one has (with the switch
-on, every later opening there is held and every exit or stop change there is held with
-MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS until a person resolves the lots: docs/RUNTIME.md,
+on, every exit or stop change there is held with MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS, and
+for a stock or ETF every later opening too, until a person resolves the lots: docs/RUNTIME.md,
 "Confirmed positions"). Exit code 2: a database is missing or unreadable.
 """
 

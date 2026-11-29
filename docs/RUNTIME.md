@@ -136,10 +136,12 @@ existing `IDEA_CONTRACT_MISMATCH` check.
 `SOURCE_AMBIGUITIES`, `CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA`; the old lot stays in the ledger and at
 the broker with its own stop. With TWO OR MORE bot-held lots of stated-closed ideas on one asset and
 side, every exit and stop change there is held with `SOURCE_AMBIGUITIES`,
-`MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS`, and every opening there is held with
-`CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA` and the same code. Nothing on that asset and side is followed
-again until a person resolves the lots at the broker and in the ledger; the old lots keep their old
-stops. This state arises from history built with the key off (a reopening that stacked on a lot whose
+`MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS`, and, for a stock or ETF, every opening there is
+held with `CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA` and the same code (in a month- or strike-selected
+family the reopening rule does not apply: an opening there is decided as without the key, and only the
+exits and stop changes are held). Nothing the bot holds on that asset and side is reachable again until a
+person resolves the lots at the broker and in the ledger; the old lots keep their old stops. This state
+arises from history built with the key off (a reopening that stacked on a lot whose
 close was not carried out, then a second close not carried out).
 
 **Before turning the key on**, with the service stopped, run the read-only check on the state
