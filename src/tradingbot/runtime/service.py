@@ -119,7 +119,12 @@ from tradingbot.runtime.vocab_review import (
     review_record,
 )
 from tradingbot.source_events import SourcePost
-from tradingbot.tkl_interpreter import LexiconExtension, TklInterpreter, group_linked_actions
+from tradingbot.tkl_interpreter import (
+    ConfirmedIdea,
+    LexiconExtension,
+    TklInterpreter,
+    group_linked_actions,
+)
 from tradingbot.validator import in_roll_window
 
 # Outcomes that mean "this signal was not traded as instructed": each becomes an exception record.
@@ -395,7 +400,10 @@ class RuntimeService:
             if config.interpreter.lexicon_path is not None:
                 lexicon, self.mapping.anchor_lexicon = load_lexicons(
                     config.interpreter.lexicon_path, allow_candidate=allow_candidate_lexicon)
-            self.interpreter = TklInterpreter(context=self.store.load_context(), lexicon=lexicon)
+            self.interpreter = TklInterpreter(
+                context=self.store.load_context(), lexicon=lexicon,
+                confirmed_positions=(self._confirmed_positions
+                                     if config.interpreter.follow_confirmed_positions else None))
         except BaseException:
             self.coordinator.close()
             raise
@@ -1095,6 +1103,12 @@ class RuntimeService:
                                 f"{N.REVIEW_LOG_WRITE_FAILED} ({type(exc).__name__})", at)
             return
         self.alerter.sweep("REVIEW_LOG:", set(), at)
+
+    def _confirmed_positions(self) -> dict[str, ConfirmedIdea]:
+        """[interpreter] follow_confirmed_positions: the execution ledger as the interpreter may see it
+        (read-only; the quantity moves only on broker fills)."""
+        return {p.idea_id: ConfirmedIdea(side=p.position_side, quantity=p.quantity, status=p.status)
+                for p in self.coordinator.ledger()}
 
     def _held_contracts(self) -> dict[str, ContractRef]:
         """Each open follower idea's contract: a follow-up acts on its own idea's contract."""

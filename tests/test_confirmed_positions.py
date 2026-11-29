@@ -1,0 +1,347 @@
+"""[interpreter] follow_confirmed_positions (default off): the publisher's stated book as read (P)
+and the bot's confirmed position (F, the execution ledger) are kept apart; a later exit or stop change
+on an asset where the publisher's book has no open idea reaches the one idea the publisher stated
+closed while the bot still holds its shares, and the gateway decides it with every usual check.
+
+Invented text and prices only; every service test runs the real mock path (RuntimeService.run_once,
+SimBroker, temporary files) through tests/confirmed_position_harness.py.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from confirmed_position_harness import OPENERS, SequenceRun, run_sequence
+
+from tradingbot.models import Action, PositionSide
+from tradingbot.runtime.config import InterpreterConfig, parse_config
+from tradingbot.runtime.store import _encode
+from tradingbot.source_events import Provenance, SourcePost
+from tradingbot.tkl_interpreter import (
+    ConfirmedIdea,
+    IdeaView,
+    MessageClass,
+    PointInTimeContext,
+    TklInterpreter,
+)
+
+REPO = Path(__file__).resolve().parents[1]
+IDENTITY = REPO / "fixtures" / "confirmed_positions" / "sequences_aa7a902.json"
+
+CLOSE = "$TLT: Closing our long here."
+RAISE = "$TLT: Raising our stop to $87.00."
+MIXED = "$TLT: We are not closing, raising our stop to $87.00."
+HALTED_CLOSE = {"text": CLOSE, "halt": True}
+REOPEN = "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00."
+ADD = "$TLT: Adding to our long at $88.50."
+HELD = "9000:a1"   # the opener's idea id: "<source_id>:<action_id>"
+
+
+def _statuses(step: dict) -> list[tuple[str, str]]:
+    return [(a["action"], a["status"]) for a in step["actions"]]
+
+
+def _reasons(step: dict) -> list[list[str]]:
+    return [a["reasons"] for a in step["actions"]]
+
+
+# ----------------------------------------------------------------------------- switch and plumbing
+
+def test_switch_defaults_off_and_refuses_a_non_boolean():
+    assert InterpreterConfig().follow_confirmed_positions is False
+    assert InterpreterConfig(follow_confirmed_positions=True).follow_confirmed_positions is True
+    with pytest.raises(ValueError):
+        InterpreterConfig(follow_confirmed_positions="perhaps")
+
+
+@pytest.mark.parametrize("follow", [None, False, True])
+def test_service_passes_a_ledger_reader_only_when_the_switch_is_on(tmp_path, follow):
+    run = SequenceRun(tmp_path, [OPENERS["long"]], follow=follow)
+    try:
+        reader = run.service.interpreter.confirmed_positions
+        if not follow:
+            assert reader is None
+        else:
+            assert reader() == {}
+            run.run_until(30)
+            assert reader() == {HELD: ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN")}
+    finally:
+        run.close()
+
+
+def test_config_file_key_parses(tmp_path):
+    raw = {"mode": "mock", "paths": {"state_dir": "s", "halt_file": "h", "mapping_file": "m"},
+           "source": {"kind": "replay", "file": "p"}, "interpreter": {"follow_confirmed_positions": True}}
+    from confirmed_position_harness import EXECUTION, POLICY, SERVICE
+    raw.update(service=dict(SERVICE), policy=dict(POLICY), execution=dict(EXECUTION))
+    assert parse_config(raw, base=tmp_path).interpreter.follow_confirmed_positions is True
+
+
+# ----------------------------------------------------------------------------- interpreter level
+
+T0 = datetime(2026, 3, 2, 15, 0, tzinfo=UTC)
+
+
+def _sp(text: str, minutes: int, pid: str = "p") -> SourcePost:
+    at = T0 + timedelta(minutes=minutes)
+    return SourcePost(source_id=pid, post_id=pid, revision=1, author_id="4242", verified_author=True, text=text,
+                      text_complete=True, published_at=at, received_at=at + timedelta(seconds=2),
+                      provenance=Provenance.SYNTHETIC)
+
+
+def _context(closed_minutes: int | None = 5, side: PositionSide = PositionSide.LONG) -> PointInTimeContext:
+    ctx = PointInTimeContext()
+    ctx.ideas["o:a1"] = IdeaView(idea_id="o:a1", source_id="o", asset="TLT", side=side, opened_at=T0,
+                                 closed_at=None if closed_minutes is None else T0 + timedelta(minutes=closed_minutes),
+                                 stop_price="86.00")
+    return ctx
+
+
+def _interp(ctx, held):
+    calls = []
+
+    def reader():
+        calls.append(1)
+        return dict(held)
+    return TklInterpreter(context=ctx, confirmed_positions=reader), calls
+
+
+LONG2 = {"o:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN")}
+
+
+@pytest.mark.parametrize("text, action", [(RAISE, Action.MODIFY), (CLOSE, Action.CLOSE),
+                                          ("$TLT: Selling half here.", Action.REDUCE),
+                                          ("$TLT: We closed our long at $88.50.", Action.CLOSE)])
+def test_r1_exit_or_stop_change_refers_to_the_bot_held_stated_closed_idea(text, action):
+    ctx = _context()
+    before = _encode(ctx)
+    interp, calls = _interp(ctx, LONG2)
+    out = interp.interpret(_sp(text, 10))
+    c, a = out.classifications[0], out.parsed.actions[0]
+    assert a.action == action and a.idea_reference == "o:a1" and a.ambiguities == []
+    assert a.reason.endswith("/confirmed_position")
+    assert c.idea_reference is None                 # the publisher's book: no open idea (P stays as read)
+    assert c.message_class in (MessageClass.MODIFY, MessageClass.CLOSE, MessageClass.REDUCE,
+                               MessageClass.EXIT_ANNOUNCEMENT)
+    assert calls == [1]                              # one ledger snapshot per post
+    assert _encode(ctx) == before                    # interpret never writes the context
+    assert interp.interpret(_sp(text, 10)) == out    # and is repeatable
+
+
+@pytest.mark.parametrize("held", [
+    {},                                                                                  # nothing held
+    {"o:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=0, status="CLOSED")},       # flat in the ledger
+    {"o:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=0, status="PENDING")},      # entry working, unfilled
+    {"o:a1": ConfirmedIdea(side=PositionSide.SHORT, quantity=2, status="OPEN")},        # another side
+])
+def test_r1_needs_a_confirmed_position_on_the_same_side(held):
+    interp, _ = _interp(_context(), held)
+    a = interp.interpret(_sp(CLOSE, 10)).parsed.actions[0]
+    assert a.idea_reference is None and a.ambiguities == ["NO_OPEN_IDEA_IN_CONTEXT"]
+
+
+def test_r1_wrong_side_instruction_stays_unresolved():
+    interp, _ = _interp(_context(), LONG2)
+    a = interp.interpret(_sp("$TLT: Covering our short here.", 10)).parsed.actions[0]
+    assert a.idea_reference is None and a.ambiguities == ["NO_OPEN_IDEA_IN_CONTEXT"]
+
+
+def test_r2_an_addition_never_resolves_to_a_stated_closed_idea():
+    interp, _ = _interp(_context(), LONG2)
+    a = interp.interpret(_sp(ADD, 10)).parsed.actions[0]
+    assert a.action == Action.ADD and a.idea_reference is None and a.ambiguities == ["NO_OPEN_IDEA_IN_CONTEXT"]
+
+
+def test_r1_point_in_time_a_close_stated_later_is_not_seen():
+    # The close was stated at minute 20; a post published at minute 10 still sees the idea open and
+    # refers to it the ordinary way (no confirmed-position marker).
+    interp, _ = _interp(_context(closed_minutes=20), LONG2)
+    out = interp.interpret(_sp(RAISE, 10))
+    assert out.classifications[0].idea_reference == "o:a1"
+    assert not out.parsed.actions[0].reason.endswith("/confirmed_position")
+
+
+def test_r1_recap_and_conditional_are_unchanged():
+    interp, _ = _interp(_context(), LONG2)
+    off = TklInterpreter(context=_context())
+    for text in ("Yesterday we closed our $TLT long at $88.50.", "If $TLT reaches $91.30 we will close the long."):
+        assert interp.interpret(_sp(text, 10)) == off.interpret(_sp(text, 10))
+
+
+def test_r1_two_bot_held_stated_closed_ideas_keep_the_multiple_hold():
+    ctx = _context()
+    ctx.ideas["q:a1"] = IdeaView(idea_id="q:a1", source_id="q", asset="TLT", side=PositionSide.LONG,
+                                 opened_at=T0 + timedelta(minutes=1), closed_at=T0 + timedelta(minutes=6))
+    held = {**LONG2, "q:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN")}
+    interp, _ = _interp(ctx, held)
+    a = interp.interpret(_sp(CLOSE, 10)).parsed.actions[0]
+    assert a.idea_reference is None and a.ambiguities == ["MULTIPLE_OPEN_IDEAS_IN_CONTEXT"]
+
+
+def test_switch_off_interpreter_ignores_the_ledger():
+    off = TklInterpreter(context=_context())
+    a = off.interpret(_sp(CLOSE, 10)).parsed.actions[0]
+    assert a.idea_reference is None and a.ambiguities == ["NO_OPEN_IDEA_IN_CONTEXT"]
+
+
+# ----------------------------------------------------------------------------- the owner's sequences (mock path)
+
+def _end(step: dict) -> tuple:
+    return step["position"], step["stops"]
+
+
+def test_a_mixed_sentence_then_stop_change_then_close():
+    posts = [MIXED, RAISE, CLOSE]
+    off = run_sequence(posts, follow=None)
+    on = run_sequence(posts, follow=True)
+    # the mixed sentence: CLOSE + MODIFY in one group, rejected, both held; the idea is marked closed (P)
+    for run in (off, on):
+        assert _statuses(run[1]) == [("CLOSE", "HOLD"), ("MODIFY", "HOLD")]
+        assert run[1]["publisher"] == [f"{HELD} LONG closed stop 87.00"]
+        assert run[1]["ledger"] == [f"{HELD} LONG 2 OPEN stop 86.00"]
+    # before: every later instruction held, the bot keeps +2 with the old stop while the publisher is flat
+    assert _reasons(off[2]) == [["SOURCE_AMBIGUITIES", "NO_OPEN_IDEA_IN_CONTEXT"]]
+    assert _reasons(off[3]) == [["SOURCE_AMBIGUITIES", "NO_OPEN_IDEA_IN_CONTEXT"]]
+    assert _end(off[3]) == (["TLT +2"], ["TLT SELL 2 STOP 86.00"])
+    # after: the stop change and the close reach the bot's position through the gateway
+    assert on[2]["stop_changes"] == ["STOP 86.00->87.00"] and on[2]["targets"] == [f"MODIFY->{HELD}"]
+    assert _statuses(on[2]) == [("MODIFY", "EXECUTED")]
+    assert on[3]["orders"] == ["SELL 2 LMT @87.62 RO"] and _statuses(on[3]) == [("CLOSE", "EXECUTED")]
+    assert _end(on[3]) == ([], []) and on[3]["ledger"] == []
+    assert on[3]["publisher"] == [f"{HELD} LONG closed stop 87.00"]   # P: the stated close stays as stated
+
+
+@pytest.mark.parametrize("held_close", [
+    HALTED_CLOSE,
+    {"text": CLOSE, "bid": "87.50", "ask": "90.00"},       # spread too wide
+    {"text": CLOSE, "submit": "REJECT"},                    # the broker rejected the exit
+])
+def test_b_genuine_close_not_carried_out_then_stop_change_then_close(held_close):
+    posts = [held_close, {"text": RAISE, "market": "88.50"}, CLOSE]
+    off = run_sequence(posts, follow=None)
+    on = run_sequence(posts, follow=True)
+    for run in (off, on):
+        assert run[1]["position"] == ["TLT +2"] and run[1]["ledger"][0].startswith(f"{HELD} LONG 2 OPEN")
+        assert run[1]["publisher"] == [f"{HELD} LONG closed stop 86.00"]
+    assert [s["actions"][0]["status"] for s in off[2:]] == ["HOLD", "HOLD"]
+    assert off[3]["position"] == ["TLT +2"]
+    assert on[2]["targets"] == [f"MODIFY->{HELD}"] and on[3]["targets"] == [f"CLOSE->{HELD}"]
+    if held_close.get("submit") == "REJECT":
+        # the rejected exit had already taken the stop off (netting); the amendment finds no stop to
+        # move and is refused by the execution core, as for any idea without a working stop
+        assert on[2]["actions"][0]["status"] == "EXCEPTION"
+    else:
+        assert on[2]["stop_changes"] == ["STOP 86.00->87.00"]
+    assert on[3]["orders"] == ["SELL 2 LMT @87.62 RO"] and _end(on[3]) == ([], [])
+
+
+def test_c_short_mirror():
+    posts = [{"text": "$TLT: Covering our short here.", "halt": True}, "$TLT: Lowering our stop to $90.50.",
+             "$TLT: Covering our short here."]
+    off = run_sequence(posts, follow=None, context="short")
+    on = run_sequence(posts, follow=True, context="short")
+    assert off[3]["position"] == ["TLT -2"] and off[3]["stops"] == ["TLT BUY 2 STOP 91.50"]
+    assert on[2]["stop_changes"] == ["STOP 91.50->90.50"]
+    assert on[3]["orders"] == ["BUY 2 LMT @89.38 RO"] and _end(on[3]) == ([], [])
+
+
+def test_e_the_gateway_still_decides_a_recovered_idea_as_an_ordinary_one():
+    later = ["$TLT: Lowering our stop to $85.00.", "$TLT: Raising our stop to $89.00.", "$TLT: Covering our short here."]
+    ordinary = run_sequence(later, follow=True)
+    recovered = run_sequence([HALTED_CLOSE, *later], follow=True)
+    # (i) a widening and a stop beyond the market are refused the same way; (iii) a wrong-side
+    # instruction is held as today (no idea on that side)
+    assert [_statuses(s) + _reasons(s) for s in ordinary[1:]] == [_statuses(s) + _reasons(s) for s in recovered[2:]]
+    assert _reasons(recovered[2]) == [["STOP_WIDENING_REQUIRES_POLICY_REVIEW"]]
+    assert _reasons(recovered[3]) == [["STOP_ON_WRONG_SIDE_OF_MARKET"]]
+    assert _reasons(recovered[4]) == [["SOURCE_AMBIGUITIES", "NO_OPEN_IDEA_IN_CONTEXT"]]
+    assert recovered[4]["position"] == ["TLT +2"] and recovered[4]["stops"] == ["TLT SELL 2 STOP 86.00"]
+
+
+def test_e_stopped_out_between_the_held_close_and_the_later_close():
+    posts = [HALTED_CLOSE, {"text": "$TLT: Rough session for bonds.", "market": "85.50"},
+             {"text": CLOSE, "market": "85.50"}]
+    on = run_sequence(posts, follow=True)
+    assert on[2]["position"] == [] and on[2]["ledger"] == []           # the broker's stop filled
+    assert on[3]["orders"] == [] and _reasons(on[3]) == [["SOURCE_AMBIGUITIES", "NO_OPEN_IDEA_IN_CONTEXT"]]
+
+
+def test_f_restart_between_the_held_close_and_the_later_instruction():
+    posts = [HALTED_CLOSE, {"text": RAISE, "restart": True}, CLOSE]
+    on = run_sequence(posts, follow=True)
+    assert on[2]["stop_changes"] == ["STOP 86.00->87.00"]
+    assert on[3]["orders"] == ["SELL 2 LMT @87.62 RO"] and _end(on[3]) == ([], [])
+
+
+def test_legacy_two_bot_held_lots_when_the_switch_is_turned_on():
+    # Built with the switch OFF (a held close, a reopening on top, a second held close), then the
+    # service restarts with the switch on: two stated-closed ideas the bot still holds -> held.
+    posts = [HALTED_CLOSE, REOPEN, HALTED_CLOSE, {"text": RAISE, "restart": True, "follow": True}, CLOSE]
+    run = run_sequence(posts, follow=None)
+    assert run[3]["position"] == ["TLT +4"] and len(run[3]["ledger"]) == 2
+    for step in run[4:]:
+        assert step["orders"] == [] and step["stop_changes"] == []
+        assert _reasons(step) == [["SOURCE_AMBIGUITIES", "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"]]
+
+
+@pytest.mark.parametrize("submit, quantity", [("REST", None), ("PARTIAL", 1)])
+def test_approved_close_left_working_then_the_publisher_closes_again(submit, quantity):
+    posts = [{"text": CLOSE, "submit": submit, "submit_quantity": quantity}, CLOSE]
+    on = run_sequence(posts, follow=True)
+    assert on[1]["working"] == ["TLT SELL 2 LMT @87.62 RO"]
+    assert on[2]["targets"] == [f"CLOSE->{HELD}"]
+    assert on[2]["position"] == [] and on[2]["working"] == [] and on[2]["ledger"] == []   # never short
+
+
+# ----------------------------------------------------------------------------- stored context
+
+def test_stored_context_has_the_aa7a902_shape_and_reloads(tmp_path):
+    """No new stored field: the context written with the switch on is exactly the dataclasses and
+    fields of aa7a902 (an older build loads it), and a restart reloads it (test_f)."""
+    run = SequenceRun(tmp_path, [OPENERS["long"], CLOSE], follow=True)
+    try:
+        run.run_until(90)
+        stored = json.dumps(_encode(run.service.interpreter.context))
+    finally:
+        run.close()
+    names = {(d["$dc"], tuple(sorted(d["f"]))) for d in _walk(json.loads(stored))}
+    assert names == {
+        ("PointInTimeContext", ("ideas", "intents", "observed_posts", "seen_posts")),
+        ("IdeaView", ("asset", "closed_at", "idea_id", "opened_at", "side", "source_id", "stop_price",
+                      "target_price")),
+    }
+
+
+def _walk(value):
+    if isinstance(value, dict):
+        if "$dc" in value:
+            yield value
+        for v in value.values():
+            yield from _walk(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _walk(v)
+
+
+# ----------------------------------------------------------------------------- OFF identity
+
+def _identity_jobs():
+    data = json.loads(IDENTITY.read_text(encoding="utf-8"))
+    return [(job, res) for job, res in zip(data["jobs"], data["results"], strict=True)]
+
+
+@pytest.mark.parametrize("job, expected", _identity_jobs(), ids=lambda x: x["id"] if isinstance(x, dict) and "id" in x else "")
+def test_switch_absent_is_identical_to_aa7a902(job, expected):
+    """The reviewer's 17 invented sequences: every per-post record (reading, targets, statuses,
+    reasons, orders with child legs, stop changes, position, stops, ledger, publisher book) equals
+    the record aa7a902 produced (fixtures/confirmed_positions/sequences_aa7a902.json)."""
+    assert run_sequence(job["posts"], follow=None, context=job["context"]) == expected["steps"]
+
+
+@pytest.mark.parametrize("index", [0, 4, 8, 11, 12])
+def test_switch_false_is_identical_to_aa7a902(index):
+    job, expected = _identity_jobs()[index]
+    assert run_sequence(job["posts"], follow=False, context=job["context"]) == expected["steps"]

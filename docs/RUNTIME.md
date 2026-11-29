@@ -48,7 +48,8 @@ resolve against the config file.
   `max_submit_attempts`, `settle_seconds`, `exit_no_trace_lookups` (at least 3),
   `max_intent_age_seconds`, `max_exit_intent_age_seconds`, `lookup_horizon_seconds`,
   `confirm_attempts`, `confirm_wait_seconds`.
-* Optional: `[interpreter] lexicon_path, review_log_path` (see "Vocabulary review"), `[notify] channels, macos, realert_seconds,
+* Optional: `[interpreter] lexicon_path, review_log_path` (see "Vocabulary review"),
+  `[interpreter] follow_confirmed_positions` (default `false`, see "Confirmed positions"), `[notify] channels, macos, realert_seconds,
   alerts_file`, `[service] source_stall_after_seconds, activity_window_utc,
   heartbeat_stale_after_seconds` (alerting only), `[service]
   lockout_clear_requires_full_reconnect` (default `true`, see `docs/OPERATIONS.md`), `[mock]
@@ -95,6 +96,24 @@ codes: unsupported mapping, edits (`SOURCE_EDIT_REQUIRES_REVIEW`), unverified or
 posts, stale sources or quotes, collar or exposure breaches, the halt, unknown broker outcomes,
 and the risk gates (`RISK_GATES_FAILED` followed by every failing gate's codes).
 Commentary (`NO_TRADE`) and recaps (`RECONCILE`) are journaled, not held. Nothing held is traded.
+
+## Confirmed positions (`[interpreter] follow_confirmed_positions`, default off)
+
+The interpreter keeps the publisher's book as it read it: a close the publisher stated is recorded as
+stated, also when the bot did not carry it out (the close was held, halted, blocked, rejected by the
+broker, or the reading was wrong). The bot's confirmed position is a different thing: the execution
+ledger, which moves only on broker fills. With the key absent or `false` (as shipped) an exit or stop
+change that follows a stated close finds no open idea and is held (`NO_OPEN_IDEA_IN_CONTEXT`), while the
+shares and their stop stay at the broker.
+
+With `follow_confirmed_positions = true` the interpreter also reads the ledger (read-only, one snapshot
+per post): a later CLOSE, REDUCE, MODIFY or fresh past-tense exit announcement on an asset (and side,
+when stated) where the publisher's book has no open idea refers to the one idea whose close the
+publisher stated while the ledger still holds its shares on that side. The gateway then decides it with
+every usual check (freshness, spread, side, widening, stop beyond the market, the halt). Several such
+ideas keep the hold (`MULTIPLE_OPEN_IDEAS_IN_CONTEXT`); none keeps `NO_OPEN_IDEA_IN_CONTEXT`. An ADD
+never refers to a stated-closed idea. The publisher's book is not changed by this rule. It changes what
+executes unattended: only the owner turns it on.
 
 ## Failures, halt, notifications
 
