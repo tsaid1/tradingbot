@@ -200,30 +200,59 @@ SourcePost -> PaperEventReplay.process  (gate_source, gate_action, atomic groups
     again is later seen working at the broker under its own ref (a contradiction of the evidence
     it ended on), it is live again: the intent becomes WORKING, counts as committed, the stop is
     sized beside it (cancelled when everything held is committed) and `EXIT_SEEN_AFTER_ITS_END`
-    opens. **When such a revived exit is shown ended again (review R2-1, one stale read).** The
-    evidence is a successful sync read in which its ref is absent from the open orders and its
-    intent has left WORKING to an ended state on the broker's own record of it (its
-    completed-orders row: Rejected, Inactive, Cancelled; or its own executions covering it), or,
-    after it fell to unknown outcome, whatever the recovery decided. Then `EXIT_ENDED_AGAIN` is
-    journaled (state, broker status, ledger fill, how many times) and its
-    `EXIT_SEEN_AFTER_ITS_END` record is resolved, since it no longer shows working. The stop the
-    revival cancelled is placed again, sized and checked exactly as above (the evidence rule
-    included: never beside an attempt pending or concluded absent by no-trace lookups only), but
-    no earlier than the next successful sync and only if that read still shows the exit ended: a
-    revived exit has already shown that the broker's reports of it can contradict each other, so
-    one read showing it ended is not enough to put a stop beside it. If the next read shows it
-    working again, it is revived again and nothing was placed. A stop the revival did not cancel
-    (one that never reached the broker, or that was only resized) is not sent again. **Bound:**
-    this is followed for at most `STOP_RESTORES_AFTER_REVIVAL` = 2 such ends per exit (the stop
-    comes back at most three times in all, the first one included). At the third end after a
-    revival nothing more is placed for that exit: one `PROTECTIVE_STOP_NOT_REPLACED` row, and
-    `EXIT_SEEN_AFTER_ITS_END` opens once more with a text that stays true whatever the broker
-    shows later ("shown working after it had ended, and then ended again, 3 times ... not placed
-    again any more ... if UNPROTECTED_POSITION is open for this idea, no stop works for it"),
-    resolved only when the idea is flat. From then on the exit still counts as working whenever
-    the broker shows it working (no stop beside it), but its flips journal and raise nothing new;
-    only the intent's own state change row (`INTENT_REJECTED`) is written, as before this change.
-    The marks for all this are journal rows, so a restart at any step reaches the same state. The
+    opens. **When such a revived exit is shown ended again (review R2-1, S1).** Passive reads
+    never bring the stop back beside it: a broker that omits a live order from its open orders
+    while still listing its old rejection gives exactly the reads a stale broker gives. So:
+    1. *Watching.* A successful sync read shows the revived exit ended when its ref is absent
+       from the open orders and its intent has left WORKING to CANCELLED or REJECTED on its own
+       completed-orders row. Such reads are counted by time, never by sync calls: a read counts
+       only `settle_seconds / (exit_no_trace_lookups - 1)` seconds (at least 1 s) after the
+       previous counted one, so several syncs inside one `execute()` are one read, and
+       `exit_no_trace_lookups` counted reads span at least `settle_seconds` (defaults: 3 reads,
+       one per 5 s, 10 s). A read that shows it working (or of unknown outcome, refused or
+       halted), a failed sync and a restart start the count again (it is kept in memory, like
+       the position runs; a restart only delays the stop). One wrong read does nothing.
+    2. *The proof.* After the last counted read the bot cancels that exit and confirms the
+       cancel (`EXIT_REVIVED_CANCEL_REQUESTED`, then the usual cancel confirmation: the cancel
+       applied or the order not found, then the ref gone from the working orders and listed in
+       the completed orders). In a stale world the cancel changes nothing; in a world where the
+       broker hides a live order it really ends it, so no stop is placed beside a live exit.
+       The sync then reads the broker again, so a fill that beat the cancel is applied first.
+    3. *Confirmed.* The intent takes the broker's final state (FILLED if the cancel lost the
+       race, CANCELLED after a part fill) and the public reason `EXIT_CANCELLED_TO_CONFIRM_END`;
+       a record of that name (acknowledge class, blocking nothing, resolved when acknowledged or
+       when the idea is flat) tells the operator that the bot cancelled the exit to make sure of
+       it and whether it executed. `EXIT_ENDED_AGAIN` is journaled (evidence "cancel confirmed")
+       and the `EXIT_SEEN_AFTER_ITS_END` record resolved. The stop the revival cancelled may then
+       come back, sized and checked exactly as above (never after FILLED; after a part fill, for
+       what is still held; the evidence rule included). A later publisher close or stop change
+       goes through the normal path.
+    4. *Not confirmed* (the request refused, its acknowledgement lost, the order still listed,
+       the broker unreadable): `EXIT_CANCEL_UNCONFIRMED` opens once (same kind as the bounded
+       mode's, its own text), nothing is placed for the idea while it is open, and the cancel is
+       asked again only after a new full count of reads, at most
+       `REVIVED_EXIT_CANCEL_ATTEMPTS` = 3 times per exit (the count is journaled, so it survives
+       a restart). A later confirmed cancel resolves it (`EXIT_CANCEL_SETTLED`), as does the
+       order's own fill. After the third unconfirmed attempt nothing more is asked; the record
+       stays open for a human.
+    An exit whose own fill ends it (its executions, or its row reports it filled) is recorded at
+    once (evidence "filled"); nothing follows it. `EXIT_ENDED_AGAIN` is written only for these
+    two kinds of end, never for a refusal or a halt (review N1). **Residual:** a stop can still
+    sit beside a live exit only if the broker, for an order that is in fact working, both omits it
+    from its open orders and lists a terminal completed row for it on reads spread over
+    `settle_seconds`, and then answers the bot's cancel as not found (or accepts it without
+    applying it) while still omitting it. **Bound:** the stop comes back after at most
+    `STOP_RESTORES_AFTER_REVIVAL` = 2 such confirmed ends per exit (at most three times in all,
+    the first one included). At the third confirmed end nothing more is placed for that exit: one
+    `PROTECTIVE_STOP_NOT_REPLACED` row, and `EXIT_SEEN_AFTER_ITS_END` opens once more with a text
+    that stays true whatever the broker shows later ("shown working after it had ended, and then
+    ended again, 3 times ... not placed again any more ... if UNPROTECTED_POSITION is open for
+    this idea, no stop works for it"), resolved only when the idea is flat. From then on the exit
+    still counts as working whenever the broker shows it working (no stop beside it), but its
+    flips journal and raise nothing new; only the intent's own state change row
+    (`INTENT_REJECTED`) is written, as before this change. The marks for all this
+    (`EXIT_SEEN_AFTER_ITS_END`, `EXIT_REVIVED_CANCEL_REQUESTED`, `EXIT_ENDED_AGAIN`) are journal
+    rows; only the count of reads is in memory. The
     bounded mode never revives an exit and is unchanged. Only a plain execution-series stop is placed again: a
     reference-series stop or a backstop (multi-asset) is left to a human
     (`PROTECTIVE_STOP_NOT_REPLACED`, `UNPROTECTED_POSITION` open), because placed apart, outside
