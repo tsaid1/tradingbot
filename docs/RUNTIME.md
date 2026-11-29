@@ -48,7 +48,8 @@ resolve against the config file.
   `max_submit_attempts`, `settle_seconds`, `exit_no_trace_lookups` (at least 3),
   `max_intent_age_seconds`, `max_exit_intent_age_seconds`, `lookup_horizon_seconds`,
   `confirm_attempts`, `confirm_wait_seconds`.
-* Optional: `[interpreter] lexicon_path, review_log_path` (see "Vocabulary review"), `[notify] channels, macos, realert_seconds,
+* Optional: `[interpreter] lexicon_path, review_log_path` (see "Vocabulary review"),
+  `[interpreter] follow_confirmed_positions` (default `false`, see "Confirmed positions"), `[notify] channels, macos, realert_seconds,
   alerts_file`, `[service] source_stall_after_seconds, activity_window_utc,
   heartbeat_stale_after_seconds` (alerting only), `[service]
   lockout_clear_requires_full_reconnect` (default `true`, see `docs/OPERATIONS.md`), `[mock]
@@ -95,6 +96,80 @@ codes: unsupported mapping, edits (`SOURCE_EDIT_REQUIRES_REVIEW`), unverified or
 posts, stale sources or quotes, collar or exposure breaches, the halt, unknown broker outcomes,
 and the risk gates (`RISK_GATES_FAILED` followed by every failing gate's codes).
 Commentary (`NO_TRADE`) and recaps (`RECONCILE`) are journaled, not held. Nothing held is traded.
+
+## Confirmed positions (`[interpreter] follow_confirmed_positions`, default off)
+
+The interpreter keeps the publisher's book as it read it: a close the publisher stated is recorded as
+stated, also when the bot did not carry it out (the close was held, halted, blocked, rejected by the
+broker, or the reading was wrong). The bot's confirmed position is a different thing: the execution
+ledger, which moves only on broker fills. With the key absent or `false` (as shipped) an exit or stop
+change that follows a stated close finds no open idea and is held (`NO_OPEN_IDEA_IN_CONTEXT`), while the
+shares and their stop stay at the broker.
+
+With `follow_confirmed_positions = true` the interpreter also reads the ledger (read-only, one snapshot
+per post): a later CLOSE, REDUCE, MODIFY or fresh past-tense exit announcement on an asset (and side,
+when stated) where the publisher's book has no open idea refers to the one idea whose close the
+publisher stated while the ledger still holds its shares on that side. The gateway then decides it with
+every usual check (freshness, spread, side, widening, stop beyond the market, the halt). Several such
+ideas hold (`MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS`); none keeps `NO_OPEN_IDEA_IN_CONTEXT`. An ADD
+never refers to a stated-closed idea. The publisher's book is not changed by this rule. It changes what
+executes unattended: only the owner turns it on.
+
+With the same key, a new OPENING on an asset and side where the bot still holds shares of an idea the
+publisher stated closed is held (`SOURCE_AMBIGUITIES`, `CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA`): no
+second lot is placed on top of the old one. The publisher's book still records the new idea as open, so
+its later exits and stop changes keep their reading; while the bot holds nothing of that new idea and
+exactly one stated-closed lot on its side, an exit or stop change acts on that lot (the trade action)
+and the publisher's book closes or amends its own idea (the reading). An addition to the new idea is
+held (`REFERENCED_ACTIVE_IDEA_NOT_FOUND`). Once both are closed a new opening trades normally.
+
+These two rules (holding the reopening, and routing its exits to the held lot) never act across
+contracts. They count only a lot whose family has a single contract: a stock or ETF, whose recorded
+contract carries no month, strike or right and whose recorded mapping terms select no month. For a lot
+in a month- or strike-selected family (a future, an option family) neither applies: a reopening there
+is decided as without the key (a reopening in the SAME month stacks a second lot, as on `main`), and its
+exits and stop changes keep their own reading. The first rule still applies there, because it refers to
+the very idea the bot holds (same contract); an exit that names another month is refused by the
+existing `IDEA_CONTRACT_MISMATCH` check.
+
+**What the operator sees.** A held reopening is a `SIGNAL_HOLD` exception for the OPEN with reasons
+`SOURCE_AMBIGUITIES`, `CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA`; the old lot stays in the ledger and at
+the broker with its own stop. With TWO OR MORE bot-held lots of stated-closed ideas on one asset and
+side, every exit and stop change there is held with `SOURCE_AMBIGUITIES`,
+`MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS`, and, for a stock or ETF, every opening there is
+held with `CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA` and the same code (in a month- or strike-selected
+family the reopening rule does not apply: an opening there is decided as without the key, and only the
+exits and stop changes are held). Nothing the bot holds on that asset and side is reachable again until a
+person resolves the lots at the broker and in the ledger; the old lots keep their old stops. This state
+arises from history built with the key off (a reopening that stacked on a lot whose
+close was not carried out, then a second close not carried out).
+
+**Before turning the key on**, with the service stopped, run the read-only check on the state
+directory:
+
+```
+python scripts/check_confirmed_positions.py ~/path/to/state_dir
+```
+
+It opens `runtime.sqlite3` and `execution.sqlite3` read-only and prints, per asset and side, the lots the
+bot holds of ideas whose close the publisher stated (idea ids and quantities only). Exit code 1 means at
+least one asset and side has two or more: resolve those first. Exit code 2: a database is missing or
+unreadable.
+
+Other effects to know before turning it on: after a recovered stop change the publisher's book keeps the
+stop it read (the ledger and the broker have the new one); a partial reduction of a held reopening is
+applied, as a fraction, to the old lot; and a recovered lot is exactly as exposed to a misread exit
+sentence as an ordinary open lot (after a held close that was itself a misreading, such a sale moves the
+bot away from the publisher, who is still long).
+
+**Rollback.** Remove the key from the config file FIRST: a build without it (`aa7a902` or older)
+refuses an unknown key and does not start. State built with the key on loads on the older build (the
+stored interpreter context has the same shape); there, a reopening the rule had held is an open idea the
+bot never took, so its stop changes and closes are held (`REFERENCED_ACTIVE_IDEA_NOT_FOUND`) and the old
+lot stays as it is: the same exposure the older build would have reached on its own.
+
+**AI backend.** The key has no effect when an AI structured-output backend interprets the posts: that
+path runs before the rule and is unchanged.
 
 ## Failures, halt, notifications
 

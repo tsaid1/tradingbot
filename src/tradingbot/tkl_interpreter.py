@@ -331,6 +331,33 @@ class PointInTimeContext:
         return sorted((p for p in self.intents.values() if p.asset == asset and p.is_pending_as_of(as_of)),
                       key=lambda p: (p.created_at, p.intent_id))
 
+    def stated_closed_ideas(self, asset: str, as_of: datetime, side: PositionSide | None = None) -> list[IdeaView]:
+        """Ideas on ``asset`` (and ``side``) whose close the publisher had stated at or before ``as_of``."""
+        return sorted(
+            (i for i in self.ideas.values()
+             if i.asset == asset and i.closed_at is not None and i.opened_at <= as_of and i.closed_at <= as_of
+             and (side is None or i.side == side)),
+            key=lambda i: (i.opened_at, i.idea_id),
+        )
+
+
+@dataclass(frozen=True)
+class ConfirmedIdea:
+    """One idea of the bot's execution ledger as the interpreter may see it: read-only, a snapshot
+    taken once per ``interpret`` call. ``quantity`` moves only on broker fills."""
+    side: PositionSide
+    quantity: int
+    status: str
+    # The lot's family has one contract (a stock or ETF: no contract month, strike or right, and no
+    # month selection in its recorded mapping terms). R3 and R4 act only on such lots; False when
+    # unknown. R1 does not need it (it refers to the same idea, so to the same contract).
+    single_contract: bool = False
+
+
+# The bot's confirmed positions, keyed by the same idea id the publisher-book view uses
+# ("<source_id>:<action_id>"). The runtime service passes a reader of its execution ledger.
+ConfirmedPositions = Callable[[], "dict[str, ConfirmedIdea]"]
+
 
 # ----------------------------------------------------------------------------- interpreter
 
@@ -342,8 +369,16 @@ class _Clause:
 
 class TklInterpreter:
     def __init__(self, context: PointInTimeContext | None = None, backend: StructuredBackend | None = None,
-                 *, external_processing_permitted: bool = False, lexicon: LexiconExtension | None = None):
+                 *, external_processing_permitted: bool = False, lexicon: LexiconExtension | None = None,
+                 confirmed_positions: ConfirmedPositions | None = None):
         self.context = context or PointInTimeContext()
+        # [interpreter] follow_confirmed_positions (default off). None: today's interpreter, byte for
+        # byte; nothing of the rule below runs. Otherwise a READ-ONLY reader of the bot's execution
+        # ledger: the publisher's book (self.context) stays exactly as read, and a later exit or stop
+        # change on an asset where that book has no open idea refers to the one idea the publisher
+        # stated closed while the bot still holds its shares (see _stated_closed_held). The interpreter
+        # never writes the ledger; every action still goes through the gateway.
+        self.confirmed_positions = confirmed_positions
         self.backend = backend
         self.external_processing_permitted = external_processing_permitted
         self.lexicon = lexicon or LexiconExtension()
@@ -357,8 +392,15 @@ class TklInterpreter:
         """Pure: reads the context as of `post.published_at`, never writes it."""
         if self.backend is not None:
             return self._interpret_with_backend(post)
-        classifications = self._classify(post)
-        actions = [self._to_trade_action(c) for c in classifications]
+        if self.confirmed_positions is None:
+            classifications = self._classify(post)
+            actions = [self._to_trade_action(c) for c in classifications]
+        else:
+            # One snapshot of the ledger per post: every clause of the post sees the same positions.
+            held = dict(self.confirmed_positions())
+            targets: dict[str, str] = {}
+            classifications = self._classify(post, held=held, targets=targets)
+            actions = [self._to_trade_action(c, targets.get(c.action_id)) for c in classifications]
         return InterpretedPost(source_id=post.source_id, post_id=post.post_id, revision=post.revision,
                                published_at=post.published_at, parsed=ParsedPost(actions=actions),
                                classifications=classifications,
@@ -538,7 +580,9 @@ class TklInterpreter:
 
     # ------------------------------------------------------------------ deterministic grammar
 
-    def _classify(self, post: SourcePost) -> list[Classification]:
+    def _classify(self, post: SourcePost, *, held: dict[str, ConfirmedIdea] | None = None,
+                  targets: dict[str, str] | None = None) -> list[Classification]:
+        """``held`` / ``targets``: only with follow_confirmed_positions (see ``_stated_closed_held``)."""
         text = _normalise(post.text)
         if not text.strip():
             return []
@@ -560,7 +604,8 @@ class TklInterpreter:
                 host.prices.extend(m for m in _prices(clause.text, host.underlying, conditional=False)
                                    if m.role in roles and m.role not in host_roles)
                 continue
-            c = self._classify_clause(clause, post, len(out) + 1, carried_asset, eligible)
+            c = self._classify_clause(clause, post, len(out) + 1, carried_asset, eligible,
+                                      held=held, targets=targets)
             if c is None:
                 continue
             if summary_mode and c.message_class == MessageClass.COMMENTARY:
@@ -591,7 +636,8 @@ class TklInterpreter:
         return clauses
 
     def _classify_clause(self, clause: _Clause, post: SourcePost, index: int,
-                         carried: str | None, eligible: bool) -> Classification | None:
+                         carried: str | None, eligible: bool, *, held: dict[str, ConfirmedIdea] | None = None,
+                         targets: dict[str, str] | None = None) -> Classification | None:
         text = clause.text
         action_id = f"a{index}"
         ambiguities: list[str] = []
@@ -648,6 +694,7 @@ class TklInterpreter:
             ambiguities.append("ASSET_UNRESOLVED")
 
         idea_reference = None
+        follow: str | None = None     # follow_confirmed_positions only: the bot-held idea (see _stated_closed_held)
         matches: list[IdeaView] = []
         if asset is not None and underlying in (Action.ADD, Action.REDUCE, Action.CLOSE, Action.MODIFY) \
                 and message_class != MessageClass.CONDITIONAL:
@@ -655,8 +702,26 @@ class TklInterpreter:
             if len(matches) == 1:
                 idea_reference = matches[0].idea_id
                 side = side or matches[0].side
+                if underlying in _FOLLOW_ACTIONS and _nothing_held(held, idea_reference):
+                    # R4: the publisher's open idea is one the bot never took (an opening R3 held);
+                    # the bot's shares are the stated-closed lot on the same side. Never across
+                    # contracts: only a lot in a single-contract family (no month or strike) is used.
+                    lots = _single_contract(self._stated_closed_held(asset, post.published_at, matches[0].side,
+                                                                     held), held)
+                    if len(lots) == 1:
+                        follow = lots[0].idea_id
+                    elif lots and message_class != MessageClass.RETROSPECTIVE:
+                        ambiguities.append(MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS)
             elif not matches:
-                if message_class != MessageClass.RETROSPECTIVE:
+                recovered = self._stated_closed_held(asset, post.published_at, side, held) \
+                    if underlying in _FOLLOW_ACTIONS else []
+                if len(recovered) == 1:
+                    follow = recovered[0].idea_id
+                    side = side or recovered[0].side
+                elif recovered:
+                    if message_class != MessageClass.RETROSPECTIVE:
+                        ambiguities.append(MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS)
+                elif message_class != MessageClass.RETROSPECTIVE:
                     ambiguities.append("NO_OPEN_IDEA_IN_CONTEXT")
             else:
                 ambiguities.append("MULTIPLE_OPEN_IDEAS_IN_CONTEXT")
@@ -667,7 +732,7 @@ class TklInterpreter:
                 exit_kind = "stop_triggered"          # broker-side stop may already have fired: reconcile
             elif RECAP_RE.search(text):
                 exit_kind = "recap"
-            elif eligible and matches:
+            elif eligible and (matches or follow is not None):
                 # Fresh announcement of a completed publisher exit against a position the follower
                 # still holds: a reduce-only candidate for the canonical gateway. Several candidate
                 # positions keep the ambiguity, which the gateway turns into HOLD.
@@ -676,6 +741,18 @@ class TklInterpreter:
         if asset is not None and message_class == MessageClass.OPEN and side is not None \
                 and self.context.open_ideas(asset, post.published_at, side):
             ambiguities.append("EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT")
+        r3_lots = _single_contract(self._stated_closed_held(asset, post.published_at, side, held), held) \
+            if asset is not None and message_class == MessageClass.OPEN and side is not None else []
+        if r3_lots:
+            # R3: the bot still holds shares of an idea the publisher stated closed on this asset and
+            # side; a new opening is not placed on top of them (the gateway holds it). Only a lot in a
+            # single-contract family counts: in a month- or strike-selected family the new idea may be
+            # another contract, so a reopening there is decided as on main.
+            ambiguities.append(CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA)
+            if len(r3_lots) > 1:
+                ambiguities.append(MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS)
+        if follow is not None and targets is not None and message_class in _FOLLOW_CLASSES:
+            targets[action_id] = follow   # the trade action carries the bot-held idea; the reading keeps None
         if message_class == MessageClass.OPEN and side is None:
             ambiguities.append("SIDE_UNCLEAR")
         if message_class == MessageClass.OPEN and not any(rx.search(text) for rx in self._strong_open):
@@ -689,7 +766,36 @@ class TklInterpreter:
                               idea_reference=idea_reference, exit_kind=exit_kind, clause=text[:200],
                               sentence=clause.sentence, ambiguities=[a for a in dict.fromkeys(ambiguities) if a])
 
-    def _to_trade_action(self, c: Classification) -> TradeAction:
+    def _stated_closed_held(self, asset: str, as_of: datetime, side: PositionSide | None,
+                            held: dict[str, ConfirmedIdea] | None) -> list[IdeaView]:
+        """follow_confirmed_positions. The ideas on ``asset`` (and ``side``) whose close the publisher
+        stated at or before ``as_of`` while the bot's ledger still holds shares of them on the same side
+        (quantity > 0). Empty when the switch is off.
+
+        R1: an EXIT or STOP CHANGE (CLOSE, REDUCE, MODIFY, and the past-tense exit that becomes
+        EXIT_ANNOUNCEMENT) on an asset where the publisher's book has no open idea refers to the one
+        such idea; several hold (MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS). Never an ADD
+        (R2: no rule of this switch creates or increases exposure).
+        R3: a new OPENING on an asset and side with such an idea is held
+        (CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA): no second lot on top of the old one.
+        R4: when the publisher's book has one open idea the bot holds nothing of (no ledger record, or
+        closed / never filled, nothing working: typically the opening R3 held) and there is exactly one
+        such idea on its side, an exit or stop change ACTS on that bot-held idea (the trade action)
+        while the reading keeps the publisher's idea (``observe`` closes or amends it in the book).
+        R3 and R4 never act across contracts: they count only lots whose family has a single contract
+        (``ConfirmedIdea.single_contract``); in a month- or strike-selected family only R1 and R2 apply."""
+        if held is None:
+            return []
+        out = []
+        for idea in self.context.stated_closed_ideas(asset, as_of, side):
+            pos = held.get(idea.idea_id)
+            if pos is not None and pos.quantity > 0 and pos.side == idea.side:
+                out.append(idea)
+        return out
+
+    def _to_trade_action(self, c: Classification, follow: str | None = None) -> TradeAction:
+        """``follow`` (follow_confirmed_positions only): the bot-held idea the action acts on when it is
+        not the publisher's idea of the reading (``c.idea_reference`` stays the publisher's book)."""
         ticker = c.asset if c.asset and c.asset not in _SERIES_CODES else None
         instrument = None
         basis = PriceBasis.UNKNOWN
@@ -709,9 +815,12 @@ class TklInterpreter:
                                        MessageClass.EXIT_ANNOUNCEMENT) and c.asset is not None
         entry = _price(c, PriceRole.ENTRY) if action in (Action.OPEN, Action.ADD) else None
         reason = f"{c.message_class.value}/{c.tense.value}" + (f"/{c.exit_kind}" if c.exit_kind else "")
+        reference = c.idea_reference
+        if follow is not None and action in _FOLLOW_ACTIONS:
+            reference, reason = follow, reason + "/confirmed_position"
         return TradeAction(
             action_id=c.action_id, action=action, timing=timing, instrument=instrument, position_side=c.side,
-            idea_reference=c.idea_reference if action != Action.OPEN else None,
+            idea_reference=reference if action != Action.OPEN else None,
             atomic_group=None, price_basis=basis, source_market_symbol=c.asset,
             entry_reference=entry, stop_price=_price(c, PriceRole.STOP) if action in (Action.OPEN, Action.MODIFY) else None,
             target_price=_price(c, PriceRole.TARGET) if action in (Action.OPEN, Action.MODIFY) else None,
@@ -781,6 +890,32 @@ _ACTION_FOR_CLASS = {
     MessageClass.CLOSE: Action.CLOSE, MessageClass.MODIFY: Action.MODIFY,
 }
 _SERIES_CODES = frozenset(code for _, code in SERIES)
+# The classes whose trade action is a CURRENT exit or stop change: the only ones a bot-held idea may be
+# carried on (follow_confirmed_positions). A recap or a stop-triggered report stays RETROSPECTIVE.
+_FOLLOW_CLASSES = frozenset({MessageClass.CLOSE, MessageClass.REDUCE, MessageClass.MODIFY,
+                             MessageClass.EXIT_ANNOUNCEMENT})
+_FOLLOW_ACTIONS = frozenset({Action.CLOSE, Action.REDUCE, Action.MODIFY})
+# R3's ambiguity code: the gateway holds the opening (SOURCE_AMBIGUITIES) like any other ambiguity.
+CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA = "CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA"
+# Two or more lots the bot holds of ideas the publisher stated closed, on one asset and side: R1 and R4
+# cannot tell which lot an exit or stop change means, and R3 holds every opening there. Held until a
+# person resolves the lots (docs/RUNTIME.md, "Confirmed positions"; scripts/check_confirmed_positions.py).
+MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS = "MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS"
+
+
+def _single_contract(ideas: list[IdeaView], held: dict[str, ConfirmedIdea] | None) -> list[IdeaView]:
+    """R3 / R4 only: the ideas whose bot-held lot is in a single-contract family (no month or strike
+    selection), so a new publisher idea on the same asset is certainly the same contract."""
+    return [i for i in ideas if held is not None and held[i.idea_id].single_contract]
+
+
+def _nothing_held(held: dict[str, ConfirmedIdea] | None, idea_id: str) -> bool:
+    """R4: the ledger holds nothing of ``idea_id`` and nothing works for it (no record, or a closed
+    or never-filled idea). False when the switch is off."""
+    if held is None:
+        return False
+    pos = held.get(idea_id)
+    return pos is None or (pos.quantity == 0 and pos.status in ("CLOSED", "NOT_FILLED"))
 
 
 def _class_from_action(a: TradeAction) -> MessageClass:

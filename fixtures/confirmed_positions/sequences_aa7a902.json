@@ -1,0 +1,2901 @@
+{
+ "_note": "INVENTED posts (the independent reviewer's 17 sequences, orchestration/reviews/INTERPRETER_HOLD_probes/p4_sequences_jobs.json) and the per-post records tests/confirmed_position_harness.py produced for them on aa7a902 (switch absent). The OFF-identity test compares the branch with this file.",
+ "jobs": [
+  {
+   "id": "S01a_rate_trade_then_reopen",
+   "context": "long",
+   "posts": [
+    "$TLT: Closing the rate trade here.",
+    "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00.",
+    "$TLT: Adding to our long at $88.50.",
+    "$TLT: Raising our stop to $87.50.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "id": "S02a_question_close_then",
+   "context": "long",
+   "posts": [
+    "$TLT: Have we closed the long? Yes, at $88.50.",
+    "$TLT: Raising our stop to $87.50.",
+    "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00.",
+    "$TLT: Closing this position here."
+   ]
+  },
+  {
+   "id": "S03a_double_neg_then",
+   "context": "long",
+   "posts": [
+    "$TLT: We cannot not be closing here.",
+    "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00.",
+    "$TLT: Selling half here.",
+    "$TLT: Closing the rest here."
+   ]
+  },
+  {
+   "id": "S04a_short_cover_held_then",
+   "context": "short",
+   "posts": [
+    "$TLT: Covering the tariff war short at $88.50.",
+    "We are now short $TLT at $88.50. Stop: $91.00. Target: $84.00.",
+    "$TLT: Lowering our stop to $90.00.",
+    "$TLT: Covering our short here."
+   ]
+  },
+  {
+   "id": "S05b_negclose_then_close",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing this position.",
+    "$TLT: Closing our long here at $88.50."
+   ]
+  },
+  {
+   "id": "S06b_market_then_close_then_open",
+   "context": "long",
+   "posts": [
+    "$TLT: Bonds are closing lower today.",
+    "$TLT: We are closing the long here.",
+    "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00."
+   ]
+  },
+  {
+   "id": "S07c_negadd_then_add",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not adding to our long at $88.50.",
+    "$TLT: Adding to our long at $88.50.",
+    "$TLT: Raising our stop to $87.00."
+   ]
+  },
+  {
+   "id": "S08c_short_negadd_then_add",
+   "context": "short",
+   "posts": [
+    "$TLT: We are not adding to the short at $88.50.",
+    "$TLT: Adding to our short at $88.50.",
+    "$TLT: Covering half here."
+   ]
+  },
+  {
+   "id": "S09d_negclose_then_followups",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing this position.",
+    "$TLT: Raising our stop to $87.00.",
+    "$TLT: Selling half here at $88.50.",
+    "$TLT: Closing the rest."
+   ]
+  },
+  {
+   "id": "S10d_actor_close_then_followups",
+   "context": "long",
+   "posts": [
+    "$TLT: Funds are closing their longs.",
+    "$TLT: Adding to our long at $88.50.",
+    "$TLT: Raising the stop to $87.00."
+   ]
+  },
+  {
+   "id": "S11_negopen_then_open",
+   "context": "none",
+   "posts": [
+    "$TLT: We are not going long at $88.50. Stop: $86.00. Target: $95.00.",
+    "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "$TLT: Adding to our long at $88.50.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "id": "S12_trace3_then",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing, raising our stop to $87.00.",
+    "$TLT: Raising our stop to $87.00.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "id": "S13_held_exit_then_stop_hit",
+   "context": "long",
+   "posts": [
+    "$TLT: Closing the rate trade here.",
+    {
+     "text": "$TLT: Rough session for bonds.",
+     "market": "85.50"
+    },
+    {
+     "text": "We are now long $TLT at $85.50. Stop: $84.00. Target: $90.00.",
+     "market": "85.50"
+    }
+   ]
+  },
+  {
+   "id": "S14_held_exit_then_rally",
+   "context": "long",
+   "posts": [
+    "$TLT: Closing the rate trade here.",
+    {
+     "text": "$TLT: Nice move today.",
+     "market": "90.20"
+    },
+    {
+     "text": "We are now long $TLT at $90.20. Stop: $88.20. Target: $95.40.",
+     "market": "90.20"
+    }
+   ]
+  },
+  {
+   "id": "S15_two_false_then_genuine",
+   "context": "long",
+   "posts": [
+    "$TLT: Traders are exiting longs.",
+    "$TLT: Bonds closed lower today.",
+    "$TLT: Selling half here.",
+    "$TLT: Closing the rest here."
+   ]
+  },
+  {
+   "id": "S16_held_reduce_then_rest",
+   "context": "long",
+   "posts": [
+    "$TLT: Trimming the rates position by half.",
+    "$TLT: Closing the rest here."
+   ]
+  },
+  {
+   "id": "S17_held_close_then_reopen_then_stop",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing this position.",
+    "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00.",
+    {
+     "text": "$TLT: Quiet session.",
+     "market": "86.20"
+    }
+   ]
+  }
+ ],
+ "results": [
+  {
+   "id": "S01a_rate_trade_then_reopen",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Closing the rate trade here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.50 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.50"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9002:a1 LONG 2 OPEN stop 86.50"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9002:a1 LONG open stop 86.50"
+     ]
+    },
+    {
+     "text": "$TLT: Adding to our long at $88.50.",
+     "options": {},
+     "reading": [
+      "ADD/ADD P:9002:a1"
+     ],
+     "targets": [
+      "ADD->9002:a1"
+     ],
+     "actions": [
+      {
+       "action": "ADD",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_ADD",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +4"
+     ],
+     "stops": [
+      "TLT SELL 4 STOP 86.50"
+     ],
+     "working": [
+      "TLT child:SELL 4 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9002:a1 LONG 4 OPEN stop 86.50"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9002:a1 LONG open stop 86.50"
+     ]
+    },
+    {
+     "text": "$TLT: Raising our stop to $87.50.",
+     "options": {},
+     "reading": [
+      "MODIFY/MODIFY P:9002:a1"
+     ],
+     "targets": [
+      "MODIFY->9002:a1"
+     ],
+     "actions": [
+      {
+       "action": "MODIFY",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_PROTECTION_AMENDMENT",
+        "BROKER_APPLIED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [
+      "STOP 86.50->87.50"
+     ],
+     "position": [
+      "TLT +4"
+     ],
+     "stops": [
+      "TLT SELL 4 STOP 87.50"
+     ],
+     "working": [
+      "TLT child:SELL 4 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9002:a1 LONG 4 OPEN stop 87.50"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9002:a1 LONG open stop 87.50"
+     ]
+    },
+    {
+     "text": "$TLT: Closing our long here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9002:a1"
+     ],
+     "targets": [
+      "CLOSE->9002:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 4 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9002:a1 LONG closed stop 87.50"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S02a_question_close_then",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Have we closed the long? Yes, at $88.50.",
+     "options": {},
+     "reading": [
+      "EXIT_ANNOUNCEMENT/CLOSE P:9000:a1",
+      "COMMENTARY/NO_TRADE"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      },
+      {
+       "action": "NO_TRADE",
+       "status": "NO_TRADE",
+       "reasons": [
+        "COMMENTARY_OR_SUMMARY"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Raising our stop to $87.50.",
+     "options": {},
+     "reading": [
+      "MODIFY/MODIFY[NO_OPEN_IDEA_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "MODIFY",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.50 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.50"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9003:a1 LONG 2 OPEN stop 86.50"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9003:a1 LONG open stop 86.50"
+     ]
+    },
+    {
+     "text": "$TLT: Closing this position here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9003:a1"
+     ],
+     "targets": [
+      "CLOSE->9003:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9003:a1 LONG closed stop 86.50"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S03a_double_neg_then",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: We cannot not be closing here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.50 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.50"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9002:a1 LONG 2 OPEN stop 86.50"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9002:a1 LONG open stop 86.50"
+     ]
+    },
+    {
+     "text": "$TLT: Selling half here.",
+     "options": {},
+     "reading": [
+      "REDUCE/REDUCE P:9002:a1"
+     ],
+     "targets": [
+      "REDUCE->9002:a1"
+     ],
+     "actions": [
+      {
+       "action": "REDUCE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 1 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +1"
+     ],
+     "stops": [
+      "TLT SELL 1 STOP 86.50"
+     ],
+     "working": [
+      "TLT child:SELL 1 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9002:a1 LONG 1 OPEN stop 86.50"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9002:a1 LONG open stop 86.50"
+     ]
+    },
+    {
+     "text": "$TLT: Closing the rest here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9002:a1"
+     ],
+     "targets": [
+      "CLOSE->9002:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 1 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9002:a1 LONG closed stop 86.50"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S04a_short_cover_held_then",
+   "context": "short",
+   "steps": [
+    {
+     "text": "We are now short $TLT at $88.50. Stop: $91.50. Target: $84.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @88.50",
+      "child:BUY 2 LMT @84.00 RO",
+      "child:BUY 2 STP @91.50 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT -2"
+     ],
+     "stops": [
+      "TLT BUY 2 STOP 91.50"
+     ],
+     "working": [
+      "TLT child:BUY 2 LMT @84.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 SHORT 2 OPEN stop 91.50"
+     ],
+     "publisher": [
+      "9000:a1 SHORT open stop 91.50"
+     ]
+    },
+    {
+     "text": "$TLT: Covering the tariff war short at $88.50.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @89.38 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 SHORT closed stop 91.50"
+     ]
+    },
+    {
+     "text": "We are now short $TLT at $88.50. Stop: $91.00. Target: $84.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @88.50",
+      "child:BUY 2 LMT @84.00 RO",
+      "child:BUY 2 STP @91.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT -2"
+     ],
+     "stops": [
+      "TLT BUY 2 STOP 91.00"
+     ],
+     "working": [
+      "TLT child:BUY 2 LMT @84.00 RO"
+     ],
+     "ledger": [
+      "9002:a1 SHORT 2 OPEN stop 91.00"
+     ],
+     "publisher": [
+      "9000:a1 SHORT closed stop 91.50",
+      "9002:a1 SHORT open stop 91.00"
+     ]
+    },
+    {
+     "text": "$TLT: Lowering our stop to $90.00.",
+     "options": {},
+     "reading": [
+      "MODIFY/MODIFY P:9002:a1"
+     ],
+     "targets": [
+      "MODIFY->9002:a1"
+     ],
+     "actions": [
+      {
+       "action": "MODIFY",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_PROTECTION_AMENDMENT",
+        "BROKER_APPLIED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [
+      "STOP 91.00->90.00"
+     ],
+     "position": [
+      "TLT -2"
+     ],
+     "stops": [
+      "TLT BUY 2 STOP 90.00"
+     ],
+     "working": [
+      "TLT child:BUY 2 LMT @84.00 RO"
+     ],
+     "ledger": [
+      "9002:a1 SHORT 2 OPEN stop 90.00"
+     ],
+     "publisher": [
+      "9000:a1 SHORT closed stop 91.50",
+      "9002:a1 SHORT open stop 90.00"
+     ]
+    },
+    {
+     "text": "$TLT: Covering our short here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9002:a1"
+     ],
+     "targets": [
+      "CLOSE->9002:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @89.38 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 SHORT closed stop 91.50",
+      "9002:a1 SHORT closed stop 90.00"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S05b_negclose_then_close",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: We are not closing this position.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Closing our long here at $88.50.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE[NO_OPEN_IDEA_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S06b_market_then_close_then_open",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Bonds are closing lower today.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: We are closing the long here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE[NO_OPEN_IDEA_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9003:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9003:a1 LONG open stop 86.00"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S07c_negadd_then_add",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: We are not adding to our long at $88.50.",
+     "options": {},
+     "reading": [
+      "ADD/ADD P:9000:a1"
+     ],
+     "targets": [
+      "ADD->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "ADD",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_ADD",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +4"
+     ],
+     "stops": [
+      "TLT SELL 4 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 4 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 4 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Adding to our long at $88.50.",
+     "options": {},
+     "reading": [
+      "ADD/ADD P:9000:a1"
+     ],
+     "targets": [
+      "ADD->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "ADD",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_ADD",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +6"
+     ],
+     "stops": [
+      "TLT SELL 6 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 6 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 6 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Raising our stop to $87.00.",
+     "options": {},
+     "reading": [
+      "MODIFY/MODIFY P:9000:a1"
+     ],
+     "targets": [
+      "MODIFY->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "MODIFY",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_PROTECTION_AMENDMENT",
+        "BROKER_APPLIED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [
+      "STOP 86.00->87.00"
+     ],
+     "position": [
+      "TLT +6"
+     ],
+     "stops": [
+      "TLT SELL 6 STOP 87.00"
+     ],
+     "working": [
+      "TLT child:SELL 6 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 6 OPEN stop 87.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 87.00"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S08c_short_negadd_then_add",
+   "context": "short",
+   "steps": [
+    {
+     "text": "We are now short $TLT at $88.50. Stop: $91.50. Target: $84.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @88.50",
+      "child:BUY 2 LMT @84.00 RO",
+      "child:BUY 2 STP @91.50 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT -2"
+     ],
+     "stops": [
+      "TLT BUY 2 STOP 91.50"
+     ],
+     "working": [
+      "TLT child:BUY 2 LMT @84.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 SHORT 2 OPEN stop 91.50"
+     ],
+     "publisher": [
+      "9000:a1 SHORT open stop 91.50"
+     ]
+    },
+    {
+     "text": "$TLT: We are not adding to the short at $88.50.",
+     "options": {},
+     "reading": [
+      "ADD/ADD P:9000:a1"
+     ],
+     "targets": [
+      "ADD->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "ADD",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_ADD",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @88.50"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT -4"
+     ],
+     "stops": [
+      "TLT BUY 4 STOP 91.50"
+     ],
+     "working": [
+      "TLT child:BUY 4 LMT @84.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 SHORT 4 OPEN stop 91.50"
+     ],
+     "publisher": [
+      "9000:a1 SHORT open stop 91.50"
+     ]
+    },
+    {
+     "text": "$TLT: Adding to our short at $88.50.",
+     "options": {},
+     "reading": [
+      "ADD/ADD P:9000:a1"
+     ],
+     "targets": [
+      "ADD->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "ADD",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_ADD",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @88.50"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT -6"
+     ],
+     "stops": [
+      "TLT BUY 6 STOP 91.50"
+     ],
+     "working": [
+      "TLT child:BUY 6 LMT @84.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 SHORT 6 OPEN stop 91.50"
+     ],
+     "publisher": [
+      "9000:a1 SHORT open stop 91.50"
+     ]
+    },
+    {
+     "text": "$TLT: Covering half here.",
+     "options": {},
+     "reading": [
+      "REDUCE/REDUCE P:9000:a1"
+     ],
+     "targets": [
+      "REDUCE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "REDUCE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 3 LMT @89.38 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT -3"
+     ],
+     "stops": [
+      "TLT BUY 3 STOP 91.50"
+     ],
+     "working": [
+      "TLT child:BUY 3 LMT @84.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 SHORT 3 OPEN stop 91.50"
+     ],
+     "publisher": [
+      "9000:a1 SHORT open stop 91.50"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S09d_negclose_then_followups",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: We are not closing this position.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Raising our stop to $87.00.",
+     "options": {},
+     "reading": [
+      "MODIFY/MODIFY[NO_OPEN_IDEA_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "MODIFY",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Selling half here at $88.50.",
+     "options": {},
+     "reading": [
+      "REDUCE/REDUCE[NO_OPEN_IDEA_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "REDUCE",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Closing the rest.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE[NO_OPEN_IDEA_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S10d_actor_close_then_followups",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Funds are closing their longs.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Adding to our long at $88.50.",
+     "options": {},
+     "reading": [
+      "ADD/ADD[NO_OPEN_IDEA_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "ADD",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Raising the stop to $87.00.",
+     "options": {},
+     "reading": [
+      "MODIFY/MODIFY[NO_OPEN_IDEA_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "MODIFY",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S11_negopen_then_open",
+   "context": "none",
+   "steps": [
+    {
+     "text": "$TLT: We are not going long at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN[EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00",
+      "9001:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Adding to our long at $88.50.",
+     "options": {},
+     "reading": [
+      "ADD/ADD[MULTIPLE_OPEN_IDEAS_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "ADD",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00",
+      "9001:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Closing our long here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE[MULTIPLE_OPEN_IDEAS_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00",
+      "9001:a1 LONG open stop 86.00"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S12_trace3_then",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: We are not closing, raising our stop to $87.00.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1",
+      "MODIFY/MODIFY P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1",
+      "MODIFY->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "HOLD",
+       "reasons": [
+        "ATOMIC_GROUP_REJECTED",
+        "PAPER_REDUCE_ONLY"
+       ]
+      },
+      {
+       "action": "MODIFY",
+       "status": "HOLD",
+       "reasons": [
+        "ATOMIC_GROUP_REJECTED",
+        "REFERENCED_ACTIVE_IDEA_NOT_FOUND"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 87.00"
+     ]
+    },
+    {
+     "text": "$TLT: Raising our stop to $87.00.",
+     "options": {},
+     "reading": [
+      "MODIFY/MODIFY[NO_OPEN_IDEA_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "MODIFY",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 87.00"
+     ]
+    },
+    {
+     "text": "$TLT: Closing our long here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE[NO_OPEN_IDEA_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 87.00"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S13_held_exit_then_stop_hit",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Closing the rate trade here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Rough session for bonds.",
+     "options": {
+      "market": "85.50"
+     },
+     "reading": [
+      "COMMENTARY/NO_TRADE"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "NO_TRADE",
+       "status": "NO_TRADE",
+       "reasons": [
+        "COMMENTARY_OR_SUMMARY"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "We are now long $TLT at $85.50. Stop: $84.00. Target: $90.00.",
+     "options": {
+      "market": "85.50"
+     },
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @85.50",
+      "child:SELL 2 LMT @90.00 RO",
+      "child:SELL 2 STP @84.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 84.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @90.00 RO"
+     ],
+     "ledger": [
+      "9003:a1 LONG 2 OPEN stop 84.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9003:a1 LONG open stop 84.00"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S14_held_exit_then_rally",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Closing the rate trade here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Nice move today.",
+     "options": {
+      "market": "90.20"
+     },
+     "reading": [
+      "COMMENTARY/NO_TRADE"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "NO_TRADE",
+       "status": "NO_TRADE",
+       "reasons": [
+        "COMMENTARY_OR_SUMMARY"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "We are now long $TLT at $90.20. Stop: $88.20. Target: $95.40.",
+     "options": {
+      "market": "90.20"
+     },
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @90.20",
+      "child:SELL 2 LMT @95.40 RO",
+      "child:SELL 2 STP @88.20 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 88.20"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.40 RO"
+     ],
+     "ledger": [
+      "9003:a1 LONG 2 OPEN stop 88.20"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9003:a1 LONG open stop 88.20"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S15_two_false_then_genuine",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Traders are exiting longs.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Bonds closed lower today.",
+     "options": {},
+     "reading": [
+      "RETROSPECTIVE/CLOSE"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "RECONCILE",
+       "reasons": [
+        "HISTORICAL_REPORT_NO_ORDER"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Selling half here.",
+     "options": {},
+     "reading": [
+      "REDUCE/REDUCE[NO_OPEN_IDEA_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "REDUCE",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Closing the rest here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE[NO_OPEN_IDEA_IN_CONTEXT]"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "HOLD",
+       "reasons": [
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S16_held_reduce_then_rest",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Trimming the rates position by half.",
+     "options": {},
+     "reading": [
+      "REDUCE/REDUCE P:9000:a1"
+     ],
+     "targets": [
+      "REDUCE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "REDUCE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 1 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +1"
+     ],
+     "stops": [
+      "TLT SELL 1 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 1 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 1 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: Closing the rest here.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 1 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "S17_held_close_then_reopen_then_stop",
+   "context": "long",
+   "steps": [
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.00 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9000:a1 LONG 2 OPEN stop 86.00"
+     ],
+     "publisher": [
+      "9000:a1 LONG open stop 86.00"
+     ]
+    },
+    {
+     "text": "$TLT: We are not closing this position.",
+     "options": {},
+     "reading": [
+      "CLOSE/CLOSE P:9000:a1"
+     ],
+     "targets": [
+      "CLOSE->9000:a1"
+     ],
+     "actions": [
+      {
+       "action": "CLOSE",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
+       ]
+      }
+     ],
+     "orders": [
+      "SELL 2 LMT @87.62 RO"
+     ],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00"
+     ]
+    },
+    {
+     "text": "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00.",
+     "options": {},
+     "reading": [
+      "OPEN/OPEN"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "OPEN",
+       "status": "EXECUTED",
+       "reasons": [
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
+       ]
+      }
+     ],
+     "orders": [
+      "BUY 2 LMT @88.50",
+      "child:SELL 2 LMT @95.00 RO",
+      "child:SELL 2 STP @86.50 RO"
+     ],
+     "stop_changes": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.50"
+     ],
+     "working": [
+      "TLT child:SELL 2 LMT @95.00 RO"
+     ],
+     "ledger": [
+      "9002:a1 LONG 2 OPEN stop 86.50"
+     ],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9002:a1 LONG open stop 86.50"
+     ]
+    },
+    {
+     "text": "$TLT: Quiet session.",
+     "options": {
+      "market": "86.20"
+     },
+     "reading": [
+      "COMMENTARY/NO_TRADE"
+     ],
+     "targets": [],
+     "actions": [
+      {
+       "action": "NO_TRADE",
+       "status": "NO_TRADE",
+       "reasons": [
+        "COMMENTARY_OR_SUMMARY"
+       ]
+      }
+     ],
+     "orders": [],
+     "stop_changes": [],
+     "position": [],
+     "stops": [],
+     "working": [],
+     "ledger": [],
+     "publisher": [
+      "9000:a1 LONG closed stop 86.00",
+      "9002:a1 LONG open stop 86.50"
+     ]
+    }
+   ]
+  }
+ ]
+}

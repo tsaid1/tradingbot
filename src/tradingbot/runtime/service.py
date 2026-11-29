@@ -119,7 +119,12 @@ from tradingbot.runtime.vocab_review import (
     review_record,
 )
 from tradingbot.source_events import SourcePost
-from tradingbot.tkl_interpreter import LexiconExtension, TklInterpreter, group_linked_actions
+from tradingbot.tkl_interpreter import (
+    ConfirmedIdea,
+    LexiconExtension,
+    TklInterpreter,
+    group_linked_actions,
+)
 from tradingbot.validator import in_roll_window
 
 # Outcomes that mean "this signal was not traded as instructed": each becomes an exception record.
@@ -395,7 +400,10 @@ class RuntimeService:
             if config.interpreter.lexicon_path is not None:
                 lexicon, self.mapping.anchor_lexicon = load_lexicons(
                     config.interpreter.lexicon_path, allow_candidate=allow_candidate_lexicon)
-            self.interpreter = TklInterpreter(context=self.store.load_context(), lexicon=lexicon)
+            self.interpreter = TklInterpreter(
+                context=self.store.load_context(), lexicon=lexicon,
+                confirmed_positions=(self._confirmed_positions
+                                     if config.interpreter.follow_confirmed_positions else None))
         except BaseException:
             self.coordinator.close()
             raise
@@ -1096,6 +1104,13 @@ class RuntimeService:
             return
         self.alerter.sweep("REVIEW_LOG:", set(), at)
 
+    def _confirmed_positions(self) -> dict[str, ConfirmedIdea]:
+        """[interpreter] follow_confirmed_positions: the execution ledger as the interpreter may see it
+        (read-only; the quantity moves only on broker fills)."""
+        return {p.idea_id: ConfirmedIdea(side=p.position_side, quantity=p.quantity, status=p.status,
+                                         single_contract=_single_contract_lot(p.contract, p.mapping_terms))
+                for p in self.coordinator.ledger()}
+
     def _held_contracts(self) -> dict[str, ContractRef]:
         """Each open follower idea's contract: a follow-up acts on its own idea's contract."""
         out = {}
@@ -1573,6 +1588,22 @@ class RuntimeService:
         h.next_attempt_at = None
         h.last_success_at = now.isoformat()
         self.alerter.sweep(f"FAILURE:{component}", set(), now)
+
+
+def _single_contract_lot(contract: str | None, mapping_terms: str | None) -> bool:
+    """A ledger lot's family has one contract: its recorded contract (ContractRef JSON) carries no
+    contract month, strike or right, and its recorded mapping terms (if any) select no month. False when
+    either record is missing or unreadable (R3 and R4 then never act on the lot)."""
+    try:
+        c = json.loads(contract) if contract else None
+        terms = json.loads(mapping_terms) if mapping_terms else {}
+    except ValueError:
+        return False
+    if not isinstance(c, dict) or not isinstance(terms, dict):
+        return False
+    if any(c.get(k) for k in ("expiry", "strike", "right")):
+        return False
+    return not (terms.get("contract_selection") or terms.get("contracts"))
 
 
 def _check_candidate_state_dir(config: RuntimeConfig, candidate: bool) -> None:
