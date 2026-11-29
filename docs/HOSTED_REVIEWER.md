@@ -93,6 +93,17 @@ entered is kept as a DRAFT of that form ("Draft kept at HH:MM, not submitted"): 
 when you open the form again, on any device, and it ends when the form is saved. A draft is not
 a submission: it changes no status, nobody else sees it, and it never reaches the approver.
 
+**A reopened assessment.** Opening a form whose assessment after the reveal is saved (also a
+returned one) shows your saved answers AND your saved judgments, chosen as your own: no
+"Pre-set to ..." note stands beside them, so a judgment you set by hand (for example "Unsure")
+is still chosen, and saving again without changing an answer stores the same reading and the
+same judgments (confidence is asked again, as at every save). Change an answer and the judgment
+of that question or row starts again from the rule's pre-set for the new answer, as on a first
+assessment; the others stay. A draft of the form, when one is kept, comes back as its page held
+it. The rule's pre-sets are shown instead when the stored judgments no longer fit: when an
+earlier form of the same post was saved again since (the position it leaves is what this form's
+answers follow), and for a question or row that has no stored judgment.
+
 **Resuming.** Everything shown comes from what is stored, on any device. The next unfinished step
 is:
 
