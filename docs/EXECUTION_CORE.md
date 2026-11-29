@@ -176,7 +176,13 @@ SourcePost -> PaperEventReplay.process  (gate_source, gate_action, atomic groups
     refused or rejected; or refused at the re-price while still unknown) never gets its stop
     back: that close may still work or have filled at the broker, and a stop beside it could
     reverse the position. One `PROTECTIVE_STOP_NOT_REPLACED` row says so and
-    `UNPROTECTED_POSITION` stays open, exactly as before this change. Further conditions, from
+    `UNPROTECTED_POSITION` stays open, exactly as before this change. That mark is never cleared
+    in practice (review R2-3): an operator settlement takes only an intent of unknown outcome,
+    and by the time the mark matters the resend has ended the intent, so `settle` refuses it
+    (`INTENT_NOT_UNRESOLVED`). Such a position stays unprotected, and alerted, until the idea is
+    flat in the ledger (only the bot's own orders move it: the publisher's next close); a stop or
+    an exit placed by hand at the broker is not the bot's order and is not recognised, so the
+    alert stays open beside it (OPERATIONS.md says what the operator can do). Further conditions, from
     broker reads made then: no exit of the idea is recorded, of unknown outcome or working (in the
     default mode an exit of unknown outcome stays unresolved until it is adopted or resent, so it
     counts as live throughout); the old stop is gone from the working orders and cancelled in the
@@ -194,7 +200,31 @@ SourcePost -> PaperEventReplay.process  (gate_source, gate_action, atomic groups
     again is later seen working at the broker under its own ref (a contradiction of the evidence
     it ended on), it is live again: the intent becomes WORKING, counts as committed, the stop is
     sized beside it (cancelled when everything held is committed) and `EXIT_SEEN_AFTER_ITS_END`
-    opens until the idea is flat. Only a plain execution-series stop is placed again: a
+    opens. **When such a revived exit is shown ended again (review R2-1, one stale read).** The
+    evidence is a successful sync read in which its ref is absent from the open orders and its
+    intent has left WORKING to an ended state on the broker's own record of it (its
+    completed-orders row: Rejected, Inactive, Cancelled; or its own executions covering it), or,
+    after it fell to unknown outcome, whatever the recovery decided. Then `EXIT_ENDED_AGAIN` is
+    journaled (state, broker status, ledger fill, how many times) and its
+    `EXIT_SEEN_AFTER_ITS_END` record is resolved, since it no longer shows working. The stop the
+    revival cancelled is placed again, sized and checked exactly as above (the evidence rule
+    included: never beside an attempt pending or concluded absent by no-trace lookups only), but
+    no earlier than the next successful sync and only if that read still shows the exit ended: a
+    revived exit has already shown that the broker's reports of it can contradict each other, so
+    one read showing it ended is not enough to put a stop beside it. If the next read shows it
+    working again, it is revived again and nothing was placed. A stop the revival did not cancel
+    (one that never reached the broker, or that was only resized) is not sent again. **Bound:**
+    this is followed for at most `STOP_RESTORES_AFTER_REVIVAL` = 2 such ends per exit (the stop
+    comes back at most three times in all, the first one included). At the third end after a
+    revival nothing more is placed for that exit: one `PROTECTIVE_STOP_NOT_REPLACED` row, and
+    `EXIT_SEEN_AFTER_ITS_END` opens once more with a text that stays true whatever the broker
+    shows later ("shown working after it had ended, and then ended again, 3 times ... not placed
+    again any more ... if UNPROTECTED_POSITION is open for this idea, no stop works for it"),
+    resolved only when the idea is flat. From then on the exit still counts as working whenever
+    the broker shows it working (no stop beside it), but its flips journal and raise nothing new;
+    only the intent's own state change row (`INTENT_REJECTED`) is written, as before this change.
+    The marks for all this are journal rows, so a restart at any step reaches the same state. The
+    bounded mode never revives an exit and is unchanged. Only a plain execution-series stop is placed again: a
     reference-series stop or a backstop (multi-asset) is left to a human
     (`PROTECTIVE_STOP_NOT_REPLACED`, `UNPROTECTED_POSITION` open), because placed apart, outside
     their bracket, two protective orders could sell twice what is held. For the same reason a
@@ -205,8 +235,9 @@ SourcePost -> PaperEventReplay.process  (gate_source, gate_action, atomic groups
     a target to a human. A REDUCE that leaves part of the position uncommitted only resizes the
     children (it cancels nothing), so a reduction that ends unfilled has its stop and target
     sized back up by the ordinary upkeep, in both modes. Each sync reads only the journal rows
-    added since the last one (by seq) and looks only at ideas that still hold a position, so its
-    cost does not grow with the history. Positions left without a stop by a build before this
+    added since the last one (by seq) and looks only at ideas that still hold a position (and, for
+    an end after a revival, only at the exits revived and not yet ended again), so its cost does
+    not grow with the history. Positions left without a stop by a build before this
     change carry no marker and are not healed by it: they need a human or the publisher's next
     close. Visible differences from before: in the runtime's action rows a rejected close whose
     stop came back reads `REJECTED` (protection confirmed) where it read `EXCEPTION`, and an
