@@ -99,7 +99,7 @@ returned one) shows your saved answers AND your saved judgments, chosen as your 
 is still chosen, and saving again without changing an answer stores the same reading and the
 same judgments (confidence is asked again, as at every save). Change an answer and the judgment
 of that question or row starts again from the rule's pre-set for the new answer, as on a first
-assessment; the others stay. A draft of the form, when one is kept, comes back as its page held
+assessment, and change it back and your saved judgment is chosen again; the others stay. A draft of the form, when one is kept, comes back as its page held
 it. A judgment belongs to the answer it was given for: a question or row whose answer now
 differs from the saved one (or that has no saved judgment, for example a position that is
 compared again after an earlier form of the post was saved with another market) is pre-set by

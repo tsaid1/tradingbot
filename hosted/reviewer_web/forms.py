@@ -649,7 +649,7 @@ def _invalid_message(code: str) -> str:
 
 def _saved_judgments(assessed: dict | None) -> tuple[dict, dict]:
     """(the judgments, the reading) of the reviewer's stored assessment, for the form that
-    reopens it with nothing posted. A judgment belongs to the answer it was given for: the form
+    reopens it (also through round trips and drafts). A judgment belongs to the answer it was given for: the form
     uses a stored judgment for a question or price row only while the answer it shows there
     equals the answer of that stored reading (``verdict``'s callers), else pre-sets it by the
     rule, as for a changed answer."""
@@ -666,8 +666,8 @@ def build(bundle: A.Bundle, item: dict, records: list[dict], session: A.Session,
     verdict, and the two mapping questions are asked); before it nothing of the system is read
     here. ``defaults``: the stored reading the form starts from. ``posted``: what the page sent.
     ``assessed``: the reviewer's stored assessment after the reveal that ``defaults`` is the
-    reading of (a reopened form): with nothing posted, its judgment of each answer that is still
-    the same is the form's (``_saved_judgments``)."""
+    reading of (a reopened form): its judgment of each answer that is still the same is the
+    form's, unless the page sent a judgment for that answer (``_saved_judgments``)."""
     revealed = system is not None
     earlier = A.earlier_positions(records, bundle, item, session.login)
     ctx = A.form_context(bundle, item, revealed=revealed, earlier_positions=earlier)
@@ -689,7 +689,7 @@ def build(bundle: A.Bundle, item: dict, records: list[dict], session: A.Session,
     first = _latest(records, item["item_id"], bundle, A.INDEPENDENT, session.login) \
         if revealed else None
     original = first["reading"] if first is not None else {}
-    saved, saved_reading = _saved_judgments(assessed) if revealed and posted is None else ({}, {})
+    saved, saved_reading = _saved_judgments(assessed) if revealed else ({}, {})
     anchors: dict[str, str] = {}  # field or row key -> the id of the element showing it
     order: list[tuple[str, bool]] = []  # (anchor, answered) of every asked control, in page order
 
@@ -698,13 +698,17 @@ def build(bundle: A.Bundle, item: dict, records: list[dict], session: A.Session,
         """A judgment of the system's answer, pre-set by the rubric's rule; a pre-set one says
         why. ``nothing``: the reviewer's own answer in words when the system read nothing.
         ``cells``: of a price row pre-set to CORRECT, the cells the two answers differ in (the
-        note names them; display only). ``stored``: the judgment the reviewer saved for this
-        answer (a reopened form, nothing posted): it is chosen, as the reviewer's own."""
-        chosen = given.get(f"v.{name}") if given.get(f"vt.{name}") == tag else stored
-        # Still the pre-set one when the page sent back the judgment it was given (ui.vp.*:
-        # the interface's own note of it, never stored).
-        mine = chosen in A.VERDICTS and not (chosen == pre == given.get(f"ui.vp.{name}"))
-        chosen = chosen if chosen in A.VERDICTS else pre
+        note names them; display only). ``stored``: the judgment the reviewer saved for the
+        answer shown now (a reopened form): unless the page sent a judgment for this very answer,
+        it is chosen, as the reviewer's own."""
+        chosen = given.get(f"v.{name}") if given.get(f"vt.{name}") == tag else None
+        if chosen in A.VERDICTS:
+            # Still the pre-set one when the page sent back the judgment it was given (ui.vp.*:
+            # the interface's own note of it, never stored).
+            mine = not (chosen == pre == given.get(f"ui.vp.{name}"))
+        else:
+            mine = stored in A.VERDICTS
+            chosen = stored if mine else pre
         why = "" if mine else (W.VERDICT_PRESET_EMPTY.format(mine=nothing)
                                if nothing and pre == "CONFIRM" else
                                W.verdict_preset_row(cells) if cells and pre == "CORRECT" else
