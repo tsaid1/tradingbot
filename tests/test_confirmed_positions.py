@@ -38,6 +38,7 @@ HALTED_CLOSE = {"text": CLOSE, "halt": True}
 REOPEN = "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00."
 ADD = "$TLT: Adding to our long at $88.50."
 HELD = "9000:a1"   # the opener's idea id: "<source_id>:<action_id>"
+MULTI = "MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS"
 
 
 def _statuses(step: dict) -> list[tuple[str, str]]:
@@ -67,7 +68,8 @@ def test_service_passes_a_ledger_reader_only_when_the_switch_is_on(tmp_path, fol
         else:
             assert reader() == {}
             run.run_until(30)
-            assert reader() == {HELD: ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN")}
+            assert reader() == {HELD: ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN",
+                                                    single_contract=True)}   # an ETF lot
     finally:
         run.close()
 
@@ -109,7 +111,8 @@ def _interp(ctx, held):
     return TklInterpreter(context=ctx, confirmed_positions=reader), calls
 
 
-LONG2 = {"o:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN")}
+# An ETF lot: one contract in its family (the only kind R3 and R4 act on).
+LONG2 = {"o:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN", single_contract=True)}
 
 
 @pytest.mark.parametrize("text, action", [(RAISE, Action.MODIFY), (CLOSE, Action.CLOSE),
@@ -178,7 +181,7 @@ def test_r1_two_bot_held_stated_closed_ideas_keep_the_multiple_hold():
     held = {**LONG2, "q:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN")}
     interp, _ = _interp(ctx, held)
     a = interp.interpret(_sp(CLOSE, 10)).parsed.actions[0]
-    assert a.idea_reference is None and a.ambiguities == ["MULTIPLE_OPEN_IDEAS_IN_CONTEXT"]
+    assert a.idea_reference is None and a.ambiguities == [MULTI]
 
 
 def test_switch_off_interpreter_ignores_the_ledger():
@@ -284,7 +287,7 @@ def test_legacy_two_bot_held_lots_when_the_switch_is_turned_on():
     assert run[3]["position"] == ["TLT +4"] and len(run[3]["ledger"]) == 2
     for step in run[4:]:
         assert step["orders"] == [] and step["stop_changes"] == []
-        assert _reasons(step) == [["SOURCE_AMBIGUITIES", "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"]]
+        assert _reasons(step) == [["SOURCE_AMBIGUITIES", MULTI]]
 
 
 @pytest.mark.parametrize("submit, quantity", [("REST", None), ("PARTIAL", 1)])
@@ -448,4 +451,136 @@ def test_r3_holds_a_reopening_over_legacy_lots():
     posts = [HALTED_CLOSE, REOPEN, HALTED_CLOSE, {"text": REOPEN, "restart": True, "follow": True}]
     run = run_sequence(posts, follow=None)
     assert run[4]["orders"] == [] and run[4]["position"] == ["TLT +4"]
-    assert _reasons(run[4]) == [["SOURCE_AMBIGUITIES", "CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA"]]
+    assert _reasons(run[4]) == [["SOURCE_AMBIGUITIES", "CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA", MULTI]]
+
+
+# ----------------------------------------------------------------------------- review fixes (F1-F3)
+
+# F1: R3 and R4 never act across contracts. A lot in a month- or strike-selected family is not
+# single-contract, so neither rule fires for it; R1 (same idea, so same contract) still does.
+
+FUT_LOT = {"o:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN", single_contract=False)}
+
+
+def test_f1_r3_and_r4_ignore_a_lot_that_is_not_single_contract():
+    interp, _ = _interp(_context(), FUT_LOT)
+    assert interp.interpret(_sp(OPEN_TEXT, 10)).parsed.actions[0].ambiguities == []        # no R3
+    interp, _ = _interp(_reopened_context(), FUT_LOT)
+    a = interp.interpret(_sp(CLOSE, 10)).parsed.actions[0]
+    assert a.idea_reference == "x:a1" and not a.reason.endswith("/confirmed_position")    # no R4
+    interp, _ = _interp(_context(), FUT_LOT)
+    assert interp.interpret(_sp(CLOSE, 10)).parsed.actions[0].idea_reference == "o:a1"   # R1 still
+
+
+def test_f1_single_contract_is_read_from_the_ledger_records():
+    from tradingbot.runtime.service import _single_contract_lot
+    etf = '{"symbol": "TLT", "asset_class": "ETF", "sec_type": "STK"}'
+    fut = '{"symbol": "QOF", "asset_class": "FUTURE", "sec_type": "FUT", "expiry": "20260708"}'
+    opt = '{"symbol": "QSTK", "asset_class": "OPTION", "sec_type": "OPT", "strike": "105", "right": "C"}'
+    assert _single_contract_lot(etf, None) is True
+    assert _single_contract_lot(etf, '{"family": "TLT"}') is True
+    assert _single_contract_lot(etf, '{"contract_selection": {"rule": "FRONT"}}') is False
+    assert _single_contract_lot(fut, None) is False and _single_contract_lot(opt, None) is False
+    assert _single_contract_lot(None, None) is False and _single_contract_lot("not json", None) is False
+
+
+QOIL_CLOSE = "$QOIL: Closing our long here."
+QOIL_JUN = "We are now long $QOIL Jun 2026 at 70.12. Stop 68.90. Target 74.00."
+
+
+@pytest.mark.parametrize("stop", ["70.00", "70.40"])   # the reviewer's E6d and Q3
+def test_f1_publisher_jun_idea_never_moves_or_closes_the_bot_jul_lot(stop):
+    posts = [{"text": QOIL_CLOSE, "halt": True}, QOIL_JUN, f"$QOIL: Raising our stop to {stop}.", QOIL_CLOSE]
+    off = run_sequence(posts, follow=None, context="long_qoil")
+    on = run_sequence(posts, follow=True, context="long_qoil")
+    jul = "FUT:QOF:20260708:-:-:9202"
+    for i in (2, 3, 4):   # exactly as on main: the roll-window hold, then the month is not stated
+        assert _statuses(on[i]) == _statuses(off[i]) and _reasons(on[i]) == _reasons(off[i])
+        assert on[i]["orders"] == [] and on[i]["stop_changes"] == []
+    assert "CONTRACT_SELECTION_AMBIGUOUS" in _reasons(on[3])[0]
+    assert on[4]["position"] == [f"{jul} +2"] and on[4]["stops"] == [f"{jul} SELL 2 STOP 69.80"]
+
+
+def test_f1_r1_on_the_same_contract_in_a_futures_family():
+    posts = [{"text": QOIL_CLOSE, "halt": True}, "$QOIL: Raising our stop to 70.40.", QOIL_CLOSE]
+    off = run_sequence(posts, follow=None, context="long_qoil")
+    on = run_sequence(posts, follow=True, context="long_qoil")
+    assert _statuses(off[2]) == [("MODIFY", "HOLD")] and off[3]["position"] != []
+    assert on[2]["stop_changes"] == ["STOP 69.80->70.40"] and on[2]["targets"] == [f"MODIFY->{HELD}"]
+    assert len(on[3]["orders"]) == 1 and on[3]["orders"][0].endswith("SELL 2 LMT @70.79 RO")
+    assert on[3]["position"] == []
+
+
+def test_f1_a_stated_other_month_is_refused_by_the_existing_contract_check():
+    on = run_sequence([{"text": QOIL_CLOSE, "halt": True}, "$QOIL Jun 2026: Closing our long here."],
+                      follow=True, context="long_qoil")
+    assert on[2]["orders"] == [] and "IDEA_CONTRACT_MISMATCH" in _reasons(on[2])[0]
+
+
+def test_f1_limit_a_same_month_futures_reopening_stacks_as_on_main():
+    """LIMIT (documented): with no R3 in a month-selected family, a reopening in the SAME month is
+    decided as on main and stacks a second lot."""
+    posts = [{"text": QOIL_CLOSE, "halt": True},
+             "We are now long $QOIL Jul 2026 at 71.52. Stop 70.10. Target 75.00."]
+    off = run_sequence(posts, follow=None, context="long_qoil")
+    on = run_sequence(posts, follow=True, context="long_qoil")
+    assert on[2]["position"] == off[2]["position"] == ["FUT:QOF:20260708:-:-:9202 +4"]
+
+
+# F2: several bot-held stated-closed lots carry a precise code (the reviewer's L2).
+
+def test_f2_l2_two_legacy_lots_block_the_asset_with_the_precise_code():
+    posts = [HALTED_CLOSE, REOPEN, HALTED_CLOSE, {"text": REOPEN, "restart": True, "follow": True},
+             RAISE, CLOSE, REOPEN, CLOSE]
+    run = run_sequence(posts, follow=None)
+    for i in (4, 7):   # every opening: R3 and the precise code
+        assert _reasons(run[i]) == [["SOURCE_AMBIGUITIES", "CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA", MULTI]]
+    for i in (5, 6, 8):   # every exit and stop change: the precise code
+        assert _reasons(run[i]) == [["SOURCE_AMBIGUITIES", MULTI]]
+    for step in run[4:]:
+        assert step["orders"] == [] and step["stop_changes"] == []
+        assert step["position"] == ["TLT +4"]
+    assert run[8]["stops"] == ["TLT SELL 2 STOP 86.00", "TLT SELL 2 STOP 86.50"]
+
+
+def _state_with(tmp_path, texts, halted):
+    from confirmed_position_harness import OFFSET
+    run = SequenceRun(tmp_path, texts, follow=None)
+    try:
+        for i, halt in enumerate(halted):
+            if halt:
+                run.config.paths.halt_file.write_text("invented halt\n", encoding="utf-8")
+            run.run_until(OFFSET * i + OFFSET / 2)
+            if halt:
+                run.config.paths.halt_file.unlink()
+    finally:
+        run.close()
+    return run.config.paths.state_dir
+
+
+@pytest.mark.parametrize("lots, texts, halted, code", [
+    (0, [OPENERS["long"]], [False], 0),
+    (1, [OPENERS["long"], CLOSE], [False, True], 0),
+    (2, [OPENERS["long"], CLOSE, REOPEN, CLOSE], [False, True, False, True], 1),
+])
+def test_f2_check_script_counts_lots_read_only(tmp_path, capsys, lots, texts, halted, code):
+    import hashlib
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("check_confirmed_positions",
+                                                  REPO / "scripts" / "check_confirmed_positions.py")
+    chk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(chk)
+    state = _state_with(tmp_path, texts, halted)
+
+    def files():
+        return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in state.iterdir()}
+    before = files()
+    assert chk.main(["check", str(state)]) == code
+    assert files() == before                       # nothing written, created or removed
+    out = capsys.readouterr().out
+    assert "Closing" not in out and "$TLT" not in out   # ids and counts only, never text
+    if lots:
+        assert f"TLT LONG lots={lots}" in out
+    assert out.strip().endswith(f"blocked={1 if lots > 1 else 0}")
+    assert chk.main(["check", str(tmp_path / "missing")]) == 2
+

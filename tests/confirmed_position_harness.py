@@ -47,6 +47,8 @@ OFFSET = 60.0   # seconds between posts
 OPENERS = {
     "long": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
     "short": "We are now short $TLT at $88.50. Stop: $91.50. Target: $84.00.",
+    # The invented energy future of runtime/mock_multi_asset.py (month-selected family, DIRECT).
+    "long_qoil": "We are now long $QOIL Jul 2026 at 71.52. Stop 69.80. Target 75.00.",
 }
 SERVICE = {"cadence_seconds": 5, "max_backoff_seconds": 60, "failure_alert_after": 3,
            "stuck_after_seconds": 60}
@@ -87,6 +89,11 @@ class _Quiet:
         pass
 
 
+def _name(contract) -> str:
+    """The symbol for a stock or ETF (as before); the contract key for a dated contract."""
+    return contract.contract_key if contract.expiry else contract.symbol
+
+
 def _sig(o) -> str:
     price = o.stop_price if o.order_type.value.startswith("STP") else o.limit_price
     s = f"{o.side.value} {o.quantity} {o.order_type.value}" + (f" @{price}" if price is not None else "")
@@ -94,29 +101,35 @@ def _sig(o) -> str:
         s += " RO"
     if o.parent_ref is not None:
         s = "child:" + s
-    return s
+    return (f"{_name(o.contract)} " + s) if o.contract.expiry else s
 
 
 class SequenceRun:
     """One fresh runtime service in mock mode on temporary files."""
 
-    def __init__(self, folder: Path, texts: list[str], *, follow: bool | None):
+    def __init__(self, folder: Path, texts: list[str], *, follow: bool | None, qoil: bool = False):
         self.folder = folder
         self.follow = follow
+        self.qoil = qoil
         self.clock = SimClock(START)
         self.posts = [_post(str(9000 + i), OFFSET * i, t) for i, t in enumerate(texts)]
         posts_file = folder / "posts.jsonl"
         posts_file.write_text("".join(p.model_dump_json() + "\n" for p in self.posts), encoding="utf-8")
         mapping_file = folder / "instrument_mapping.toml"
-        mapping_file.write_text(_mapping_text(), encoding="utf-8")
+        if qoil:
+            from tradingbot.runtime import mock_multi_asset as mma
+            mapping_file.write_text(mma.mapping_toml(approved=True), encoding="utf-8")
+            policy, extra = dict(mma.POLICY), {"risk": dict(mma.INVENTED_RISK_TABLE)}
+        else:
+            mapping_file.write_text(_mapping_text(), encoding="utf-8")
+            policy = dict(POLICY)
+            extra = {"mock": {"quotes": {"TLT": {"bid": MARKET, "ask": MARKET}}}, "risk": dict(EVAL_RISK_TABLE)}
         raw = {
             "mode": "mock",
             "paths": {"state_dir": str(folder / "state"), "halt_file": str(folder / "HALT"),
                       "mapping_file": str(mapping_file)},
             "source": {"kind": "replay", "file": str(posts_file), "compression": 1.0},
-            "service": dict(SERVICE), "policy": dict(POLICY), "execution": dict(EXECUTION),
-            "mock": {"quotes": {"TLT": {"bid": MARKET, "ask": MARKET}}},
-            "risk": dict(EVAL_RISK_TABLE),
+            "service": dict(SERVICE), "policy": policy, "execution": dict(EXECUTION), **extra,
         }
         if follow is not None:   # None: the key is absent (the configuration of aa7a902)
             raw["interpreter"] = {"follow_confirmed_positions": follow}
@@ -128,6 +141,10 @@ class SequenceRun:
     def _build(self) -> None:
         self.store = RuntimeStore(self.config.runtime_db)
         self.broker = SimBroker(self.config.broker_db, clock=self.clock.now)
+        if self.qoil:
+            from tradingbot.runtime import mock_multi_asset as mma
+            for c in mma.CONTRACTS:
+                self.broker.register_contract(c)
         self.source = ReplayFileSource(self.config.source.file, self.store, clock=self.clock.now, compression=1.0)
         self.service = RuntimeService(self.config, source=self.source, broker=self.broker, clock=self.clock.now,
                                       store=self.store, notifier=_Quiet())
@@ -147,8 +164,16 @@ class SequenceRun:
             self.config = self.config.model_copy(update={"interpreter": interpreter})
         self._build()
 
+    def _qoil_quotes(self) -> None:
+        from tradingbot.runtime import mock_multi_asset as mma
+        for contract, (bid, ask, last) in mma.STATIC.items():
+            self.broker.set_quote(contract.symbol, bid, ask, last=last, contract=contract,
+                                  received_at=self.clock.now())
+
     def run_until(self, offset: float) -> None:
         while (self.clock.now() - START).total_seconds() <= offset:
+            if self.qoil:
+                self._qoil_quotes()
             self.service.run_once()
             self.clock.advance(5.0)
 
@@ -158,10 +183,10 @@ class SequenceRun:
 
 def book(run: SequenceRun) -> dict:
     broker = run.broker
-    positions = sorted(f"{p.contract.symbol} {p.quantity:+d}" for p in broker.positions() if p.quantity)
-    stops = sorted(f"{o.contract.symbol} {o.side.value} {o.remaining} STOP {o.stop_price}"
+    positions = sorted(f"{_name(p.contract)} {p.quantity:+d}" for p in broker.positions() if p.quantity)
+    stops = sorted(f"{_name(o.contract)} {o.side.value} {o.remaining} STOP {o.stop_price}"
                    for o in broker.open_orders() if o.order_type.value.startswith("STP"))
-    working = sorted(f"{o.contract.symbol} {_sig(o)}" for o in broker.open_orders()
+    working = sorted(f"{_name(o.contract)} {_sig(o)}" for o in broker.open_orders()
                      if not o.order_type.value.startswith("STP"))
     ledger = sorted(f"{p.idea_id} {p.position_side.value} {p.quantity} {p.status}"
                     + (f" stop {p.stop_price}" if p.stop_price else "")
@@ -179,7 +204,7 @@ def run_sequence(posts: list, *, follow: bool | None, context: str = "long") -> 
     texts = [p["text"] for p in items]
     steps = []
     with tempfile.TemporaryDirectory(prefix="tb-confirmed-") as tmp:
-        run = SequenceRun(Path(tmp), texts, follow=follow)
+        run = SequenceRun(Path(tmp), texts, follow=follow, qoil=context == "long_qoil")
         try:
             seen: set[str] = set()
             stops: dict[str, str] = {}

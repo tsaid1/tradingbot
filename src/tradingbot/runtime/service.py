@@ -1107,7 +1107,8 @@ class RuntimeService:
     def _confirmed_positions(self) -> dict[str, ConfirmedIdea]:
         """[interpreter] follow_confirmed_positions: the execution ledger as the interpreter may see it
         (read-only; the quantity moves only on broker fills)."""
-        return {p.idea_id: ConfirmedIdea(side=p.position_side, quantity=p.quantity, status=p.status)
+        return {p.idea_id: ConfirmedIdea(side=p.position_side, quantity=p.quantity, status=p.status,
+                                         single_contract=_single_contract_lot(p.contract, p.mapping_terms))
                 for p in self.coordinator.ledger()}
 
     def _held_contracts(self) -> dict[str, ContractRef]:
@@ -1587,6 +1588,22 @@ class RuntimeService:
         h.next_attempt_at = None
         h.last_success_at = now.isoformat()
         self.alerter.sweep(f"FAILURE:{component}", set(), now)
+
+
+def _single_contract_lot(contract: str | None, mapping_terms: str | None) -> bool:
+    """A ledger lot's family has one contract: its recorded contract (ContractRef JSON) carries no
+    contract month, strike or right, and its recorded mapping terms (if any) select no month. False when
+    either record is missing or unreadable (R3 and R4 then never act on the lot)."""
+    try:
+        c = json.loads(contract) if contract else None
+        terms = json.loads(mapping_terms) if mapping_terms else {}
+    except ValueError:
+        return False
+    if not isinstance(c, dict) or not isinstance(terms, dict):
+        return False
+    if any(c.get(k) for k in ("expiry", "strike", "right")):
+        return False
+    return not (terms.get("contract_selection") or terms.get("contracts"))
 
 
 def _check_candidate_state_dir(config: RuntimeConfig, candidate: bool) -> None:

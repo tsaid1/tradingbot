@@ -348,6 +348,10 @@ class ConfirmedIdea:
     side: PositionSide
     quantity: int
     status: str
+    # The lot's family has one contract (a stock or ETF: no contract month, strike or right, and no
+    # month selection in its recorded mapping terms). R3 and R4 act only on such lots; False when
+    # unknown. R1 does not need it (it refers to the same idea, so to the same contract).
+    single_contract: bool = False
 
 
 # The bot's confirmed positions, keyed by the same idea id the publisher-book view uses
@@ -700,10 +704,14 @@ class TklInterpreter:
                 side = side or matches[0].side
                 if underlying in _FOLLOW_ACTIONS and _nothing_held(held, idea_reference):
                     # R4: the publisher's open idea is one the bot never took (an opening R3 held);
-                    # the bot's shares are the stated-closed lot on the same side.
-                    recovered = self._stated_closed_held(asset, post.published_at, matches[0].side, held)
-                    if len(recovered) == 1:
-                        follow = recovered[0].idea_id
+                    # the bot's shares are the stated-closed lot on the same side. Never across
+                    # contracts: only a lot in a single-contract family (no month or strike) is used.
+                    lots = _single_contract(self._stated_closed_held(asset, post.published_at, matches[0].side,
+                                                                     held), held)
+                    if len(lots) == 1:
+                        follow = lots[0].idea_id
+                    elif lots and message_class != MessageClass.RETROSPECTIVE:
+                        ambiguities.append(MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS)
             elif not matches:
                 recovered = self._stated_closed_held(asset, post.published_at, side, held) \
                     if underlying in _FOLLOW_ACTIONS else []
@@ -712,7 +720,7 @@ class TklInterpreter:
                     side = side or recovered[0].side
                 elif recovered:
                     if message_class != MessageClass.RETROSPECTIVE:
-                        ambiguities.append("MULTIPLE_OPEN_IDEAS_IN_CONTEXT")
+                        ambiguities.append(MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS)
                 elif message_class != MessageClass.RETROSPECTIVE:
                     ambiguities.append("NO_OPEN_IDEA_IN_CONTEXT")
             else:
@@ -733,11 +741,16 @@ class TklInterpreter:
         if asset is not None and message_class == MessageClass.OPEN and side is not None \
                 and self.context.open_ideas(asset, post.published_at, side):
             ambiguities.append("EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT")
-        if asset is not None and message_class == MessageClass.OPEN and side is not None \
-                and self._stated_closed_held(asset, post.published_at, side, held):
+        r3_lots = _single_contract(self._stated_closed_held(asset, post.published_at, side, held), held) \
+            if asset is not None and message_class == MessageClass.OPEN and side is not None else []
+        if r3_lots:
             # R3: the bot still holds shares of an idea the publisher stated closed on this asset and
-            # side; a new opening is not placed on top of them (the gateway holds it).
+            # side; a new opening is not placed on top of them (the gateway holds it). Only a lot in a
+            # single-contract family counts: in a month- or strike-selected family the new idea may be
+            # another contract, so a reopening there is decided as on main.
             ambiguities.append(CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA)
+            if len(r3_lots) > 1:
+                ambiguities.append(MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS)
         if follow is not None and targets is not None and message_class in _FOLLOW_CLASSES:
             targets[action_id] = follow   # the trade action carries the bot-held idea; the reading keeps None
         if message_class == MessageClass.OPEN and side is None:
@@ -761,13 +774,16 @@ class TklInterpreter:
 
         R1: an EXIT or STOP CHANGE (CLOSE, REDUCE, MODIFY, and the past-tense exit that becomes
         EXIT_ANNOUNCEMENT) on an asset where the publisher's book has no open idea refers to the one
-        such idea. Never an ADD (R2: no rule of this switch creates or increases exposure).
+        such idea; several hold (MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS). Never an ADD
+        (R2: no rule of this switch creates or increases exposure).
         R3: a new OPENING on an asset and side with such an idea is held
         (CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA): no second lot on top of the old one.
         R4: when the publisher's book has one open idea the bot holds nothing of (no ledger record, or
         closed / never filled, nothing working: typically the opening R3 held) and there is exactly one
         such idea on its side, an exit or stop change ACTS on that bot-held idea (the trade action)
-        while the reading keeps the publisher's idea (``observe`` closes or amends it in the book)."""
+        while the reading keeps the publisher's idea (``observe`` closes or amends it in the book).
+        R3 and R4 never act across contracts: they count only lots whose family has a single contract
+        (``ConfirmedIdea.single_contract``); in a month- or strike-selected family only R1 and R2 apply."""
         if held is None:
             return []
         out = []
@@ -881,6 +897,16 @@ _FOLLOW_CLASSES = frozenset({MessageClass.CLOSE, MessageClass.REDUCE, MessageCla
 _FOLLOW_ACTIONS = frozenset({Action.CLOSE, Action.REDUCE, Action.MODIFY})
 # R3's ambiguity code: the gateway holds the opening (SOURCE_AMBIGUITIES) like any other ambiguity.
 CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA = "CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA"
+# Two or more lots the bot holds of ideas the publisher stated closed, on one asset and side: R1 and R4
+# cannot tell which lot an exit or stop change means, and R3 holds every opening there. Held until a
+# person resolves the lots (docs/RUNTIME.md, "Confirmed positions"; scripts/check_confirmed_positions.py).
+MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS = "MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS"
+
+
+def _single_contract(ideas: list[IdeaView], held: dict[str, ConfirmedIdea] | None) -> list[IdeaView]:
+    """R3 / R4 only: the ideas whose bot-held lot is in a single-contract family (no month or strike
+    selection), so a new publisher idea on the same asset is certainly the same contract."""
+    return [i for i in ideas if held is not None and held[i.idea_id].single_contract]
 
 
 def _nothing_held(held: dict[str, ConfirmedIdea] | None, idea_id: str) -> bool:
