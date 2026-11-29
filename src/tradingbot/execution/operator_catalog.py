@@ -39,6 +39,10 @@ EXCEPTION_ACTIONS: dict[str, tuple[str, str]] = {
     "STALE_AFTER_UNKNOWN_OUTCOME": (ACKNOWLEDGE, "nothing was sent; acknowledge"),
     "MODIFY_NOT_CONFIRMED": (ACKNOWLEDGE, "compare the working stop with the ledger; acknowledge"),
     "PROTECTIVE_LEVEL_NOT_LOOSENED": (ACKNOWLEDGE, "review the kept level; acknowledge"),
+    # The stop was placed again after an exit ended unfilled; the target was not (default mode).
+    "PROTECTIVE_TARGET_NOT_REPLACED": (
+        ACKNOWLEDGE, ("the stop alone protects the position; the target is not worked. Review; "
+                      "acknowledge")),
     # Closes on its own once the entry's outcome is known and the idea is flat.
     "EXIT_WHILE_ENTRY_UNKNOWN": (
         ACKNOWLEDGE, ("the publisher exited while the entry's outcome was unknown: check the "

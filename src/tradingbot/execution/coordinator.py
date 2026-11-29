@@ -170,6 +170,11 @@ EXIT_OUTCOME_UNKNOWN = "EXIT_OUTCOME_UNKNOWN"
 # applied for it (its executions have not caught up). No stop is placed again meanwhile; it
 # resolves once the ledger has applied them (or the idea is flat).
 EXIT_FILLS_NOT_APPLIED = "EXIT_FILLS_NOT_APPLIED"
+# Default exit mode: an exit ended without flattening the idea and its stop was placed again, but
+# the target the exit netting cancelled was not (a target placed apart from the stop, outside their
+# one-cancels-other bracket, could sell together with it more than is held). A record for a human;
+# it blocks nothing.
+PROTECTIVE_TARGET_NOT_REPLACED = "PROTECTIVE_TARGET_NOT_REPLACED"
 # Touch mode: once the netting has cleared the way (the stop's cancel confirmed, the position
 # unchanged), the exit is priced again from fresh reads for at most this long, one every
 # EXIT_REQUOTE_INTERVAL_SECONDS (at least one read); none usable: nothing is sent (EXIT_WITHOUT_QUOTE,
@@ -268,12 +273,17 @@ class ExecutionConfig(StrictModel):
     # sync. Not confirmed: EXIT_CANCEL_UNCONFIRMED is opened, the cancel is asked again at the next
     # sync and nothing is placed for the idea. In this mode an exit of unknown outcome is never
     # resent either (EXIT_OUTCOME_UNKNOWN): it resolves on broker evidence only.
+    # In both modes an exit that ENDS without flattening the idea (rejected, cancelled, refused or
+    # halted; never one reported filled, never while any exit of the idea may be live) gives the
+    # idea back the stop its netting cancelled (``_settle_ended_exits``). Only in the default mode a
+    # stop is also placed again when the idea had a target (the target is not; see
+    # PROTECTIVE_TARGET_NOT_REPLACED); the bounded mode leaves that case to a human, as before.
     exit_validity_seconds: float | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def _touch_needs_a_bounded_life(self):
-        # The never-resend rule for exits and the stop placed again belong to the bounded mode: a
-        # touch exit without it (no bounded life, resent after no-trace lookups) is refused.
+        # The never-resend rule for exits belongs to the bounded mode: a touch exit without it (no
+        # bounded life, resent after no-trace lookups) is refused.
         if self.exit_price_policy == "TOUCH" and self.exit_validity_seconds is None:
             raise ValueError('exit_price_policy="TOUCH" requires exit_validity_seconds')
         return self
@@ -703,10 +713,10 @@ class ExecutionCoordinator:
             synced = self.sync(_rerun=False)
             self._stamp_cancelled(expired, ENTRY_EXPIRED_UNFILLED)
             return synced
-        if self.config.exit_validity_seconds is not None:
-            # After the fills and order states above: an exit that ended on its expiry cancel is
-            # stamped and its idea's stop placed again, before protection is checked below.
-            self._settle_ended_exits()
+        # After the fills and order states above: an exit that ended without flattening its idea
+        # gives the idea its stop back (bounded mode: also an exit ended on its expiry cancel is
+        # stamped), before protection is checked below. Both exit modes.
+        self._settle_ended_exits()
         positions = {p.idea_id: p for p in self.store.positions()}
         for idea_id in sorted(
             touched | {i for i, p in positions.items() if p.status in ("OPEN", "PENDING")}
@@ -846,16 +856,19 @@ class ExecutionCoordinator:
         return asked
 
     def _settle_ended_exits(self) -> None:
-        """Bounded exit mode, every sync, after the fills and order states are applied.
+        """Both exit modes, every sync, after the fills and order states are applied.
 
-        1. Every exit whose expiry cancel was asked and that is terminal now by broker evidence:
+        1. Bounded mode only (no exit is cancelled for its expiry otherwise): every exit whose
+           expiry cancel was asked and that is terminal now by broker evidence:
            EXIT_CANCEL_UNCONFIRMED is closed; a CANCELLED one (nothing or part filled) takes the
            public reason EXIT_UNFILLED_CANCELLED.
         2. Every exit that ENDED (cancelled, filled, rejected, refused or halted) after its netting
            cancelled the idea's stop (journal EXIT_STOP_CANCELLED) gives the idea its stop back:
            ``_restore_stop`` places it again, once per exit, when the idea still holds a position.
            Nothing is placed while any exit of the idea is working, recorded, unresolved or of
-           unknown outcome (``_restore_stop`` and the open-exception check here)."""
+           unknown outcome (``_restore_stop`` and the open-exception check here). In the default
+           mode an exit of unknown outcome stays UNRESOLVED until it is adopted or resent, so it
+           counts as live throughout (``committed_exit_quantity``)."""
         terminal = frozenset({IntentState.CANCELLED, IntentState.FILLED, IntentState.REJECTED,
                               IntentState.REFUSED, IntentState.HALTED})
         now = self.clock()
@@ -887,7 +900,7 @@ class ExecutionCoordinator:
                 self._restore_stop(intent)
 
     def _mark_stop_cancelled_for_exits(self, idea_id: str, stop: str) -> None:
-        """Bounded exit mode: the idea's stop was cancelled to make room for its live exit(s);
+        """Both exit modes: the idea's stop was cancelled to make room for its live exit(s);
         each of them owes the idea its stop back if it ends without flattening it."""
         live = UNRESOLVED_STATES | {IntentState.WORKING}
         for i in self.store.intents(frozenset(live)):
@@ -902,7 +915,9 @@ class ExecutionCoordinator:
         what the idea still holds, at the ledger's confirmed stop price, under a new ref
         (``<entry>.STP<n>``) that becomes the idea's stop. Only when every condition holds, from
         broker reads made now: the idea holds a plain execution-series stop and nothing else (no
-        target, no backstop), no other exit of the idea may be live, its old stop is gone from the
+        target, no backstop; in the default exit mode a target is allowed: the stop alone is
+        placed again and PROTECTIVE_TARGET_NOT_REPLACED records the missing target), no other
+        exit of the idea may be live, its old stop is gone from the
         working orders and terminal (cancelled) in the completed orders, and the broker's position
         less every working order on the exit side covers it. Written ahead; never resent: a lost
         acknowledgement is adopted by its ref if it appears, a definite failure is not retried.
@@ -910,6 +925,9 @@ class ExecutionCoordinator:
         ref, idea = exit_intent.order_ref, exit_intent.idea_id
         pos = self.store.position(idea)
         now = self.clock()
+        # The bounded mode (the paper experiments) keeps its rule: only a plain stop and nothing
+        # else is placed again. The default mode also gives back the stop of an idea with a target.
+        targets_left = self.config.exit_validity_seconds is None
 
         def skip(why: str) -> None:  # journaled once per reason; checked again next sync
             if not any(e.event == "PROTECTIVE_STOP_NOT_REPLACED" and e.detail.get("reason") == why
@@ -921,7 +939,8 @@ class ExecutionCoordinator:
             self.store.resolve_exceptions(now, EXIT_FILLS_NOT_APPLIED, idea_id=idea)
         if pos is None or pos.quantity <= 0 or pos.stop_price is None or not pos.stop_ref:
             return  # flat, or no stop to restore: nothing to protect
-        if pos.protection_series == "REFERENCE" or pos.target_ref or pos.backstop_ref:
+        if pos.protection_series == "REFERENCE" or pos.backstop_ref \
+                or (pos.target_ref and not targets_left):
             return skip("only a plain stop is placed again; a target, backstop or reference "
                         "condition is left to a human")
         if self.store.committed_exit_quantity(idea) > 0:
@@ -1010,6 +1029,18 @@ class ExecutionCoordinator:
                            stop_price=str(stop_price),
                            rule="the stop cancelled for an exit that ended unfilled is placed "
                            "again for what is held; once, never resent")
+        if pos.target_ref and not any(o.order_ref == pos.target_ref for o in open_orders):
+            # Default mode only (the bounded mode skipped above): the target stays out.
+            detail = (f"the stop {new_ref} is placed again for {cover} after {ref} ended without "
+                      f"flattening the idea; its target {pos.target_ref} at {pos.target_price}, "
+                      "cancelled for that exit, is not placed again (apart from the stop, outside "
+                      "their one-cancels-other bracket, the two could sell more than is held). "
+                      "The stop alone protects the position and the target level is not worked; "
+                      "a later target change fails (MODIFY_NOT_CONFIRMED).")
+            if self.store.raise_exception(now, PROTECTIVE_TARGET_NOT_REPLACED, detail,
+                                          idea_id=idea, order_ref=ref):
+                self.store.log(now, PROTECTIVE_TARGET_NOT_REPLACED, order_ref=ref, idea_id=idea,
+                               target_ref=pos.target_ref, target_price=pos.target_price)
         try:
             acks = self.broker.submit(order, [])
         except AckLost as exc:
@@ -1946,8 +1977,9 @@ class ExecutionCoordinator:
             if left == 0:
                 if not self._cancel_confirmed(ref, idea, "position fully committed to exits"):
                     return [f"PROTECTIVE_CANCEL_UNCONFIRMED:{ref}"]
-                if self.config.exit_validity_seconds is not None:
-                    self._mark_stop_cancelled_for_exits(idea, ref)
+                # Both exit modes: the live exits owe the idea this order back if they end
+                # without flattening it (``_settle_ended_exits``).
+                self._mark_stop_cancelled_for_exits(idea, ref)
             elif o.remaining > left and not self._resize_confirmed(o, left, idea):
                 return [f"PROTECTIVE_RESIZE_UNCONFIRMED:{ref}"]
         # A cancel or resize can lose the race with a fill: only an unchanged position may exit.
@@ -2386,9 +2418,8 @@ class ExecutionCoordinator:
             error=error,
             rule="definite submit error: outcome known, recorded, never resent",
         )
-        if intent.action in (Action.REDUCE, Action.CLOSE) \
-                and self.config.exit_validity_seconds is not None:
-            self.sync()  # terminal now: the stop cancelled for it is placed again
+        if intent.action in (Action.REDUCE, Action.CLOSE):
+            self.sync()  # terminal now: the stop cancelled for it is placed again (both modes)
 
     def _beyond_horizon(self, intent: Intent, checked: list[str], since: float) -> None:
         """Older than the broker's lookup history: absence cannot be proven. Never resent; it stays
@@ -2679,7 +2710,7 @@ class ExecutionCoordinator:
                     reason="position fully committed to working exits" if cover == 0
                     else "the broker holds nothing this order may cover",
                 )
-                if done and cover == 0 and self.config.exit_validity_seconds is not None:
+                if done and cover == 0:  # both exit modes (see _net_exit)
                     self._mark_stop_cancelled_for_exits(idea_id, ref)
                 changed |= done
                 reduced |= done and cover > 0
