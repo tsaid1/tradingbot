@@ -472,7 +472,10 @@ def test_nothing_is_placed_while_the_close_is_of_unknown_outcome_and_the_resend_
     h.coord.close()
 
 
-def test_a_resent_close_that_is_rejected_gets_the_stop_back_once_nothing_is_live(tmp_path):
+def test_a_resent_close_that_is_rejected_after_no_trace_does_not_get_the_stop_back(tmp_path):
+    """Review SHOULD FIX 1: the first attempt's absence is only inferred from no-trace lookups,
+    so the resend's rejection proves nothing about it: no stop, UNPROTECTED_POSITION open as on
+    main, and one journal row says why."""
     h = two(tmp_path)
     opened(h)
     first = close(h, behaviour="LOST_ACK_NOT_PLACED")
@@ -483,8 +486,11 @@ def test_a_resent_close_that_is_rejected_gets_the_stop_back_once_nothing_is_live
         h.coord.recover()
         assert not (stops(h) and live_exit(h))
     assert h.coord.intent(first.order_ref).state == IntentState.REJECTED
-    assert len(stops(h)) == 1 and stops(h)[0].remaining == 2
-    assert h.broker.submit_calls == 4  # bracket, close, resend, the stop placed again
+    assert not stops(h) and UNPROTECTED_POSITION in kinds(h)
+    assert h.broker.submit_calls == 3  # bracket, close, resend: nothing placed
+    rows = [e for e in h.coord.store.journal(first.order_ref)
+            if e.event == "PROTECTIVE_STOP_NOT_REPLACED"]
+    assert len(rows) == 1 and "no-trace" in rows[0].detail["reason"]
     h.coord.close()
 
 
@@ -691,3 +697,324 @@ def test_runtime_a_reference_series_family_is_left_unprotected_and_alerted(tmp_p
         assert not any(e.event == "PROTECTIVE_STOP_REPLACE_SUBMIT" for e in ex.journal())
     finally:
         run.close()
+
+
+# ---------------------------------------------------------------- review round 2: the evidence rule
+
+
+def _ghost(h: Harness, refs: set[str]) -> None:
+    """The broker reports nothing of the orders under ``refs`` (open orders, executions,
+    completed orders) while they exist and work: a placed order whose acknowledgement was lost
+    and that the broker does not show yet. Emptying ``refs`` makes them visible again."""
+    b = h.broker
+    oo, ex, co = b.open_orders, b.executions, b.completed_orders
+    b.open_orders = lambda: [o for o in oo() if o.order_ref not in refs]
+    b.executions = lambda since=None: [f for f in ex(since) if f.order_ref not in refs]
+    b.completed_orders = lambda since=None: [o for o in co(since) if o.order_ref not in refs]
+
+
+def _close_ref() -> str:
+    from tradingbot.execution.coordinator import order_ref_for
+    return order_ref_for("c1", 1, "close1")
+
+
+def _falls(h: Harness) -> None:
+    h.broker.set_quote(SYMBOL, "47.00", "47.04")  # through every stop of these tests
+
+
+def _held(h: Harness) -> int:
+    return sum(p.quantity for p in h.broker.positions() if p.contract.symbol == SYMBOL)
+
+
+def _no_stop_reason(h: Harness, ref: str) -> list[str]:
+    return [e.detail["reason"] for e in h.coord.store.journal(ref)
+            if e.event == "PROTECTIVE_STOP_NOT_REPLACED"]
+
+
+@pytest.mark.parametrize("seen_before_fill", [True, False], ids=["l03", "l03b"])
+def test_a_halted_resend_after_no_trace_places_no_stop_and_the_ghost_close_ends_flat(
+        tmp_path, seen_before_fill):
+    """Review l03 / l03b: the close is placed, its ack lost, the broker does not report it; the
+    no-trace resend is halted. Before round 2 a full stop came back beside the hidden close and
+    both filled (-2). Now nothing is placed and the account ends flat, as on main."""
+    h = two(tmp_path)
+    opened(h)
+    hidden = {_close_ref()}
+    _ghost(h, hidden)
+    close(h, behaviour="LOST_ACK_PLACED_RESTING")
+    h.halt()
+    for _ in range(4):
+        h.clock.advance(5)
+        h.coord.recover()
+    intent = h.coord.intent(_close_ref())
+    assert intent.state == IntentState.HALTED
+    assert not stops(h) and UNPROTECTED_POSITION in kinds(h)
+    assert len(_no_stop_reason(h, _close_ref())) == 1
+    if seen_before_fill:
+        hidden.clear()
+        h.clock.advance(5)
+        h.coord.sync()
+        assert not stops(h)
+    h.broker.fill(_close_ref())
+    _falls(h)
+    hidden.clear()
+    h.coord.sync()
+    assert _held(h) == 0 and h.coord.ledger()[0].quantity == 0
+    assert "LEDGER_REVERSAL" not in kinds(h)
+    assert len(_no_stop_reason(h, _close_ref())) == 1  # one row, once
+    h.coord.close()
+
+
+def test_a_resend_refused_for_lack_of_a_quote_places_no_stop_and_ends_flat(tmp_path):
+    """Review l04: the same hidden close; the resend is refused at the re-price (no quote)."""
+    h = two(tmp_path)
+    opened(h)
+    hidden = {_close_ref()}
+    _ghost(h, hidden)
+    close(h, behaviour="LOST_ACK_PLACED_RESTING")
+    h.clock.advance(5)
+    h.coord.recover()
+    h.broker.set_quote(SYMBOL, None, None)
+    h.clock.advance(125)
+    h.coord.recover()
+    assert h.coord.intent(_close_ref()).state == IntentState.REFUSED
+    h.broker.set_quote(SYMBOL, "49.98", "50.02")
+    h.clock.advance(5)
+    h.coord.sync()
+    assert not stops(h) and UNPROTECTED_POSITION in kinds(h)
+    hidden.clear()
+    h.clock.advance(5)
+    h.coord.sync()
+    h.broker.fill(_close_ref())
+    _falls(h)
+    h.coord.sync()
+    assert _held(h) == 0 and h.coord.ledger()[0].quantity == 0
+    h.coord.close()
+
+
+def test_a_close_that_was_never_sent_gets_its_stop_back_after_its_resend_is_rejected(tmp_path):
+    """Rule, first branch: the process died after the netting cancelled the stop and before the
+    request was made (attempts 0, nothing at the broker by construction); the recovered send is
+    rejected: the stop comes back, as no attempt can be alive."""
+    h = two(tmp_path)
+    opened(h)
+    ref = h.record_never_sent("c1", action("close1", Action.CLOSE, idea="p1:open"))
+    assert not stops(h)
+    h.broker.script_next_submit("REJECT")
+    h.coord.recover()
+    assert h.coord.intent(ref).state == IntentState.REJECTED
+    assert len(stops(h)) == 1 and stops(h)[0].remaining == 2
+    assert _no_stop_reason(h, ref) == []
+    h.coord.close()
+
+
+def test_a_lost_ack_settled_by_the_broker_record_gets_its_stop_back(tmp_path):
+    """Rule, second branch: the acknowledgement was lost but the broker's completed orders show
+    the close rejected (the attempt's own evidence, adopted): the stop comes back."""
+    h = two(tmp_path)
+    opened(h)
+    out = close(h, behaviour="LOST_ACK_REJECTED")
+    assert h.coord.intent(out.order_ref).state == IntentState.REJECTED
+    assert "ADOPTED_FROM_BROKER" in h.events(out.order_ref)
+    assert len(stops(h)) == 1
+    h.coord.close()
+
+
+def test_an_operator_settlement_lets_the_stop_back_and_a_ghost_then_cancels_it(tmp_path):
+    """The operator declares the hidden close NOT_AT_BROKER (a human's broker check): the stop
+    comes back. When the close then shows up, the existing contradiction path makes it live
+    again and the stop is cancelled beside it; it fills; the account ends flat (review l05)."""
+    from tradingbot.execution import settlement as S
+    h = two(tmp_path)
+    opened(h)
+    hidden = {_close_ref()}
+    _ghost(h, hidden)
+    out = close(h, behaviour="LOST_ACK_PLACED_RESTING")
+    h.clock.advance(3)
+    r = S.settle_intent(h.coord, request_id="inv-set-7741", order_ref=out.order_ref,
+                        outcome="NOT_AT_BROKER",
+                        confirmation=cat.settle_phrase(out.order_ref, "NOT_AT_BROKER", None, None),
+                        note="invented: nothing under that ref", operator="inv-operator")
+    assert r.status == "APPLIED"
+    h.coord.sync()
+    assert len(stops(h)) == 1
+    hidden.clear()
+    h.clock.advance(5)
+    h.coord.sync()
+    assert not stops(h) and "SETTLED_INTENT_CONTRADICTED" in kinds(h)
+    h.broker.fill(out.order_ref)
+    _falls(h)
+    h.coord.sync()
+    assert _held(h) == 0
+    h.coord.close()
+
+
+def _revive(h: Harness, ref: str, status: str = "Submitted") -> None:
+    """Test control: the broker shows an ended order working again (a contradiction)."""
+    with h.broker._tx() as c:
+        c.execute("UPDATE sim_orders SET status=?, updated_at=? WHERE order_ref=? AND "
+                  "status IN ('Rejected','Cancelled','Inactive')",
+                  (status, h.clock.now().isoformat(), ref))
+
+
+def test_an_ended_exit_seen_working_again_is_live_and_the_stop_is_cancelled_beside_it(tmp_path):
+    """Second line: the close is acknowledged REJECTED (the stop comes back), then the broker
+    shows it working. It is live again (WORKING, committed), the stop placed again is cancelled,
+    EXIT_SEEN_AFTER_ITS_END opens; once it fills the idea is flat and the record resolves."""
+    from tradingbot.execution.coordinator import EXIT_SEEN_AFTER_ITS_END
+    h = two(tmp_path)
+    opened(h)
+    out = close(h, behaviour="REJECT")
+    assert len(stops(h)) == 1
+    h.broker.set_quote(SYMBOL, "48.61", "48.63")  # below the close's limit, above the stop
+    _revive(h, out.order_ref)
+    h.clock.advance(5)
+    h.coord.sync()
+    assert h.coord.intent(out.order_ref).state == IntentState.WORKING
+    assert EXIT_SEEN_AFTER_ITS_END in kinds(h) and not stops(h)
+    assert beyond_position(h) <= 0
+    assert cat.action_for(EXIT_SEEN_AFTER_ITS_END)[0] == cat.EVIDENCE
+    h.broker.fill(out.order_ref)
+    _falls(h)
+    h.coord.sync()
+    assert _held(h) == 0 and h.coord.ledger()[0].quantity == 0
+    assert EXIT_SEEN_AFTER_ITS_END not in kinds(h)
+    h.coord.close()
+
+
+def test_the_rest_of_a_part_filled_exit_seen_working_again_shrinks_the_stop_to_nothing(tmp_path):
+    h = two(tmp_path)
+    opened(h)
+    out = close(h, behaviour="REST")
+    h.broker.fill(out.order_ref, quantity=1)
+    h.coord.sync()
+    reject_working(h, out.order_ref)
+    h.coord.sync()
+    assert [s.remaining for s in stops(h)] == [1]
+    _revive(h, out.order_ref, "PartiallyFilled")
+    h.clock.advance(5)
+    h.coord.sync()
+    assert not stops(h) and beyond_position(h) <= 0
+    h.coord.close()
+
+
+# ---------------------------------------------------------------- review round 2: mutants
+
+
+def test_no_stop_while_another_exit_of_the_idea_is_still_working(tmp_path):
+    """Kills M6: two reductions of 1; the second commits the rest (the stop is cancelled for
+    both) and is rejected while the first still works: nothing is placed beside the first.
+    When the first is rejected too, the stop comes back for 2."""
+    h = two(tmp_path)
+    opened(h, target=None)
+    h.broker.script_next_submit("REST")
+    first = h.execute("r1", action("half1", Action.REDUCE, idea="p1:open", fraction="0.5"))
+    assert [s.remaining for s in stops(h)] == [1]
+    h.broker.script_next_submit("REJECT")
+    second = h.execute("r2", action("half2", Action.REDUCE, idea="p1:open", fraction="0.5"))
+    assert second.state == IntentState.REJECTED
+    assert h.coord.intent(first.order_ref).state == IntentState.WORKING
+    assert not stops(h), "a stop beside a working exit"
+    idle(h)
+    assert not stops(h)
+    reject_working(h, first.order_ref)
+    h.coord.sync()
+    assert [s.remaining for s in stops(h)] == [2]
+    h.coord.close()
+
+
+def test_the_restored_stop_is_capped_by_the_ledger_when_the_broker_reads_lag(tmp_path):
+    """Kills M5c: 1 of 2 filled and applied (ledger 1); the broker's position read still says 2
+    and its order rows still report 0 filled; then the rest is rejected. The ledger is the
+    smallest term: a stop for 1, never 2."""
+    h = two(tmp_path)
+    opened(h)
+    out = close(h, behaviour="REST")
+    h.broker.fill(out.order_ref, quantity=1)
+    h.coord.sync()
+    assert h.coord.ledger()[0].quantity == 1
+    reject_working(h, out.order_ref)
+    b = h.broker
+    real_pos, real_open, real_done = b.positions, b.open_orders, b.completed_orders
+
+    def no_fill(o):
+        return o.model_copy(update={"filled_quantity": 0}) if o.order_ref == out.order_ref else o
+
+    b.positions = lambda: [p.model_copy(update={"quantity": 2}) for p in real_pos()]
+    b.open_orders = lambda: [no_fill(o) for o in real_open()]
+    b.completed_orders = lambda since=None: [no_fill(o) for o in real_done(since)]
+    h.coord.sync()
+    placed = [e for e in h.coord.store.journal() if e.event == "PROTECTIVE_STOP_REPLACE_SUBMIT"]
+    assert [e.detail["quantity"] for e in placed] == [1]
+    h.coord.close()
+
+
+def test_the_marker_written_by_the_netting_itself_is_the_one_that_counts(tmp_path):
+    """Kills M2a: the upkeep's cancel of the stop fails (the broker refuses the first cancel),
+    so the exit netting cancels it itself; only the netting's marker records that the close owes
+    the stop. The close is rejected: the stop comes back."""
+    h = two(tmp_path)
+    opened(h, target=None)
+    h.broker.script_next_cancel("REJECT")  # the upkeep's cancel fails; the netting's succeeds
+    out = close(h, behaviour="REJECT")
+    assert out.state == IntentState.REJECTED, out
+    assert "PROTECTIVE_CANCELLED_FAILED" in h.events()
+    assert len(stops(h)) == 1
+    h.coord.close()
+
+
+# ---------------------------------------------------------------- review round 2: the record, the cost
+
+
+@pytest.mark.parametrize("behaviour", ["REJECT", "LOST_ACK_NOT_PLACED"])
+def test_the_target_record_is_true_when_the_stop_does_not_reach_the_broker(tmp_path, behaviour):
+    h = two(tmp_path)
+    opened(h)
+    h.broker.script_next_submit("REJECT")
+    h.broker.script_next_submit(behaviour)
+    close(h)
+    [e] = [e for e in h.coord.store.exceptions(open_only=True)
+           if e.kind == PROTECTIVE_TARGET_NOT_REPLACED]
+    assert "placed again for" not in e.detail and "Only the stop is sent again" in e.detail
+    assert "UNPROTECTED_POSITION" in e.detail and UNPROTECTED_POSITION in kinds(h)
+    h.coord.close()
+
+
+def test_the_target_record_resolves_when_the_idea_is_flat(tmp_path):
+    h = two(tmp_path)
+    opened(h)
+    close(h, behaviour="REJECT")
+    assert PROTECTIVE_TARGET_NOT_REPLACED in kinds(h)
+    assert close(h, 2).state == IntentState.FILLED
+    assert PROTECTIVE_TARGET_NOT_REPLACED not in kinds(h)
+    h.coord.close()
+
+
+def test_a_sync_reads_no_journal_per_exit_of_the_history(tmp_path):
+    """Review SHOULD FIX 2: twenty closed ideas; a sync reads the journal once incrementally
+    (journal_since), never once per ended exit, and never the whole journal."""
+    h = Harness(tmp_path, policy=MockPolicy(quantity=1, quantity_per_add=1,
+                                            max_notional_usd=Decimal(1000)))
+    for i in range(20):
+        h.execute(f"p{i}", open_action(f"open{i}", entry="50.02", stop=STOP, target=TARGET))
+        h.broker.script_next_submit("REJECT")
+        h.execute(f"c{i}", action(f"close{i}", Action.CLOSE, idea=f"p{i}:open{i}"))
+        h.execute(f"d{i}", action(f"closeb{i}", Action.CLOSE, idea=f"p{i}:open{i}"))
+    assert all(p.quantity == 0 for p in h.coord.ledger())
+    calls = {"journal": 0, "since": 0}
+    real_journal, real_since = h.coord.store.journal, h.coord.store.journal_since
+
+    def journal(order_ref=None):
+        calls["journal"] += 1
+        return real_journal(order_ref)
+
+    def since(seq, events):
+        calls["since"] += 1
+        return real_since(seq, events)
+
+    h.coord.store.journal, h.coord.store.journal_since = journal, since
+    h.coord.sync()
+    assert calls["journal"] == 0 and calls["since"] >= 1
+    h.restart()  # a new process rebuilds the marks from the journal once, by seq
+    assert h.coord.sync() is True
+    h.coord.close()
