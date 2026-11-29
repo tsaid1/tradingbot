@@ -187,6 +187,13 @@ EXIT_SEEN_AFTER_ITS_END = "EXIT_SEEN_AFTER_ITS_END"
 # so, until the idea is flat).
 STOP_RESTORES_AFTER_REVIVAL = 2
 EXIT_ENDED_AGAIN = "EXIT_ENDED_AGAIN"
+# Review S1: a revived exit shown ended is cancelled, and the cancel confirmed, before its end
+# counts (journal EXIT_REVIVED_CANCEL_REQUESTED, at most this many times per exit). A confirmed
+# cancel is reported to the operator (EXIT_CANCELLED_TO_CONFIRM_END, a record and the intent's
+# public reason); an unconfirmed one opens EXIT_CANCEL_UNCONFIRMED.
+REVIVED_EXIT_CANCEL_ATTEMPTS = 3
+EXIT_REVIVED_CANCEL_REQUESTED = "EXIT_REVIVED_CANCEL_REQUESTED"
+EXIT_CANCELLED_TO_CONFIRM_END = "EXIT_CANCELLED_TO_CONFIRM_END"
 # Touch mode: once the netting has cleared the way (the stop's cancel confirmed, the position
 # unchanged), the exit is priced again from fresh reads for at most this long, one every
 # EXIT_REQUOTE_INTERVAL_SECONDS (at least one read); none usable: nothing is sent (EXIT_WITHOUT_QUOTE,
@@ -488,15 +495,16 @@ class _ExitMarks:
     Default mode, review R2-1: ``replaced`` counts the stops placed again for this exit
     (PROTECTIVE_STOP_REPLACE_SUBMIT), ``owed`` says the idea's stop was cancelled for it
     (EXIT_STOP_CANCELLED) after the last of them, ``revived`` and ``ended_again`` count the times
-    it was seen working after its end (EXIT_SEEN_AFTER_ITS_END) and then shown ended again
-    (EXIT_ENDED_AGAIN)."""
+    it was seen working after its end (EXIT_SEEN_AFTER_ITS_END) and then had that end confirmed
+    (EXIT_ENDED_AGAIN: its own fill or a confirmed cancel, review S1), ``cancels`` the cancels the
+    bot asked to confirm such an end (EXIT_REVIVED_CANCEL_REQUESTED)."""
 
     EVENTS = ("EXIT_STOP_CANCELLED", "PROTECTIVE_STOP_REPLACE_SUBMIT", "EXIT_EXPIRY_CANCEL_REQUESTED",
               "PROTECTIVE_STOP_NOT_REPLACED", "SUBMIT", "ACK", SUBMIT_ERROR, "ADOPTED_FROM_BROKER",
               "OPERATOR_SETTLEMENT", "NO_TRACE_AT_BROKER", "EXIT_STATE_UNKNOWN",
-              EXIT_SEEN_AFTER_ITS_END, EXIT_ENDED_AGAIN)
-    __slots__ = ("ended_again", "events", "idea", "inferred_absent", "owed", "pending", "replaced",
-                 "revived", "skipped")
+              EXIT_SEEN_AFTER_ITS_END, EXIT_ENDED_AGAIN, EXIT_REVIVED_CANCEL_REQUESTED)
+    __slots__ = ("cancels", "ended_again", "events", "idea", "inferred_absent", "owed", "pending",
+                 "replaced", "revived", "skipped")
 
     def __init__(self, idea: str | None):
         self.idea = idea
@@ -504,7 +512,7 @@ class _ExitMarks:
         self.skipped: set[str] = set()
         self.pending = 0
         self.inferred_absent = False
-        self.replaced = self.revived = self.ended_again = 0
+        self.replaced = self.revived = self.ended_again = self.cancels = 0
         self.owed = False
 
     def may_restore(self) -> bool:
@@ -525,6 +533,8 @@ class _ExitMarks:
             self.revived += 1
         elif e.event == EXIT_ENDED_AGAIN:
             self.ended_again += 1
+        elif e.event == EXIT_REVIVED_CANCEL_REQUESTED:
+            self.cancels += 1
         elif e.event == "PROTECTIVE_STOP_NOT_REPLACED":
             self.skipped.add(e.detail.get("reason"))
         elif e.event == "SUBMIT":
@@ -567,11 +577,12 @@ class ExecutionCoordinator:
         # (``_ExitMarks``). Rebuilt from the journal by the first sync after a start.
         self._exit_marks: dict[str, _ExitMarks] = {}
         self._exit_marks_seq = 0
-        # Review R2-1 (default mode): the exit refs seen working after their end and not yet shown
-        # ended again (derived from the marks), and the ones shown ended again by this sync's read
-        # (their stop waits for a further read; transient, never needed across a restart).
+        # Review R2-1 / S1 (default mode): the exit refs seen working after their end whose end
+        # is not confirmed since (derived from the marks), and per such ref the times of the
+        # current run of counted reads showing it ended (in memory: a read showing it working, a
+        # failed sync or a restart restarts it).
         self._revived_refs: set[str] = set()
-        self._ended_now: set[str] = set()
+        self._ended_reads: dict[str, list[datetime]] = {}
         # Risk gates (tradingbot.risk): each mapped family's risk terms, and the owner's per-unit
         # initial margin by execution symbol, set by the runtime from the mapping. Read only
         # under a [risk] table (``policy.risk``).
@@ -756,6 +767,7 @@ class ExecutionCoordinator:
             )
             self.broker.positions()
         except BrokerError as exc:
+            self._ended_reads.clear()  # review S1: only consecutive successful reads count
             self._broker_unreadable("sync", exc)
             return False
         if self.store.resolve_exceptions(now, BROKER_STATE_UNKNOWN, idea_id=None):
@@ -799,6 +811,8 @@ class ExecutionCoordinator:
         expired = self._cancel_expired_entries(open_orders, now) if _rerun else []
         asked |= bool(expired)
         if _rerun and self._cancel_expired_exits(open_orders, now):
+            asked = True
+        if _rerun and self._cancel_revived_exits(now):
             asked = True
         if _rerun and self.halted() and self._cancel_entries_for_halt(open_orders):
             asked = True
@@ -959,9 +973,9 @@ class ExecutionCoordinator:
         2. Every exit that ENDED (cancelled, filled, rejected, refused or halted) after its netting
            cancelled the idea's stop (journal EXIT_STOP_CANCELLED) gives the idea its stop back:
            ``_restore_stop`` places it again, once per exit, when the idea still holds a position
-           (default mode: once more after each end that follows a revival, at most
-           STOP_RESTORES_AFTER_REVIVAL times, and not in the sync that recorded that end; see
-           ``_ExitMarks.may_restore`` and ``_revived_exits_ended``).
+           (default mode: once more after each confirmed end that follows a revival, at most
+           STOP_RESTORES_AFTER_REVIVAL times; see ``_ExitMarks.may_restore``,
+           ``_revived_exits_ended`` and ``_cancel_revived_exits``).
            Nothing is placed while any exit of the idea is working, recorded, unresolved or of
            unknown outcome (``_restore_stop`` and the open-exception check here). In the default
            mode an exit of unknown outcome stays UNRESOLVED until it is adopted or resent, so it
@@ -1003,8 +1017,7 @@ class ExecutionCoordinator:
                                    filled=self.store.filled_quantity(intent.order_ref))
             if intent.state == IntentState.FILLED:
                 continue  # review B1 (a): never a stop again after an exit reported FILLED
-            if marks[intent.order_ref].may_restore() and intent.idea_id not in unknown \
-                    and intent.order_ref not in self._ended_now:
+            if marks[intent.order_ref].may_restore() and intent.idea_id not in unknown:
                 self._restore_stop(intent)
 
     def _ended_exits_seen_working(self, open_orders: list[BrokerOrder], now: datetime) -> set[str]:
@@ -1015,14 +1028,13 @@ class ExecutionCoordinator:
         exits whose stop was placed again are looked at (the others are as before this change).
         Returns the ideas touched.
 
-        Review R2-1: first, every exit seen working after its end that this read shows ended again
-        is recorded (``_revived_exits_ended``). Each revival is journaled (with its record) while
+        Review R2-1 / S1: first, every exit seen working after its end is watched
+        (``_revived_exits_ended``: reads showing it ended are counted, a fill ends it). Each revival is journaled (with its record) while
         the exit has not passed its bound (``_ExitMarks.ended_again`` at most
         STOP_RESTORES_AFTER_REVIVAL); beyond it the exit still counts as working whenever the
         broker shows it working, but nothing more is journaled or raised for its flips."""
         if self.config.exit_validity_seconds is not None:
             return set()
-        self._ended_now = set()
         self._revived_exits_ended(open_orders, now)
         marks = self._refresh_exit_marks()
         seen = {o.order_ref: o for o in open_orders if o.order_ref in marks
@@ -1042,11 +1054,14 @@ class ExecutionCoordinator:
             if m.ended_again > STOP_RESTORES_AFTER_REVIVAL:
                 continue  # beyond the bound: its record (``_revived_exits_ended``) says so
             detail = (f"{intent.action.value} {intent.quantity} ({intent.order_ref}) had ended "
-                      f"{intent.state.value} and its stop was placed again; the broker now shows it "
-                      f"working ({o.status.value}, {o.remaining} left). It counts as committed "
-                      "again and the stop placed again is sized beside it. Check the order at "
-                      "the broker; resolves when the broker shows it ended again or the idea is "
-                      "flat.")
+                      f"{intent.state.value} and its stop was placed again; then the broker showed "
+                      f"it working ({o.status.value}, {o.remaining} left). While the broker shows "
+                      "it working it counts as committed and the stop is sized beside it. No stop "
+                      "is placed again for it until its end is confirmed: once the broker has "
+                      f"shown it ended on {self.config.exit_no_trace_lookups} reads over "
+                      f"{self.config.settle_seconds:g} s, the bot cancels it and confirms the "
+                      "cancel first. Check the order at the broker; resolves when its end is "
+                      "confirmed or the idea is flat.")
             if self.store.raise_exception(now, EXIT_SEEN_AFTER_ITS_END, detail,
                                           idea_id=intent.idea_id, order_ref=intent.order_ref):
                 self.store.log(now, EXIT_SEEN_AFTER_ITS_END, order_ref=intent.order_ref,
@@ -1057,52 +1072,176 @@ class ExecutionCoordinator:
         return touched
 
     def _revived_exits_ended(self, open_orders: list[BrokerOrder], now: datetime) -> None:
-        """Default mode, review R2-1 and R2-4. An exit seen working after its end (journal
-        EXIT_SEEN_AFTER_ITS_END) is shown ended again when, in this successful sync read, its ref
-        is absent from the broker's open orders and ``_refresh_orders`` has moved its intent out
-        of WORKING to an ended state: FILLED, CANCELLED or REJECTED from its own completed-orders
-        row or its own executions (or, after it was of unknown outcome, whatever ``_resolve``
-        decided; the evidence rule of ``_restore_stop`` still refuses a stop beside an attempt
-        pending or concluded absent by inference only). Journal EXIT_ENDED_AGAIN with what was
-        seen; its EXIT_SEEN_AFTER_ITS_END record is resolved (it no longer works). The stop the
-        idea is owed is placed again by ``_settle_ended_exits`` no earlier than the next sync, and
-        only if that read still shows the exit ended (a further read: a revived exit has already
-        shown that the broker's reports of it can contradict each other). The
-        STOP_RESTORES_AFTER_REVIVAL-th + 1 end is the bound: nothing more is placed for this exit
-        and EXIT_SEEN_AFTER_ITS_END opens again saying so."""
+        """Default mode, review R2-1 / S1 / N1: watch every exit seen working after its end
+        (journal EXIT_SEEN_AFTER_ITS_END) that has not had its end confirmed since.
+
+        A successful sync read shows it ended when its ref is absent from the broker's open
+        orders and ``_refresh_orders`` has moved its intent out of WORKING to CANCELLED or
+        REJECTED (its own completed-orders row). Such reads are counted by time, never by sync
+        calls: a read counts only ``_revived_read_gap()`` seconds or more after the previous
+        counted one, so ``exit_no_trace_lookups`` counted reads span at least ``settle_seconds``
+        and several syncs inside one ``execute()`` are one read. A read that shows it working (or
+        of unknown outcome, refused or halted), a failed sync and a restart break the run (in
+        memory, like the position runs). That evidence alone never brings the stop back (review
+        S1: a broker that omits a live order and still lists its old rejection gives the same
+        reads): ``_cancel_revived_exits`` then cancels the exit and confirms the cancel, and only
+        a confirmed cancel is recorded as its end (``_record_end_again``). An exit whose intent
+        is FILLED (its own executions, or its row reports it filled) has ended for good: recorded
+        at once, never a stop after it."""
         marks = self._refresh_exit_marks()  # after a start: rebuilds _revived_refs first
         if not self._revived_refs:
             return
-        ended = frozenset({IntentState.FILLED, IntentState.CANCELLED, IntentState.REJECTED,
-                           IntentState.REFUSED, IntentState.HALTED})
         working = {o.order_ref for o in open_orders}
-        for intent in self.store.intents_for({r for r in self._revived_refs if r not in working}):
-            if intent.state not in ended:
-                continue  # still working, or of unknown outcome: _resolve decides it first
-            ref, idea, m = intent.order_ref, intent.idea_id, marks[intent.order_ref]
-            # Resolved first, then journaled: a crash between the two journals it next sync.
-            self.store.resolve_exceptions(now, EXIT_SEEN_AFTER_ITS_END, idea_id=idea, order_ref=ref)
-            self.store.log(now, EXIT_ENDED_AGAIN, order_ref=ref, idea_id=idea,
-                           state=intent.state.value, broker_status=intent.broker_status,
-                           filled=self.store.filled_quantity(ref), times=m.ended_again + 1,
-                           rule="absent from the open orders and ended by the broker's own "
-                           "record of it: its stop may come back after a further read")
-            self._ended_now.add(ref)
-            m = self._refresh_exit_marks()[ref]
-            pos = self.store.position(idea)
-            if m.ended_again > STOP_RESTORES_AFTER_REVIVAL and pos is not None \
-                    and pos.quantity > 0 and intent.state != IntentState.FILLED:
-                why = (f"the broker showed this exit working after it had ended, then ended "
-                       f"again, {m.ended_again} times: its stop is not placed again beyond "
-                       f"{STOP_RESTORES_AFTER_REVIVAL} times; check the exit order at the "
-                       "broker, protect or exit by hand")
-                if why not in m.skipped:
-                    self.store.log(now, "PROTECTIVE_STOP_NOT_REPLACED", order_ref=ref,
-                                   idea_id=idea, reason=why)
-                    m.skipped.add(why)
-                self.store.raise_exception(now, EXIT_SEEN_AFTER_ITS_END,
-                                           self._flips_bound_detail(intent, m),
-                                           idea_id=idea, order_ref=ref)
+        for ref in [r for r in self._ended_reads if r in working or r not in self._revived_refs]:
+            del self._ended_reads[ref]
+        shown = {r for r in self._revived_refs if r not in working}
+        if not shown:
+            return
+        gap = self._revived_read_gap()
+        for intent in self.store.intents_for(shown):
+            ref = intent.order_ref
+            if intent.state == IntentState.FILLED:
+                self._ended_reads.pop(ref, None)
+                self._record_end_again(intent, marks[ref], now, evidence="filled",
+                                       broker_status=intent.broker_status)
+            elif intent.state in (IntentState.CANCELLED, IntentState.REJECTED):
+                run = self._ended_reads.setdefault(ref, [])
+                if not run or (now - run[-1]).total_seconds() >= gap:
+                    run.append(now)
+            else:
+                self._ended_reads.pop(ref, None)  # unknown outcome, refused or halted
+
+    def _revived_read_gap(self) -> float:
+        """Seconds between two counted reads of a revived exit shown ended (at least 1 s)."""
+        n = self.config.exit_no_trace_lookups
+        return max(self.config.settle_seconds / (n - 1), 1.0)
+
+    def _cancel_revived_exits(self, now: datetime) -> bool:
+        """Default mode, review S1: every revived exit shown ended on ``exit_no_trace_lookups``
+        counted reads (spread over ``settle_seconds``) is cancelled, and the cancel confirmed
+        (``_cancel_confirmed``: applied, or not found, then gone from the working orders and
+        listed in the completed orders). In a stale world that changes nothing; in a world where
+        the broker hides a live order it really ends it, so no stop is ever placed beside a live
+        exit on passive reads. Confirmed: its end is recorded and its stop may come back (in the
+        re-read that follows, so a fill that beat the cancel is applied first). Not confirmed:
+        EXIT_CANCEL_UNCONFIRMED opens once, nothing is placed for the idea, and the cancel is
+        asked again after a new run of reads, at most REVIVED_EXIT_CANCEL_ATTEMPTS times in all
+        (journal EXIT_REVIVED_CANCEL_REQUESTED, so the count survives a restart). Returns True
+        when a cancel was asked (the caller then re-reads)."""
+        if self.config.exit_validity_seconds is not None or not self._ended_reads:
+            return False
+        due = {r for r, run in self._ended_reads.items()
+               if len(run) >= self.config.exit_no_trace_lookups}
+        asked = False
+        marks = self._refresh_exit_marks()
+        for intent in self.store.intents_for(due):
+            ref, idea = intent.order_ref, intent.idea_id
+            run = self._ended_reads.pop(ref)
+            m = marks[ref]
+            if m.cancels >= REVIVED_EXIT_CANCEL_ATTEMPTS:
+                continue  # the bound: EXIT_CANCEL_UNCONFIRMED stays open and says so
+            asked = True
+            self.store.log(now, EXIT_REVIVED_CANCEL_REQUESTED, order_ref=ref, idea_id=idea,
+                           attempt=m.cancels + 1, reads=[t.isoformat() for t in run],
+                           state=intent.state.value,
+                           rule="a revived exit shown ended is cancelled and the cancel "
+                           "confirmed before its stop may come back")
+            if self._cancel_confirmed(ref, idea, "a revived exit shown ended: cancelled to make "
+                                      "sure it has ended"):
+                self._end_confirmed_by_cancel(intent, m, now)
+                continue
+            detail = (f"{intent.action.value} {intent.quantity} ({ref}) had been seen working "
+                      "after its end and was then shown ended; to make sure it has ended the bot "
+                      "asked the broker to cancel it, and the cancel was not confirmed (the "
+                      "request failed or was not acknowledged, the order was still listed, or "
+                      "the broker could not be read). It may still be working or may have "
+                      "filled. Nothing is placed for this idea meanwhile; the bot asks again "
+                      f"after the broker has again shown it ended on "
+                      f"{self.config.exit_no_trace_lookups} reads over "
+                      f"{self.config.settle_seconds:g} s, at most {REVIVED_EXIT_CANCEL_ATTEMPTS} "
+                      "times in all. Check the order at the broker. Resolves when a cancel is "
+                      "confirmed or the order is reported filled.")
+            if self.store.raise_exception(now, EXIT_CANCEL_UNCONFIRMED, detail, idea_id=idea,
+                                          order_ref=ref):
+                self.store.log(now, EXIT_CANCEL_UNCONFIRMED, order_ref=ref, idea_id=idea)
+        return asked
+
+    def _end_confirmed_by_cancel(self, intent: Intent, m: _ExitMarks, now: datetime) -> None:
+        """The cancel of a revived exit is confirmed: the intent takes the broker's final state
+        (its completed row and every known fill; FILLED if the cancel lost the race), the public
+        reason EXIT_CANCELLED_TO_CONFIRM_END, a record for the operator, and its end is recorded."""
+        ref, idea = intent.order_ref, intent.idea_id
+        try:
+            row = next((o for o in self.broker.completed_orders() if o.order_ref == ref), None)
+        except BrokerError:
+            row = None
+        filled = self.store.filled_quantity(ref)
+        reported = max(filled, row.filled_quantity if row is not None else 0)
+        state = intent.state if row is None else _intent_state(row.status, reported,
+                                                                intent.quantity)
+        if state not in (IntentState.FILLED, IntentState.CANCELLED, IntentState.REJECTED):
+            state = intent.state
+        reasons = intent.reasons if EXIT_CANCELLED_TO_CONFIRM_END in intent.reasons \
+            else [*intent.reasons, EXIT_CANCELLED_TO_CONFIRM_END]
+        self.store.set_state(ref, state, now, broker_status=row.status.value if row is not None
+                             else intent.broker_status, reasons=reasons)
+        if self.store.resolve_exceptions(now, EXIT_CANCEL_UNCONFIRMED, idea_id=idea,
+                                         order_ref=ref):
+            self.store.log(now, "EXIT_CANCEL_SETTLED", order_ref=ref, idea_id=idea,
+                           state=state.value)
+        executed = ("it did not execute" if reported == 0 else
+                    f"it executed {reported} of {intent.quantity} before the cancel, and no more")
+        if state == IntentState.FILLED:
+            executed = f"it had filled ({reported} of {intent.quantity}): no stop follows it"
+        detail = (f"{intent.action.value} {intent.quantity} ({ref}) had been seen working after "
+                  "its end and was then shown ended on several reads; to make sure it has "
+                  "ended the bot asked the broker to cancel it and confirmed that it no longer "
+                  f"works (broker: {row.status.value if row is not None else intent.broker_status}"
+                  f"): {executed}. If the "
+                  "idea still holds a position its stop may now be placed again for what is "
+                  "held; if UNPROTECTED_POSITION is open for this idea, no stop works. A later "
+                  "publisher close or stop change goes through the normal path. Resolves when "
+                  "acknowledged or when the idea is flat.")
+        if self.store.raise_exception(now, EXIT_CANCELLED_TO_CONFIRM_END, detail, idea_id=idea,
+                                      order_ref=ref):
+            self.store.log(now, EXIT_CANCELLED_TO_CONFIRM_END, order_ref=ref, idea_id=idea,
+                           state=state.value, filled=reported)
+        self._record_end_again(self.store.intent(ref), m, now, evidence="cancel confirmed",
+                               broker_status=row.status.value if row is not None else None)
+
+    def _record_end_again(self, intent: Intent, m: _ExitMarks, now: datetime, *, evidence: str,
+                          broker_status: str | None) -> None:
+        """A revived exit's end is confirmed (``evidence``: "filled" or "cancel confirmed"):
+        its EXIT_SEEN_AFTER_ITS_END record is resolved (review R2-4) and EXIT_ENDED_AGAIN
+        journaled (only for these two, review N1). The STOP_RESTORES_AFTER_REVIVAL-th + 1 end
+        is the bound: nothing more is placed for this exit and EXIT_SEEN_AFTER_ITS_END opens
+        again saying so."""
+        ref, idea = intent.order_ref, intent.idea_id
+        # Resolved first, then journaled: a crash between the two journals it next sync.
+        self.store.resolve_exceptions(now, EXIT_SEEN_AFTER_ITS_END, idea_id=idea, order_ref=ref)
+        if intent.state == IntentState.FILLED:
+            self.store.resolve_exceptions(now, EXIT_CANCEL_UNCONFIRMED, idea_id=idea,
+                                          order_ref=ref)
+        self.store.log(now, EXIT_ENDED_AGAIN, order_ref=ref, idea_id=idea,
+                       state=intent.state.value, broker_status=broker_status, evidence=evidence,
+                       filled=self.store.filled_quantity(ref), times=m.ended_again + 1,
+                       rule="a revived exit ends again only on its own fill or a confirmed "
+                       "cancel")
+        m = self._refresh_exit_marks()[ref]
+        pos = self.store.position(idea)
+        if m.ended_again > STOP_RESTORES_AFTER_REVIVAL and pos is not None \
+                and pos.quantity > 0 and intent.state != IntentState.FILLED:
+            why = (f"the broker showed this exit working after it had ended, then ended "
+                   f"again, {m.ended_again} times: its stop is not placed again beyond "
+                   f"{STOP_RESTORES_AFTER_REVIVAL} times; check the exit order at the "
+                   "broker, protect or exit by hand")
+            if why not in m.skipped:
+                self.store.log(now, "PROTECTIVE_STOP_NOT_REPLACED", order_ref=ref,
+                               idea_id=idea, reason=why)
+                m.skipped.add(why)
+            self.store.raise_exception(now, EXIT_SEEN_AFTER_ITS_END,
+                                       self._flips_bound_detail(intent, m),
+                                       idea_id=idea, order_ref=ref)
 
     @staticmethod
     def _flips_bound_detail(intent: Intent, m: _ExitMarks) -> str:
@@ -2929,6 +3068,7 @@ class ExecutionCoordinator:
             # Nothing is left to review once the idea is flat (review NOTE 5).
             self.store.resolve_exceptions(now, PROTECTIVE_TARGET_NOT_REPLACED, idea_id=idea_id)
             self.store.resolve_exceptions(now, EXIT_SEEN_AFTER_ITS_END, idea_id=idea_id)
+            self.store.resolve_exceptions(now, EXIT_CANCELLED_TO_CONFIRM_END, idea_id=idea_id)
             return
         cover = max(pos.quantity - self.store.committed_exit_quantity(idea_id), 0)
         # Review N1: the cover is also capped at what the BROKER holds in the contract, whatever

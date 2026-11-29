@@ -57,9 +57,15 @@ EXCEPTION_ACTIONS: dict[str, tuple[str, str]] = {
     "PROTECTION_UNVERIFIED": (EVIDENCE, "clears on the next successful broker check"),
     # An exit that had ended (its stop placed again) is seen working at the broker (default mode).
     "EXIT_SEEN_AFTER_ITS_END": (
-        EVIDENCE, ("check the exit order at the broker; the bot counts it as working again and "
-                   "sizes the stop beside it; clears when the broker shows it ended again or the "
-                   "idea is flat (after repeated flips: only when the idea is flat)")),
+        EVIDENCE, ("check the exit order at the broker; while it is shown working the bot "
+                   "counts it as working and sizes the stop beside it; clears when its end is "
+                   "confirmed (its fill, or a cancel the bot confirmed) or the idea is flat "
+                   "(after repeated flips: only when the idea is flat)")),
+    # The bot cancelled a revived exit shown ended, to make sure it has ended (default mode).
+    "EXIT_CANCELLED_TO_CONFIRM_END": (
+        ACKNOWLEDGE, ("the bot cancelled the exit to make sure it had ended; the record says "
+                      "whether it executed; acknowledge (clears on its own when the idea is "
+                      "flat)")),
     "ENTRY_REMAINDER_NOT_CANCELLED": (
         EVIDENCE, "cancel the remainder at the broker; clears when the cancel is seen"),
     "BROKER_STATE_UNKNOWN": (EVIDENCE, "restore the broker connection; clears on a full sync"),
