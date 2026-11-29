@@ -19,7 +19,13 @@ same file runs on a checkout without the switch.
 Per-post options (a dict instead of the text): ``market`` (bid = ask), ``bid`` / ``ask`` (a spread), ``halt`` (the halt file is
 present while the post is processed), ``restart`` (the service is closed and a new one is built on the
 same state files before the post; with ``follow`` also present, the new one runs with that switch value),
-``submit`` / ``submit_quantity`` (the SimBroker treats the next order submission so: REST, PARTIAL, REJECT).
+``submit`` / ``submit_quantity`` (the SimBroker treats the next order submission so: REST, PARTIAL, REJECT),
+``stale_quote`` (seconds: the mock market of this post is stamped that much earlier than the decision).
+
+``alerts=True`` (opt-in, so the recorded identity fixtures keep their shape) adds per post: ``open_orders``
+(every open broker order with its ref and price), ``alerts`` (the open alerts: key, kind, times notified),
+``notified`` (the kinds notified while the post was processed) and ``report_events`` (the
+EXIT_REPORTED_POSITION_STILL_HELD journal rows written so far).
 """
 
 from __future__ import annotations
@@ -89,6 +95,17 @@ class _Quiet:
         pass
 
 
+class RecordingNotifier:
+    """Accepts every notification and keeps (kind, title, message)."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str, str]] = []
+
+    def notify(self, kind: str, title: str, message: str) -> bool:
+        self.sent.append((kind, title, message))
+        return True
+
+
 def _name(contract) -> str:
     """The symbol for a stock or ETF (as before); the contract key for a dated contract."""
     return contract.contract_key if contract.expiry else contract.symbol
@@ -107,7 +124,9 @@ def _sig(o) -> str:
 class SequenceRun:
     """One fresh runtime service in mock mode on temporary files."""
 
-    def __init__(self, folder: Path, texts: list[str], *, follow: bool | None, qoil: bool = False):
+    def __init__(self, folder: Path, texts: list[str], *, follow: bool | None, qoil: bool = False,
+                 notifier: object | None = None):
+        self.notifier = notifier
         self.folder = folder
         self.follow = follow
         self.qoil = qoil
@@ -147,7 +166,7 @@ class SequenceRun:
                 self.broker.register_contract(c)
         self.source = ReplayFileSource(self.config.source.file, self.store, clock=self.clock.now, compression=1.0)
         self.service = RuntimeService(self.config, source=self.source, broker=self.broker, clock=self.clock.now,
-                                      store=self.store, notifier=_Quiet())
+                                      store=self.store, notifier=self.notifier or _Quiet())
         interpret = self.service.interpreter.interpret
 
         def recording(post):
@@ -197,14 +216,27 @@ def book(run: SequenceRun) -> dict:
     return {"position": positions, "stops": stops, "working": working, "ledger": ledger, "publisher": publisher}
 
 
-def run_sequence(posts: list, *, follow: bool | None, context: str = "long") -> list[dict]:
+def _alert_view(run: SequenceRun, notifier: RecordingNotifier, before: int) -> dict:
+    return {
+        "open_orders": sorted(f"{o.order_ref} {o.side.value} {o.remaining} {o.order_type.value} "
+                              f"{o.stop_price if o.order_type.value.startswith('STP') else o.limit_price}"
+                              for o in run.broker.open_orders()),
+        "alerts": [f"{a['key']} {a['kind']} n={a['notified'] or 0}" for a in run.store.alerts(open_only=True)],
+        "notified": [k for k, _, _ in notifier.sent[before:]],
+        "report_events": [e["detail"] for e in run.store.events()
+                          if e["event"] == "EXIT_REPORTED_POSITION_STILL_HELD"],
+    }
+
+
+def run_sequence(posts: list, *, follow: bool | None, context: str = "long", alerts: bool = False) -> list[dict]:
     """Run the opener for ``context`` (``long``, ``short`` or ``none``) and the posts; one record per post."""
     opener = OPENERS.get(context)
     items = ([{"text": opener}] if opener else []) + [p if isinstance(p, dict) else {"text": p} for p in posts]
     texts = [p["text"] for p in items]
     steps = []
     with tempfile.TemporaryDirectory(prefix="tb-confirmed-") as tmp:
-        run = SequenceRun(Path(tmp), texts, follow=follow, qoil=context == "long_qoil")
+        notifier = RecordingNotifier() if alerts else None
+        run = SequenceRun(Path(tmp), texts, follow=follow, qoil=context == "long_qoil", notifier=notifier)
         try:
             seen: set[str] = set()
             stops: dict[str, str] = {}
@@ -219,7 +251,14 @@ def run_sequence(posts: list, *, follow: bool | None, context: str = "long") -> 
                     run.broker.script_next_submit(p["submit"], quantity=p.get("submit_quantity"))
                 if p.get("halt"):
                     run.config.paths.halt_file.write_text("invented halt\n", encoding="utf-8")
+                sent_before = len(notifier.sent) if notifier else 0
+                publish = run.service._publish_mock_quotes
+                if p.get("stale_quote"):
+                    age = timedelta(seconds=p["stale_quote"])
+                    run.service._publish_mock_quotes = lambda at, _p=publish, _a=age: _p(at - _a)
                 run.run_until(OFFSET * i + OFFSET / 2)
+                if p.get("stale_quote"):
+                    run.service._publish_mock_quotes = publish
                 if p.get("halt"):
                     run.config.paths.halt_file.unlink()
                 post = run.posts[i]
@@ -246,7 +285,8 @@ def run_sequence(posts: list, *, follow: bool | None, context: str = "long") -> 
                               "reading": reading, "targets": targets,
                               "actions": [{"action": a["action"], "status": a["status"],
                                            "reasons": list(a["reasons"] or [])} for a in rows],
-                              "orders": sorted(new_orders), "stop_changes": changes, **book(run)})
+                              "orders": sorted(new_orders), "stop_changes": changes, **book(run),
+                              **(_alert_view(run, notifier, sent_before) if notifier else {})})
         finally:
             run.close()
     return steps

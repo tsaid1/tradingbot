@@ -1,0 +1,336 @@
+"""[interpreter] follow_confirmed_positions, R5: a past-tense report of an exit (a fresh announcement, a
+stop-triggered report, a recap) never sends an order for a bot-held lot of an idea the publisher stated
+closed; the operator is told once (EXIT_REPORTED_POSITION_STILL_HELD) and the lot's stop and target stay
+as they are. Later CURRENT closes and stop changes still reach the lot through every gateway check.
+
+Invented text and prices only (sentences reused from the existing tests); every service test runs the
+real mock path through tests/confirmed_position_harness.py.
+"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+from confirmed_position_harness import OPENERS, run_sequence
+from test_confirmed_positions import (
+    ADD,
+    CLOSE,
+    FUT_LOT,
+    HALTED_CLOSE,
+    HELD,
+    LONG2,
+    MULTI,
+    QOIL_CLOSE,
+    RAISE,
+    REOPEN,
+    T0,
+    _context,
+    _interp,
+    _reasons,
+    _reopened_context,
+    _sp,
+    _statuses,
+)
+
+from tradingbot.event_models import Timing
+from tradingbot.models import Action, PositionSide
+from tradingbot.tkl_interpreter import ConfirmedIdea, IdeaView, MessageClass, TklInterpreter
+
+KIND = "EXIT_REPORTED_POSITION_STILL_HELD"
+ANNOUNCED = "$TLT: We closed our long at $88.50."                 # a fresh past-tense announcement
+STOPPED = "We were stopped out of our $TLT long at $86.00."       # a stop-triggered report
+RECAP = "Yesterday we closed our $TLT long at $88.50."            # a recap
+REPORTS = {"announcement": ANNOUNCED, "stop_triggered": STOPPED, "recap": RECAP}
+KEY = f"EXIT_REPORTED_HELD:{HELD}"
+
+
+def _open(step: dict, kind: str = KIND) -> list[str]:
+    return [a for a in step["alerts"] if f" {kind} " in a]
+
+
+def _kinds(step: dict, kind: str = KIND) -> int:
+    return step["notified"].count(kind)
+
+
+# ----------------------------------------------------------------------------- interpreter level
+
+@pytest.mark.parametrize("kind", REPORTS)
+def test_r5_r1_a_report_reads_exactly_as_without_the_switch(kind):
+    """R1's situation (no open idea, the bot holds the stated-closed lot): the report stays
+    RETROSPECTIVE and carries no idea, exactly the reading and action of the switch off."""
+    text = REPORTS[kind]
+    interp, calls = _interp(_context(), LONG2)
+    out = interp.interpret(_sp(text, 10))
+    c, a = out.classifications[0], out.parsed.actions[0]
+    assert c.message_class == MessageClass.RETROSPECTIVE and c.underlying == Action.CLOSE
+    assert a.timing == Timing.HISTORICAL and a.idea_reference is None
+    assert not a.reason.endswith("/confirmed_position")
+    assert out == TklInterpreter(context=_context()).interpret(_sp(text, 10))
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("kind", REPORTS)
+def test_r5_r4_a_report_reconciles_the_publisher_idea_and_never_acts_on_the_lot(kind):
+    interp, _ = _interp(_reopened_context(), LONG2)
+    out = interp.interpret(_sp(REPORTS[kind], 10))
+    c, a = out.classifications[0], out.parsed.actions[0]
+    assert c.message_class == MessageClass.RETROSPECTIVE and c.idea_reference == "x:a1"   # P
+    assert a.timing == Timing.HISTORICAL and a.idea_reference == "x:a1"                  # never o:a1
+    assert not a.reason.endswith("/confirmed_position")
+
+
+def test_r5_r4_two_lots_a_report_still_reconciles():
+    ctx = _reopened_context()
+    ctx.ideas["q:a1"] = IdeaView(idea_id="q:a1", source_id="q", asset="TLT", side=PositionSide.LONG,
+                                 opened_at=T0 + timedelta(minutes=1), closed_at=T0 + timedelta(minutes=6))
+    held = {**LONG2, "q:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN", single_contract=True)}
+    interp, _ = _interp(ctx, held)
+    out = interp.interpret(_sp(ANNOUNCED, 10))
+    assert out.classifications[0].message_class == MessageClass.RETROSPECTIVE
+    assert out.parsed.actions[0].timing == Timing.HISTORICAL
+
+
+def test_r5_main_announcement_of_an_open_idea_is_unchanged():
+    """A fresh announcement of an idea the publisher's book still has open stays main's current
+    reduce-only close of that idea, with the switch on as off (also when R4 does not apply because
+    the old lot is in a month-selected family, or because the bot holds the publisher's idea)."""
+    cases = [
+        (_context(closed_minutes=None), LONG2, "o:a1"),                     # the bot holds the open idea
+        (_reopened_context(), FUT_LOT, "x:a1"),                            # R4 off: not single-contract
+        (_reopened_context(), {**LONG2, "x:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=2,
+                                                              status="OPEN")}, "x:a1"),
+    ]
+    for ctx_on, held, idea in cases:
+        ctx_off = _context(closed_minutes=None) if idea == "o:a1" else _reopened_context()
+        on, _ = _interp(ctx_on, held)
+        out = on.interpret(_sp(ANNOUNCED, 10))
+        assert out.classifications[0].message_class == MessageClass.EXIT_ANNOUNCEMENT
+        assert out.parsed.actions[0].timing == Timing.CURRENT and out.parsed.actions[0].idea_reference == idea
+        assert out == TklInterpreter(context=ctx_off).interpret(_sp(ANNOUNCED, 10))
+
+
+def test_r5_reported_held_lots():
+    interp, _ = _interp(_context(), LONG2)
+    for text in REPORTS.values():
+        post = _sp(text, 10)
+        assert interp.reported_held_lots(post, interp.interpret(post), LONG2) == [("a1", "o:a1")]
+    post = _sp(CLOSE, 10)                                       # a current close: not a report
+    assert interp.reported_held_lots(post, interp.interpret(post), LONG2) == []
+    flat = {"o:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=0, status="CLOSED")}
+    post = _sp(ANNOUNCED, 10)
+    assert interp.reported_held_lots(post, interp.interpret(post), flat) == []
+    unverified = _sp(ANNOUNCED, 10).model_copy(update={"verified_author": False})
+    assert interp.reported_held_lots(unverified, interp.interpret(unverified), LONG2) == []
+    off = TklInterpreter(context=_context())
+    assert off.reported_held_lots(post, off.interpret(post), LONG2) == []
+
+
+def test_r5_a_past_tense_partial_exit_is_a_report_too():
+    text = "$TLT: Some of the long was trimmed at $92.40."
+    interp, _ = _interp(_context(), LONG2)
+    post = _sp(text, 10)
+    out = interp.interpret(post)
+    c, a = out.classifications[0], out.parsed.actions[0]
+    assert c.message_class == MessageClass.RETROSPECTIVE and c.underlying == Action.REDUCE
+    assert a.timing == Timing.HISTORICAL and a.idea_reference is None
+    assert interp.reported_held_lots(post, out, LONG2) == [("a1", "o:a1")]
+
+
+def test_r5_reported_held_lots_two_lots_both_named():
+    ctx = _context()
+    ctx.ideas["q:a1"] = IdeaView(idea_id="q:a1", source_id="q", asset="TLT", side=PositionSide.LONG,
+                                 opened_at=T0 + timedelta(minutes=1), closed_at=T0 + timedelta(minutes=6))
+    held = {**LONG2, "q:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN")}
+    interp, _ = _interp(ctx, held)
+    post = _sp(ANNOUNCED, 10)
+    assert interp.reported_held_lots(post, interp.interpret(post), held) == [("a1", "o:a1"), ("a1", "q:a1")]
+
+
+@pytest.mark.parametrize("kind", ["stop_triggered", "recap"])
+def test_r5_point3_a_report_that_closes_an_open_idea_names_it_once_observed(kind):
+    interp, _ = _interp(_context(closed_minutes=None), LONG2)
+    post = _sp(REPORTS[kind], 10)
+    out = interp.interpret(post)
+    assert out.classifications[0].message_class == MessageClass.RETROSPECTIVE
+    assert interp.reported_held_lots(post, out, LONG2) == []       # the idea is still open
+    interp.observe(post, out)                                     # the publisher's book closes it
+    assert interp.reported_held_lots(post, out, LONG2) == [("a1", "o:a1")]
+
+
+# ----------------------------------------------------------------------------- the owner's verifications
+
+@pytest.mark.parametrize("kind", REPORTS)
+@pytest.mark.parametrize("situation", ["rule1", "rule4"])
+def test_owner_i_report_with_a_valid_quote_sends_zero_orders_and_leaves_stop_and_target(kind, situation):
+    setup = [HALTED_CLOSE] + ([REOPEN] if situation == "rule4" else [])
+    on = run_sequence([*setup, {"text": REPORTS[kind], "market": "88.50"}], follow=True, alerts=True)
+    before, report = on[-2], on[-1]
+    assert [s for s in _statuses(report)] == [("CLOSE", "RECONCILE")]
+    assert report["orders"] == [] and report["stop_changes"] == []
+    assert report["open_orders"] == before["open_orders"]          # same refs, prices, nothing cancelled
+    assert report["stops"] == ["TLT SELL 2 STOP 86.00"] and report["working"] == ["TLT child:SELL 2 LMT @95.00 RO"]
+    assert report["position"] == ["TLT +2"] and report["ledger"] == [f"{HELD} LONG 2 OPEN stop 86.00"]
+    assert report["targets"] == ([] if situation == "rule1" else ["CLOSE->9002:a1"])
+    assert report["publisher"] == before["publisher"] or situation == "rule4"
+    if situation == "rule4":   # the publisher's book closes its own idea; the lot is untouched
+        assert report["publisher"] == [f"{HELD} LONG closed stop 86.00", "9002:a1 LONG closed stop 86.50"]
+    assert _open(report) == [f"{KEY} {KIND} n=1"] and _kinds(report) == 1
+
+
+def test_owner_i_the_alert_text_carries_identifiers_codes_and_numbers_only():
+    on = run_sequence([HALTED_CLOSE, ANNOUNCED], follow=True, alerts=True)
+    [event] = on[-1]["report_events"]
+    assert event == {"idea_id": HELD, "source_id": "9002", "revision": 1, "action_id": "a1",
+                     "quantity": 2, "stop_confirmed": True, "repeat": False}
+
+
+def test_owner_ii_repeated_reports_notify_once_resolve_when_flat_and_raise_again():
+    k = 3
+    posts = [HALTED_CLOSE, *[ANNOUNCED] * k, CLOSE,
+             OPENERS["long"], HALTED_CLOSE, STOPPED]
+    on = run_sequence(posts, follow=True, alerts=True)
+    reports = on[2:2 + k]
+    assert sum(_kinds(s) for s in reports) == 1                     # one notification for k reports
+    assert all(_open(s) == [f"{KEY} {KIND} n=1"] for s in reports)
+    assert [e["repeat"] for e in reports[-1]["report_events"]] == [False, True, True]   # a row per report
+    assert all(s["orders"] == [] for s in reports)
+    closed = on[2 + k]
+    assert closed["orders"] == ["SELL 2 LMT @87.62 RO"] and closed["position"] == []
+    assert _open(closed) == []                                       # resolved: the ledger is flat
+    new_key = "EXIT_REPORTED_HELD:9006:a1"   # the second opening
+    assert on[-1]["position"] == ["TLT +2"] and _open(on[-1]) == [f"{new_key} {KIND} n=1"]
+    assert _kinds(on[-1]) == 1                                       # a new discrepancy notifies again
+    assert sum(_kinds(s) for s in on) == 2
+
+
+def test_owner_ii_no_re_alert_while_open_by_cycle_or_by_a_later_report(tmp_path):
+    """With realert_seconds shortened to 1 s, the alert stays open across many cycles and three
+    reports a minute apart (each one more than realert_seconds after the notification) and is
+    notified exactly once: neither the cycle nor a repeated report re-alerts it."""
+    from confirmed_position_harness import START, RecordingNotifier, SequenceRun
+
+    from tradingbot.runtime.service import EXIT_REPORT_ALERT_PREFIX
+    texts = [OPENERS["long"], CLOSE, ANNOUNCED, ANNOUNCED, ANNOUNCED]
+    run = SequenceRun(tmp_path, texts, follow=True, notifier=RecordingNotifier())
+    try:
+        run.service.alerter.realert_seconds = 1.0
+        run.run_until(30)
+        run.config.paths.halt_file.write_text("invented halt\n", encoding="utf-8")
+        run.run_until(90)
+        run.config.paths.halt_file.unlink()
+        run.run_until(300)
+        run.clock.advance(3600)
+        run.run_until((run.clock.now() - START).total_seconds() + 60)
+        alerts = [a for a in run.store.alerts(open_only=True) if a["key"].startswith(EXIT_REPORT_ALERT_PREFIX)]
+        assert [(a["key"], a["notified"]) for a in alerts] == [(KEY, 1)]
+        assert [k for k, _, _ in run.notifier.sent].count(KIND) == 1
+        rows = [e["detail"]["repeat"] for e in run.store.events() if e["event"] == KIND]
+        assert rows == [False, True, True]
+    finally:
+        run.close()
+
+
+def test_owner_iii_later_current_instructions_reach_the_lot_and_execute():
+    on = run_sequence([HALTED_CLOSE, ANNOUNCED, ANNOUNCED, RAISE, CLOSE], follow=True, alerts=True)
+    assert on[4]["targets"] == [f"MODIFY->{HELD}"] and _statuses(on[4]) == [("MODIFY", "EXECUTED")]
+    assert on[4]["stop_changes"] == ["STOP 86.00->87.00"] and _open(on[4])     # still held: still open
+    assert on[5]["targets"] == [f"CLOSE->{HELD}"] and _statuses(on[5]) == [("CLOSE", "EXECUTED")]
+    assert on[5]["orders"] == ["SELL 2 LMT @87.62 RO"] and on[5]["position"] == [] and on[5]["stops"] == []
+    assert _open(on[5]) == []
+
+
+def test_owner_iii_rule4_later_current_instructions_reach_the_lot():
+    on = run_sequence([HALTED_CLOSE, REOPEN, STOPPED, RAISE, CLOSE], follow=True, alerts=True)
+    assert _statuses(on[3]) == [("CLOSE", "RECONCILE")] and on[3]["orders"] == []
+    assert on[4]["targets"] == [f"MODIFY->{HELD}"] and on[4]["stop_changes"] == ["STOP 86.00->87.00"]
+    # the publisher's book closed its open idea with the report, so the close is R1's
+    assert on[5]["targets"] == [f"CLOSE->{HELD}"] and on[5]["orders"] == ["SELL 2 LMT @87.62 RO"]
+    assert on[5]["position"] == [] and _open(on[5]) == []
+
+
+@pytest.mark.parametrize("later, reasons", [
+    ({"text": CLOSE, "stale_quote": 120}, ["QUOTE_STALE_OR_FUTURE"]),
+    ({"text": CLOSE, "bid": "87.50", "ask": "90.00"}, ["SPREAD_TOO_WIDE"]),
+    ({"text": CLOSE, "halt": True}, None),
+    ("$TLT: Lowering our stop to $85.00.", ["STOP_WIDENING_REQUIRES_POLICY_REVIEW"]),
+    ("$TLT: Raising our stop to $89.00.", ["STOP_ON_WRONG_SIDE_OF_MARKET"]),
+], ids=["stale_quote", "wide_spread", "halt", "widened_stop", "stop_beyond_market"])
+def test_owner_iii_the_usual_gateway_checks_still_refuse_them(later, reasons):
+    on = run_sequence([HALTED_CLOSE, ANNOUNCED, later], follow=True, alerts=True)
+    step = on[-1]
+    assert step["targets"] and step["targets"][0].endswith(f"->{HELD}")    # it reached the lot
+    assert step["orders"] == [] and step["stop_changes"] == [] and step["position"] == ["TLT +2"]
+    assert step["open_orders"] == on[-2]["open_orders"]
+    if reasons is None:
+        assert _statuses(step) == [("CLOSE", "HALTED")] and "HALT_SWITCH_PRESENT" in _reasons(step)[0]
+    else:
+        assert _reasons(step) == [reasons]
+    assert _open(step) == [f"{KEY} {KIND} n=1"]                       # still held: the alert stays
+
+
+# ----------------------------------------------------------------------------- more situations
+
+def test_point3_a_stop_triggered_report_of_an_open_idea_raises_the_alert_with_the_switch_on_only():
+    on = run_sequence([STOPPED, RAISE], follow=True, alerts=True)
+    off = run_sequence([STOPPED, RAISE], follow=None, alerts=True)
+    for run in (on, off):   # main: RETROSPECTIVE, reconciles, the book closes the idea, the bot keeps it
+        assert _statuses(run[1]) == [("CLOSE", "RECONCILE")] and run[1]["orders"] == []
+        assert run[1]["position"] == ["TLT +2"] and run[1]["publisher"] == [f"{HELD} LONG closed stop 86.00"]
+    assert _open(on[1]) == [f"{KEY} {KIND} n=1"] and _open(off[1]) == []
+    assert on[2]["stop_changes"] == ["STOP 86.00->87.00"]                 # R1, as merged
+    assert _reasons(off[2]) == [["SOURCE_AMBIGUITIES", "NO_OPEN_IDEA_IN_CONTEXT"]]
+
+
+def test_point3_no_alert_when_the_bot_stop_has_filled():
+    on = run_sequence([{"text": STOPPED, "market": "85.50"}], follow=True, alerts=True)
+    assert on[1]["position"] == [] and _open(on[1]) == [] and _kinds(on[1]) == 0
+
+
+def test_main_announcement_of_an_open_idea_is_identical_on_and_off():
+    for posts in ([ANNOUNCED], [{"text": ANNOUNCED, "bid": "87.50", "ask": "90.00"}]):
+        on = run_sequence(posts, follow=True, alerts=True)
+        off = run_sequence(posts, follow=None, alerts=True)
+        assert on == off and all(_open(s) == [] for s in on)
+
+
+def test_two_legacy_lots_a_report_alerts_each_lot_and_sends_nothing():
+    posts = [HALTED_CLOSE, REOPEN, HALTED_CLOSE, {"text": ANNOUNCED, "restart": True, "follow": True},
+             ANNOUNCED, RAISE]
+    run = run_sequence(posts, follow=None, alerts=True)
+    report = run[4]
+    assert report["orders"] == [] and report["open_orders"] == run[3]["open_orders"]
+    assert _open(report) == [f"{KEY} {KIND} n=1", f"EXIT_REPORTED_HELD:9002:a1 {KIND} n=1"]
+    assert _kinds(report) == 2 and _kinds(run[5]) == 0
+    assert _reasons(run[6]) == [["SOURCE_AMBIGUITIES", MULTI]] and run[6]["stop_changes"] == []
+
+
+def test_short_mirror_report():
+    posts = [{"text": "$TLT: Covering our short here.", "halt": True}, "$TLT: Most of the short was covered at $84.20.",
+             "$TLT: Covering our short here."]
+    on = run_sequence(posts, follow=True, context="short", alerts=True)
+    assert on[2]["orders"] == [] and on[2]["stops"] == ["TLT BUY 2 STOP 91.50"]
+    assert _open(on[2]) == [f"{KEY} {KIND} n=1"]
+    assert on[3]["orders"] == ["BUY 2 LMT @89.38 RO"] and _open(on[3]) == []
+
+
+def test_month_selected_family_report_sends_nothing_and_r1_still_reaches_the_lot():
+    report = "$QOIL: We closed our long at 71.37."
+    posts = [{"text": QOIL_CLOSE, "halt": True}, report, "$QOIL: Raising our stop to 70.40.", QOIL_CLOSE]
+    on = run_sequence(posts, follow=True, context="long_qoil", alerts=True)
+    jul = "FUT:QOF:20260708:-:-:9202"
+    assert on[2]["orders"] == [] and on[2]["stops"] == [f"{jul} SELL 2 STOP 69.80"]
+    assert _open(on[2]) == [f"{KEY} {KIND} n=1"]
+    assert on[3]["stop_changes"] == ["STOP 69.80->70.40"] and on[3]["targets"] == [f"MODIFY->{HELD}"]
+    assert on[4]["position"] == [] and _open(on[4]) == []
+
+
+def test_an_addition_after_a_report_is_still_never_routed_to_the_lot():
+    on = run_sequence([HALTED_CLOSE, ANNOUNCED, ADD], follow=True, alerts=True)
+    assert on[3]["orders"] == [] and _reasons(on[3]) == [["SOURCE_AMBIGUITIES", "NO_OPEN_IDEA_IN_CONTEXT"]]
+
+
+@pytest.mark.parametrize("follow", [None, False])
+def test_switch_off_no_alert_and_no_journal_row(follow):
+    on = run_sequence([HALTED_CLOSE, ANNOUNCED, STOPPED, RECAP], follow=follow, alerts=True)
+    assert all(_open(s) == [] and s["report_events"] == [] for s in on)
