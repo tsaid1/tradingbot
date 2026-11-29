@@ -584,3 +584,34 @@ def test_f2_check_script_counts_lots_read_only(tmp_path, capsys, lots, texts, ha
     assert out.strip().endswith(f"blocked={1 if lots > 1 else 0}")
     assert chk.main(["check", str(tmp_path / "missing")]) == 2
 
+
+# F3 (a): INHERITED behaviour. A recovered lot is exactly as exposed to a misread exit sentence as an
+# ordinary open lot already is on main (the reviewer: 118 of 146 not-own sentences sell it, the same 118
+# as on an ordinary lot). After a GENUINE held close the sale moves the bot toward the publisher (flat);
+# after a MISREAD close (the mixed sentence) it moves the bot AWAY from the publisher, who is still long.
+
+MISREAD_EXIT = "$TLT: We are not closing this position."
+
+
+@pytest.mark.parametrize("held_close", [HALTED_CLOSE, MIXED], ids=["genuine_held_close", "misread_close"])
+def test_f3_inherited_misread_exit_after_a_held_close_sells_the_recovered_lot(held_close):
+    off = run_sequence([held_close, MISREAD_EXIT], follow=None)
+    on = run_sequence([held_close, MISREAD_EXIT], follow=True)
+    ordinary = run_sequence([MISREAD_EXIT], follow=None)
+    assert ordinary[1]["orders"] == ["SELL 2 LMT @87.62 RO"]      # main sells an ordinary open lot
+    assert off[2]["orders"] == [] and off[2]["position"] == ["TLT +2"]
+    assert on[2]["orders"] == ["SELL 2 LMT @87.62 RO"] and on[2]["position"] == []   # INHERITED
+
+
+# F3 (c): one ledger snapshot per post, also for a post with several follow-up clauses (the reviewer's
+# mutant M8, a ledger read per lookup, must fail here).
+
+def test_f3_one_ledger_snapshot_for_a_multi_clause_post():
+    interp, calls = _interp(_context(), LONG2)
+    out = interp.interpret(_sp("$TLT: Raising our stop to $87.00 and selling half here.", 10))
+    acts = [a for a in out.parsed.actions if a.action in (Action.MODIFY, Action.REDUCE)]
+    assert len(acts) == 2 and all(a.idea_reference == "o:a1" for a in acts)
+    assert calls == [1]
+    interp, calls = _interp(_context(), LONG2)
+    interp.interpret(_sp(f"{OPEN_TEXT} $TLT: Closing our long here.", 10))
+    assert calls == [1]
