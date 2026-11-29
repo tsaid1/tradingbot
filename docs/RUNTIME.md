@@ -108,13 +108,44 @@ change that follows a stated close finds no open idea and is held (`NO_OPEN_IDEA
 shares and their stop stay at the broker.
 
 With `follow_confirmed_positions = true` the interpreter also reads the ledger (read-only, one snapshot
-per post): a later CLOSE, REDUCE, MODIFY or fresh past-tense exit announcement on an asset (and side,
-when stated) where the publisher's book has no open idea refers to the one idea whose close the
-publisher stated while the ledger still holds its shares on that side. The gateway then decides it with
-every usual check (freshness, spread, side, widening, stop beyond the market, the halt). Several such
-ideas hold (`MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS`); none keeps `NO_OPEN_IDEA_IN_CONTEXT`. An ADD
+per post): a later CURRENT CLOSE, REDUCE or MODIFY on an asset (and side, when stated) where the
+publisher's book has no open idea refers to the one idea whose close the publisher stated while the
+ledger still holds its shares on that side. The gateway then decides it with every usual check
+(freshness, spread, side, widening, stop beyond the market, the halt). Several such ideas hold
+(`MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS`); none keeps `NO_OPEN_IDEA_IN_CONTEXT`. An ADD
 never refers to a stated-closed idea. The publisher's book is not changed by this rule. It changes what
 executes unattended: only the owner turns it on.
+
+**A past-tense report of an exit is never an order for such a lot.** A clause that reports an exit
+(underlying CLOSE or REDUCE in the past tense: a fresh announcement such as "we closed", a stop-triggered
+report, a recap) where the bot holds a lot of an idea the publisher stated closed stays a report: read
+`RETROSPECTIVE`, journaled `RECONCILE` (`HISTORICAL_REPORT_NO_ORDER`), no order, and the lot's working
+stop and target stay exactly as they are (same orders, same prices). This holds where the publisher's
+book has no open idea on that asset and side (the situation of the first rule: the reading is then the
+one the switch-off build gives) and where its one open idea is one the bot never took (the reopening
+rule below: the report reconciles and closes that idea in the publisher's book; the bot's lot is not
+touched). Instead the operator is told, once, by the alert `EXIT_REPORTED_POSITION_STILL_HELD` (key
+`EXIT_REPORTED_HELD:<idea id>`, one per lot; docs/OPERATIONS.md): it names the idea, the asset code and
+contract, the side, the quantity the ledger holds, whether a confirmed stop works (its order ref and
+price), the post's identifiers, and what the operator can do; never post text. Every report is
+journaled (`EXIT_REPORTED_POSITION_STILL_HELD` event with `repeat`); a report while the alert is open
+does not notify again, and this alert is not re-notified on the `realert_seconds` schedule either: it
+stays open and visible. It resolves in the first cycle in which the ledger no longer holds the lot (a
+later close the gateway executed, the stop filled); a later discrepancy (another lot)
+opens it again and notifies. With two or more such lots, each gets its alert; their exits and stop
+changes stay held as described below.
+
+The same alert opens when a report itself closes an OPEN idea in the publisher's book (a stop-triggered
+report or a recap of an idea the bot holds: both reconcile only, as on `main`) and the ledger still holds
+that idea's shares after the post: from then on it is a lot of a stated-closed idea. If the bot's own stop
+has filled by then, nothing is raised. A fresh past-tense announcement of an idea the publisher's book
+still has OPEN is not a report: it stays `main`'s long-standing reading, a CURRENT reduce-only close of
+that idea (`EXIT_ANNOUNCEMENT`), decided by the gateway, byte for byte as with the switch off (a refused
+one raises `EXIT_REFUSED` as before, not this alert).
+
+A later CURRENT close, reduction or stop change still reaches the lot by the first rule (or the
+reopening rule) and goes through every gateway check; the alert resolves once that close has flattened
+the lot.
 
 With the same key, a new OPENING on an asset and side where the bot still holds shares of an idea the
 publisher stated closed is held (`SOURCE_AMBIGUITIES`, `CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA`): no
@@ -122,7 +153,9 @@ second lot is placed on top of the old one. The publisher's book still records t
 its later exits and stop changes keep their reading; while the bot holds nothing of that new idea and
 exactly one stated-closed lot on its side, an exit or stop change acts on that lot (the trade action)
 and the publisher's book closes or amends its own idea (the reading). An addition to the new idea is
-held (`REFERENCED_ACTIVE_IDEA_NOT_FOUND`). Once both are closed a new opening trades normally.
+held (`REFERENCED_ACTIVE_IDEA_NOT_FOUND`). A past-tense report of an exit there is a report (above): it
+closes the new idea in the publisher's book and sends nothing. Once both are closed a new opening trades
+normally.
 
 These two rules (holding the reopening, and routing its exits to the held lot) never act across
 contracts. They count only a lot whose family has a single contract: a stock or ETF, whose recorded
@@ -163,7 +196,8 @@ applied, as a fraction, to the old lot; and a recovered lot is exactly as expose
 sentence as an ordinary open lot (after a held close that was itself a misreading, such a sale moves the
 bot away from the publisher, who is still long).
 
-**Rollback.** Remove the key from the config file FIRST: a build without it (`aa7a902` or older)
+**Rollback.** An `EXIT_REPORTED_POSITION_STILL_HELD` alert left open when the key is turned off
+still resolves when the ledger no longer holds its lot; no new one opens. Remove the key from the config file FIRST: a build without it (`aa7a902` or older)
 refuses an unknown key and does not start. State built with the key on loads on the older build (the
 stored interpreter context has the same shape); there, a reopening the rule had held is an open idea the
 bot never took, so its stop changes and closes are held (`REFERENCED_ACTIVE_IDEA_NOT_FOUND`) and the old
