@@ -688,6 +688,33 @@ class ExecutionStore:
         with self.tx() as conn:
             conn.execute(sql, args)
 
+    def journal_since(self, seq: int, events: tuple[str, ...]) -> list[JournalEntry]:
+        """Journal rows after ``seq`` with one of ``events``, in order (a range on the primary
+        key: the cost follows the rows added since, not the length of the journal)."""
+        marks = ",".join("?" * len(events))
+        with self.tx() as c:
+            rows = c.execute(
+                f"SELECT * FROM exec_journal WHERE seq > ? AND event IN ({marks}) ORDER BY seq",
+                (seq, *events),
+            ).fetchall()
+        return [
+            JournalEntry(seq=r["seq"], at=r["at"], order_ref=r["order_ref"], idea_id=r["idea_id"],
+                         event=r["event"], detail=json.loads(r["detail"]))
+            for r in rows
+        ]
+
+    def intents_for(self, refs: set[str]) -> list[Intent]:
+        """The intents with these refs, in the order of ``intents()``."""
+        if not refs:
+            return []
+        marks = ",".join("?" * len(refs))
+        with self.tx() as c:
+            rows = c.execute(
+                f"SELECT * FROM exec_intents WHERE order_ref IN ({marks}) ORDER BY created_at, rowid",
+                tuple(refs),
+            ).fetchall()
+        return [_row(Intent, r, gate_reasons=1, reasons=1) for r in rows]
+
     def journal(self, order_ref: str | None = None) -> list[JournalEntry]:
         with self.tx() as c:
             if order_ref is None:

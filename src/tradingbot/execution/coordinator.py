@@ -175,6 +175,11 @@ EXIT_FILLS_NOT_APPLIED = "EXIT_FILLS_NOT_APPLIED"
 # one-cancels-other bracket, could sell together with it more than is held). A record for a human;
 # it blocks nothing.
 PROTECTIVE_TARGET_NOT_REPLACED = "PROTECTIVE_TARGET_NOT_REPLACED"
+# Default exit mode: an exit that had ended (so its stop was placed again) is seen working at the
+# broker under its own ref (review SHOULD FIX 1, second line). The intent becomes WORKING again, so
+# it counts as committed and the stop placed again is cancelled or resized beside it; a record for
+# a human, resolved once the idea is flat.
+EXIT_SEEN_AFTER_ITS_END = "EXIT_SEEN_AFTER_ITS_END"
 # Touch mode: once the netting has cleared the way (the stop's cancel confirmed, the position
 # unchanged), the exit is priced again from fresh reads for at most this long, one every
 # EXIT_REQUOTE_INTERVAL_SECONDS (at least one read); none usable: nothing is sent (EXIT_WITHOUT_QUOTE,
@@ -461,6 +466,49 @@ class ExecutionRefused(ValueError):
     """Raised when a caller tries to execute something the gateway did not approve."""
 
 
+class _ExitMarks:
+    """What the journal says about one exit ref, for ``_settle_ended_exits`` (in memory, rebuilt
+    from the journal after a start; see ``ExecutionCoordinator._refresh_exit_marks``).
+
+    ``events``: the marker events seen. ``skipped``: the PROTECTIVE_STOP_NOT_REPLACED reasons
+    already journaled. ``pending``: submitted attempts whose outcome no broker evidence has shown
+    yet (SUBMIT opens one; its ACK, a definite SUBMIT_ERROR, an adoption from the broker or an
+    operator settlement closes it; EXIT_STATE_UNKNOWN reopens one). ``inferred_absent``: an
+    attempt was concluded absent from no-trace lookups only (NO_TRACE_AT_BROKER while one was
+    pending); only an operator settlement clears it."""
+
+    EVENTS = ("EXIT_STOP_CANCELLED", "PROTECTIVE_STOP_REPLACE_SUBMIT", "EXIT_EXPIRY_CANCEL_REQUESTED",
+              "PROTECTIVE_STOP_NOT_REPLACED", "SUBMIT", "ACK", SUBMIT_ERROR, "ADOPTED_FROM_BROKER",
+              "OPERATOR_SETTLEMENT", "NO_TRACE_AT_BROKER", "EXIT_STATE_UNKNOWN")
+    __slots__ = ("events", "idea", "inferred_absent", "pending", "skipped")
+
+    def __init__(self, idea: str | None):
+        self.idea = idea
+        self.events: set[str] = set()
+        self.skipped: set[str] = set()
+        self.pending = 0
+        self.inferred_absent = False
+
+    def add(self, e) -> None:
+        if e.event == "PROTECTIVE_STOP_NOT_REPLACED":
+            self.skipped.add(e.detail.get("reason"))
+        elif e.event == "SUBMIT":
+            self.pending += 1
+        elif e.event in ("ACK", SUBMIT_ERROR):
+            self.pending = max(self.pending - 1, 0)
+        elif e.event == "ADOPTED_FROM_BROKER":
+            self.pending = 0
+        elif e.event == "OPERATOR_SETTLEMENT":
+            self.pending, self.inferred_absent = 0, False
+        elif e.event == "NO_TRACE_AT_BROKER":
+            if self.pending:
+                self.inferred_absent = True
+            self.pending = 0
+        elif e.event == "EXIT_STATE_UNKNOWN":
+            self.pending = max(self.pending, 1)
+        self.events.add(e.event)
+
+
 class ExecutionCoordinator:
     def __init__(
         self,
@@ -479,6 +527,11 @@ class ExecutionCoordinator:
         # Review N1: per contract, the consecutive successful position reads that differ from the
         # ledger, as (time, net). In memory: a restart, a failed read or agreement restarts it.
         self._position_runs: dict[str, list[tuple[datetime, int]]] = {}
+        # The journal rows the ended-exit settlement needs, read incrementally by seq (review
+        # SHOULD FIX 2): per exit ref, its marker events, skip reasons and unknown-outcome history
+        # (``_ExitMarks``). Rebuilt from the journal by the first sync after a start.
+        self._exit_marks: dict[str, _ExitMarks] = {}
+        self._exit_marks_seq = 0
         # Risk gates (tradingbot.risk): each mapped family's risk terms, and the owner's per-unit
         # initial margin by execution symbol, set by the runtime from the mapping. Read only
         # under a [risk] table (``policy.risk``).
@@ -696,6 +749,7 @@ class ExecutionCoordinator:
                     ledger_quantity=pos.quantity,
                 )
         self._refresh_orders(open_orders, now, completed)
+        touched |= self._ended_exits_seen_working(open_orders, now)
         self._lift_exit_while_entry_unknown(now)
         touched |= self._settlement_contradictions(open_orders, fills, completed, now)
         touched |= self._declared_fill_evidence(completed, now)
@@ -874,10 +928,22 @@ class ExecutionCoordinator:
         now = self.clock()
         unknown = {e.idea_id for e in self.store.exceptions(open_only=True)
                    if e.kind in (EXIT_CANCEL_UNCONFIRMED, EXIT_OUTCOME_UNKNOWN)}
-        for intent in self.store.intents(terminal):
-            if intent.action not in (Action.REDUCE, Action.CLOSE):
+        # Review SHOULD FIX 2: only the exits that can still owe something are read. Step 1 needs
+        # the exits whose expiry cancel was asked (bounded mode only); step 2 the marked exits that
+        # have not had their stop placed again, of an idea that holds a position (or whose
+        # EXIT_FILLS_NOT_APPLIED is open: _restore_stop resolves it once the idea is flat). Any
+        # other exit would be a no-op here, exactly as when every terminal exit was visited.
+        marks = self._refresh_exit_marks()
+        holding = {p.idea_id for p in self.store.positions() if p.quantity > 0}
+        holding |= {e.idea_id for e in self.store.exceptions(open_only=True)
+                    if e.kind == EXIT_FILLS_NOT_APPLIED}
+        refs = {r for r, m in marks.items() if "EXIT_EXPIRY_CANCEL_REQUESTED" in m.events
+                or ("EXIT_STOP_CANCELLED" in m.events
+                    and "PROTECTIVE_STOP_REPLACE_SUBMIT" not in m.events and m.idea in holding)}
+        for intent in self.store.intents_for(refs):
+            if intent.state not in terminal or intent.action not in (Action.REDUCE, Action.CLOSE):
                 continue
-            events = {e.event for e in self.store.journal(intent.order_ref)}
+            events = marks[intent.order_ref].events
             if "EXIT_EXPIRY_CANCEL_REQUESTED" in events:
                 if self.store.resolve_exceptions(now, EXIT_CANCEL_UNCONFIRMED,
                                                  idea_id=intent.idea_id,
@@ -898,6 +964,52 @@ class ExecutionCoordinator:
             if "EXIT_STOP_CANCELLED" in events and "PROTECTIVE_STOP_REPLACE_SUBMIT" not in events \
                     and intent.idea_id not in unknown:
                 self._restore_stop(intent)
+
+    def _ended_exits_seen_working(self, open_orders: list[BrokerOrder], now: datetime) -> set[str]:
+        """Default exit mode, review SHOULD FIX 1 (second line): an exit that had ended and had its
+        stop placed again, now seen working under its own ref, is live again: the intent takes the
+        broker's state (WORKING), so it counts as committed and ``_maintain_protection`` sizes the
+        stop placed again beside it (cancelled when everything held is committed). Only the
+        exits whose stop was placed again are looked at (the others are as before this change).
+        Returns the ideas touched."""
+        if self.config.exit_validity_seconds is not None:
+            return set()
+        marks = self._refresh_exit_marks()
+        seen = {o.order_ref: o for o in open_orders if o.order_ref in marks
+                and "PROTECTIVE_STOP_REPLACE_SUBMIT" in marks[o.order_ref].events}
+        touched: set[str] = set()
+        for intent in self.store.intents_for(set(seen)):
+            if intent.action not in (Action.REDUCE, Action.CLOSE) \
+                    or intent.state in UNRESOLVED_STATES | {IntentState.WORKING} \
+                    or any(r in SETTLED_WITHOUT_FILL_REASONS for r in intent.reasons):
+                continue  # an operator-settled one: _settlement_contradictions decides it
+            o = seen[intent.order_ref]
+            self.store.set_state(intent.order_ref, IntentState.WORKING, now,
+                                 broker_status=o.status.value,
+                                 reasons=[*intent.reasons, EXIT_SEEN_AFTER_ITS_END])
+            detail = (f"{intent.action.value} {intent.quantity} ({intent.order_ref}) had ended "
+                      f"{intent.state.value} and its stop was placed again; the broker now shows it "
+                      f"working ({o.status.value}, {o.remaining} left). It counts as committed "
+                      "again and the stop placed again is sized beside it. Check the order at "
+                      "the broker; resolves when the idea is flat.")
+            if self.store.raise_exception(now, EXIT_SEEN_AFTER_ITS_END, detail,
+                                          idea_id=intent.idea_id, order_ref=intent.order_ref):
+                self.store.log(now, EXIT_SEEN_AFTER_ITS_END, order_ref=intent.order_ref,
+                               idea_id=intent.idea_id, ended=intent.state.value,
+                               broker_status=o.status.value, remaining=o.remaining,
+                               rule="an ended exit seen working again is live: never a stop beside "
+                               "it beyond what is held")
+            touched.add(intent.idea_id)
+        return touched
+
+    def _refresh_exit_marks(self) -> dict[str, _ExitMarks]:
+        """Bring ``self._exit_marks`` up to the journal: only the rows added since the last call
+        (by seq), so a sync costs the same whatever the length of the history."""
+        for e in self.store.journal_since(self._exit_marks_seq, _ExitMarks.EVENTS):
+            self._exit_marks_seq = e.seq
+            if e.order_ref:
+                self._exit_marks.setdefault(e.order_ref, _ExitMarks(e.idea_id)).add(e)
+        return self._exit_marks
 
     def _mark_stop_cancelled_for_exits(self, idea_id: str, stop: str) -> None:
         """Both exit modes: the idea's stop was cancelled to make room for its live exit(s);
@@ -929,9 +1041,11 @@ class ExecutionCoordinator:
         # else is placed again. The default mode also gives back the stop of an idea with a target.
         targets_left = self.config.exit_validity_seconds is None
 
+        marks = self._refresh_exit_marks().setdefault(ref, _ExitMarks(idea))
+
         def skip(why: str) -> None:  # journaled once per reason; checked again next sync
-            if not any(e.event == "PROTECTIVE_STOP_NOT_REPLACED" and e.detail.get("reason") == why
-                       for e in self.store.journal(ref)):
+            if why not in marks.skipped:
+                marks.skipped.add(why)
                 self.store.log(now, "PROTECTIVE_STOP_NOT_REPLACED", order_ref=ref, idea_id=idea,
                                reason=why)
 
@@ -939,6 +1053,14 @@ class ExecutionCoordinator:
             self.store.resolve_exceptions(now, EXIT_FILLS_NOT_APPLIED, idea_id=idea)
         if pos is None or pos.quantity <= 0 or pos.stop_price is None or not pos.stop_ref:
             return  # flat, or no stop to restore: nothing to protect
+        if marks.inferred_absent or marks.pending:
+            # Review SHOULD FIX 1: an attempt of this exit had an unknown outcome and was concluded
+            # absent from no-trace lookups only (then resent, halted or refused), or ended with no
+            # broker evidence at all: it may still be working, or have filled. Never a stop beside
+            # it; UNPROTECTED_POSITION stays open (as before this change) for a human.
+            return skip("an attempt of this exit had an unknown outcome that only no-trace lookups "
+                        "resolved: it may still work at the broker, so no stop is placed beside "
+                        "it; check the broker for the exit order, protect or exit by hand")
         if pos.protection_series == "REFERENCE" or pos.backstop_ref \
                 or (pos.target_ref and not targets_left):
             return skip("only a plain stop is placed again; a target, backstop or reference "
@@ -1030,13 +1152,16 @@ class ExecutionCoordinator:
                            rule="the stop cancelled for an exit that ended unfilled is placed "
                            "again for what is held; once, never resent")
         if pos.target_ref and not any(o.order_ref == pos.target_ref for o in open_orders):
-            # Default mode only (the bounded mode skipped above): the target stays out.
-            detail = (f"the stop {new_ref} is placed again for {cover} after {ref} ended without "
-                      f"flattening the idea; its target {pos.target_ref} at {pos.target_price}, "
-                      "cancelled for that exit, is not placed again (apart from the stop, outside "
-                      "their one-cancels-other bracket, the two could sell more than is held). "
-                      "The stop alone protects the position and the target level is not worked; "
-                      "a later target change fails (MODIFY_NOT_CONFIRMED).")
+            # Default mode only (the bounded mode skipped above): the target stays out. Worded to
+            # be true whatever the stop's own submission does next (review NOTE 4); resolved by
+            # _maintain_protection once the idea is flat.
+            detail = (f"{ref} ended without flattening the idea; its target {pos.target_ref} at "
+                      f"{pos.target_price}, cancelled for that exit, is not placed again (apart "
+                      "from the stop, outside their one-cancels-other bracket, the two could sell "
+                      f"more than is held). Only the stop is sent again ({new_ref} for {cover}); "
+                      "if UNPROTECTED_POSITION is open for this idea, that stop is not working "
+                      "either. The target level is not worked and a later target change fails "
+                      "(MODIFY_NOT_CONFIRMED). Resolves on its own when the idea is flat.")
             if self.store.raise_exception(now, PROTECTIVE_TARGET_NOT_REPLACED, detail,
                                           idea_id=idea, order_ref=ref):
                 self.store.log(now, PROTECTIVE_TARGET_NOT_REPLACED, order_ref=ref, idea_id=idea,
@@ -2680,6 +2805,9 @@ class ExecutionCoordinator:
                     )
             self.store.resolve_exceptions(now, UNPROTECTED_POSITION, idea_id=idea_id)
             self.store.resolve_exceptions(now, PROTECTION_UNVERIFIED, idea_id=idea_id)
+            # Nothing is left to review once the idea is flat (review NOTE 5).
+            self.store.resolve_exceptions(now, PROTECTIVE_TARGET_NOT_REPLACED, idea_id=idea_id)
+            self.store.resolve_exceptions(now, EXIT_SEEN_AFTER_ITS_END, idea_id=idea_id)
             return
         cover = max(pos.quantity - self.store.committed_exit_quantity(idea_id), 0)
         # Review N1: the cover is also capped at what the BROKER holds in the contract, whatever
