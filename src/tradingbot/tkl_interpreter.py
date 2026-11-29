@@ -54,7 +54,10 @@ class MessageClass(str, Enum):
     POSITION_SUMMARY = "POSITION_SUMMARY"
     # A fresh, past-tense announcement that the publisher has just exited a position the follower
     # still holds. Becomes a CURRENT reduce-only CLOSE/REDUCE candidate for the gateway. Recaps and
-    # stop-triggered reports stay RETROSPECTIVE and only reconcile.
+    # stop-triggered reports stay RETROSPECTIVE and only reconcile. With follow_confirmed_positions,
+    # a past-tense exit that would reach a bot-held lot of an idea the publisher stated closed (R1's
+    # and R4's situations) is a report, never this class: it stays RETROSPECTIVE (no order) and the
+    # service raises EXIT_REPORTED_POSITION_STILL_HELD (see reported_held_lots).
     EXIT_ANNOUNCEMENT = "EXIT_ANNOUNCEMENT"
 
 
@@ -531,9 +534,10 @@ class TklInterpreter:
         self.context = context or PointInTimeContext()
         # [interpreter] follow_confirmed_positions (default off). None: today's interpreter, byte for
         # byte; nothing of the rule below runs. Otherwise a READ-ONLY reader of the bot's execution
-        # ledger: the publisher's book (self.context) stays exactly as read, and a later exit or stop
-        # change on an asset where that book has no open idea refers to the one idea the publisher
-        # stated closed while the bot still holds its shares (see _stated_closed_held). The interpreter
+        # ledger: the publisher's book (self.context) stays exactly as read, and a later CURRENT exit or
+        # stop change on an asset where that book has no open idea refers to the one idea the publisher
+        # stated closed while the bot still holds its shares (see _stated_closed_held); a past-tense
+        # report of an exit there sends nothing and is surfaced (reported_held_lots). The interpreter
         # never writes the ledger; every action still goes through the gateway.
         self.confirmed_positions = confirmed_positions
         # The HOLD-on-ambiguity candidate for openings and additions only (see POSSIBLY_NOT_OWN_ACTION).
@@ -863,6 +867,7 @@ class TklInterpreter:
 
         idea_reference = None
         follow: str | None = None     # follow_confirmed_positions only: the bot-held idea (see _stated_closed_held)
+        r4_lots: list[IdeaView] = []  # follow_confirmed_positions only: R4's bot-held stated-closed lots
         matches: list[IdeaView] = []
         if asset is not None and underlying in (Action.ADD, Action.REDUCE, Action.CLOSE, Action.MODIFY) \
                 and message_class != MessageClass.CONDITIONAL:
@@ -874,8 +879,8 @@ class TklInterpreter:
                     # R4: the publisher's open idea is one the bot never took (an opening R3 held);
                     # the bot's shares are the stated-closed lot on the same side. Never across
                     # contracts: only a lot in a single-contract family (no month or strike) is used.
-                    lots = _single_contract(self._stated_closed_held(asset, post.published_at, matches[0].side,
-                                                                     held), held)
+                    lots = r4_lots = _single_contract(self._stated_closed_held(asset, post.published_at,
+                                                                               matches[0].side, held), held)
                     if len(lots) == 1:
                         follow = lots[0].idea_id
                     elif lots and message_class != MessageClass.RETROSPECTIVE:
@@ -900,10 +905,16 @@ class TklInterpreter:
                 exit_kind = "stop_triggered"          # broker-side stop may already have fired: reconcile
             elif RECAP_RE.search(text):
                 exit_kind = "recap"
-            elif eligible and (matches or follow is not None):
+            elif eligible and matches and not r4_lots:
                 # Fresh announcement of a completed publisher exit against a position the follower
                 # still holds: a reduce-only candidate for the canonical gateway. Several candidate
                 # positions keep the ambiguity, which the gateway turns into HOLD.
+                # follow_confirmed_positions: a past-tense exit is a REPORT, never an order for a
+                # bot-held lot of a stated-closed idea. In R1's situation (no open idea: ``matches``
+                # is empty) and in R4's (the publisher's one open idea is one the bot never took and
+                # ``r4_lots`` holds its stated-closed lots on that side) it stays RETROSPECTIVE and
+                # only reconciles; the service surfaces the lot (reported_held_lots). With the switch
+                # off ``r4_lots`` is always empty: exactly main.
                 message_class, exit_kind = MessageClass.EXIT_ANNOUNCEMENT, "announcement"
                 ambiguities = [a for a in ambiguities if a != "NO_OPEN_IDEA_IN_CONTEXT"]
         if self.hold_possibly_not_own_entries and message_class not in (MessageClass.COMMENTARY, MessageClass.CANCEL):
@@ -944,16 +955,19 @@ class TklInterpreter:
         stated at or before ``as_of`` while the bot's ledger still holds shares of them on the same side
         (quantity > 0). Empty when the switch is off.
 
-        R1: an EXIT or STOP CHANGE (CLOSE, REDUCE, MODIFY, and the past-tense exit that becomes
-        EXIT_ANNOUNCEMENT) on an asset where the publisher's book has no open idea refers to the one
-        such idea; several hold (MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS). Never an ADD
-        (R2: no rule of this switch creates or increases exposure).
+        R1: a CURRENT EXIT or STOP CHANGE (CLOSE, REDUCE, MODIFY) on an asset where the publisher's
+        book has no open idea refers to the one such idea; several hold
+        (MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS). Never an ADD (R2: no rule of this
+        switch creates or increases exposure). A PAST-TENSE exit (a fresh announcement, a recap, a
+        stop-triggered report) never refers to it: it stays RETROSPECTIVE, sends nothing, and the
+        service raises EXIT_REPORTED_POSITION_STILL_HELD (R5, ``reported_held_lots``).
         R3: a new OPENING on an asset and side with such an idea is held
         (CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA): no second lot on top of the old one.
         R4: when the publisher's book has one open idea the bot holds nothing of (no ledger record, or
         closed / never filled, nothing working: typically the opening R3 held) and there is exactly one
         such idea on its side, an exit or stop change ACTS on that bot-held idea (the trade action)
         while the reading keeps the publisher's idea (``observe`` closes or amends it in the book).
+        A past-tense exit there is a report as under R1 (RETROSPECTIVE, no order, R5).
         R3 and R4 never act across contracts: they count only lots whose family has a single contract
         (``ConfirmedIdea.single_contract``); in a month- or strike-selected family only R1 and R2 apply."""
         if held is None:
@@ -963,6 +977,31 @@ class TklInterpreter:
             pos = held.get(idea.idea_id)
             if pos is not None and pos.quantity > 0 and pos.side == idea.side:
                 out.append(idea)
+        return out
+
+    def reported_held_lots(self, post: SourcePost, interpreted: InterpretedPost,
+                           held: dict[str, ConfirmedIdea]) -> list[tuple[str, str]]:
+        """follow_confirmed_positions (R5). Called by the service AFTER the post was decided and
+        ``observe``d, with a fresh ledger snapshot ``held``: the (action_id, bot-held idea id) pairs
+        for which the post REPORTS an exit (a clause read RETROSPECTIVE with underlying CLOSE or
+        REDUCE: a fresh past-tense announcement R1 or R4 kept as a report, a stop-triggered report, a
+        recap) on an asset (and side) where the ledger still holds shares of an idea the publisher
+        has stated closed, including an idea this very post closed in the publisher's book (a report
+        that only reconciles). Read-only: it writes neither the context nor the ledger and sends
+        nothing. Empty when the switch is off, for the AI backend and for a post that is not
+        source-eligible. A fresh announcement of an open idea (EXIT_ANNOUNCEMENT) is not a report:
+        it is main's current reduce-only close and the gateway decides it."""
+        if self.confirmed_positions is None or interpreted.backend != "deterministic" \
+                or not self.is_source_eligible(post):
+            return []
+        out: list[tuple[str, str]] = []
+        for c in interpreted.classifications:
+            if c.message_class != MessageClass.RETROSPECTIVE or c.underlying not in (Action.CLOSE, Action.REDUCE) \
+                    or not c.asset:
+                continue
+            for idea in self._stated_closed_held(c.asset, post.published_at, c.side, held):
+                if all(idea.idea_id != seen for _, seen in out):
+                    out.append((c.action_id, idea.idea_id))
         return out
 
     def _not_own_cue(self, clause: _Clause, verb, infinitive) -> str | None:
@@ -1097,8 +1136,9 @@ _ACTION_FOR_CLASS = {
 _SERIES_CODES = frozenset(code for _, code in SERIES)
 # The classes whose trade action is a CURRENT exit or stop change: the only ones a bot-held idea may be
 # carried on (follow_confirmed_positions). A recap or a stop-triggered report stays RETROSPECTIVE.
-_FOLLOW_CLASSES = frozenset({MessageClass.CLOSE, MessageClass.REDUCE, MessageClass.MODIFY,
-                             MessageClass.EXIT_ANNOUNCEMENT})
+# EXIT_ANNOUNCEMENT is not one of them: a past-tense exit never acts on a bot-held lot of a stated-closed
+# idea (R5; the classification already keeps such a report RETROSPECTIVE).
+_FOLLOW_CLASSES = frozenset({MessageClass.CLOSE, MessageClass.REDUCE, MessageClass.MODIFY})
 _FOLLOW_ACTIONS = frozenset({Action.CLOSE, Action.REDUCE, Action.MODIFY})
 # R3's ambiguity code: the gateway holds the opening (SOURCE_AMBIGUITIES) like any other ambiguity.
 CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA = "CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA"

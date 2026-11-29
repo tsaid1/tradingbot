@@ -134,6 +134,10 @@ HELD_STATUSES = frozenset(
 COMPONENTS = ("source", "broker", "pipeline")
 # A follower position in a futures contract inside its configured roll window (multi-asset).
 ROLL_DUE = N.ROLL_DUE
+# [interpreter] follow_confirmed_positions: one alert per bot-held lot of a stated-closed idea that a
+# past-tense exit report named (docs/RUNTIME.md, "Confirmed positions"; docs/OPERATIONS.md).
+EXIT_REPORT_ALERT_PREFIX = "EXIT_REPORTED_HELD:"
+EXIT_REPORT_ALERT_TITLE = "Publisher reported an exit; the ledger still holds the lot"
 RESYNCING = "RESYNCING"
 # The alert kind each open execution exception raises (anything else: EXECUTION_EXCEPTION).
 EXCEPTION_ALERT_KIND = {
@@ -522,6 +526,7 @@ class RuntimeService:
             self._reconcile(report)
             settlement.lift_verified_blocks(self.coordinator)
             self._check_roll_windows(now)
+            self._check_exit_reports(self.clock())
         report.halted = self._check_halt(self.clock()) or report.halted
         self._settle_working_rows(self.clock())
         self._journal_shadow_fills()
@@ -1001,6 +1006,8 @@ class RuntimeService:
             context=self.interpreter.context,
             at=decided_at,
         )
+        if self.config.interpreter.follow_confirmed_positions and not result.duplicate:
+            self._exit_reports(post, interpreted, decided_at)
         if self.shadow:
             # What each decision was made on: the label, reason and per-side ages of every quote
             # read for this post, in order (public codes and numbers only).
@@ -1111,6 +1118,59 @@ class RuntimeService:
         return {p.idea_id: ConfirmedIdea(side=p.position_side, quantity=p.quantity, status=p.status,
                                          single_contract=_single_contract_lot(p.contract, p.mapping_terms))
                 for p in self.coordinator.ledger()}
+
+    def _exit_reports(self, post: SourcePost, interpreted, now: datetime) -> None:
+        """[interpreter] follow_confirmed_positions. A past-tense exit report of an idea the publisher
+        stated closed, read while the ledger still holds that idea's shares (after this post was
+        decided), opens one EXIT_REPORTED_POSITION_STILL_HELD alert per lot. The report itself sent
+        nothing (the interpreter kept it RETROSPECTIVE). Every report is journaled; a report while the
+        lot's alert is open and notified does not notify again (no re-alert either: the alert stays
+        open, visible, until the ledger no longer holds the lot, see _check_exit_reports)."""
+        ledger = {p.idea_id: p for p in self.coordinator.ledger()}
+        lots = self.interpreter.reported_held_lots(post, interpreted, self._confirmed_positions())
+        if not lots:
+            return
+        open_alerts = {a["key"]: a for a in self.store.alerts(open_only=True)}
+        for action_id, idea_id in lots:
+            p = ledger[idea_id]
+            key = f"{EXIT_REPORT_ALERT_PREFIX}{idea_id}"
+            repeat = bool(open_alerts.get(key, {}).get("notified"))
+            stop_working = p.protection == "CONFIRMED" and p.stop_ref is not None
+            self.store.event(now, N.EXIT_REPORTED_POSITION_STILL_HELD, idea_id=idea_id,
+                             source_id=post.source_id, revision=post.revision, action_id=action_id,
+                             quantity=p.quantity, stop_confirmed=stop_working, repeat=repeat)
+            if repeat:
+                continue
+            stop = (f"confirmed stop working: {p.stop_ref} at {p.stop_price}" if stop_working
+                    else f"no confirmed stop (protection {p.protection or 'UNKNOWN'})")
+            self.alerter.raise_(
+                key, N.EXIT_REPORTED_POSITION_STILL_HELD, EXIT_REPORT_ALERT_TITLE,
+                f"idea {idea_id} {p.symbol}{f' {p.contract_key}' if p.contract_key else ''} "
+                f"{p.position_side.value}: the publisher "
+                f"reported an exit (source {post.source_id} r{post.revision} {action_id}) of an idea "
+                f"it stated closed; the ledger holds {p.quantity}; {stop}; no order was sent and the "
+                "stop and target are unchanged. The publisher's next current close, reduction or stop "
+                "change still acts on this lot through the gateway; otherwise decide on it at the "
+                "broker by hand",
+                now,
+            )
+
+    def _check_exit_reports(self, now: datetime) -> None:
+        """Every cycle: an EXIT_REPORTED_POSITION_STILL_HELD alert stays open while the ledger holds
+        its lot (one that no channel accepted yet is delivered again) and resolves once it does
+        not. Runs with the switch off too, so an alert opened before a rollback still resolves; with
+        no such alert it changes nothing."""
+        quantity = {p.idea_id: p.quantity for p in self.coordinator.ledger()}
+        keep: set[str] = set()
+        for a in self.store.alerts(open_only=True):
+            key = a["key"]
+            if not key.startswith(EXIT_REPORT_ALERT_PREFIX):
+                continue
+            if quantity.get(key[len(EXIT_REPORT_ALERT_PREFIX):], 0) > 0:
+                keep.add(key)
+                if not a["notified"]:
+                    self.alerter.raise_(key, a["kind"], EXIT_REPORT_ALERT_TITLE, a["detail"], now)
+        self.alerter.sweep(EXIT_REPORT_ALERT_PREFIX, keep, now)
 
     def _held_contracts(self) -> dict[str, ContractRef]:
         """Each open follower idea's contract: a follow-up acts on its own idea's contract."""
