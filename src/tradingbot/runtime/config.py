@@ -94,6 +94,13 @@ class InterpreterConfig(StrictModel):
     # line per entry-rule hold caused by vocabulary, with the words and sentences involved. Must
     # lie outside the repository and every git work tree; created with mode 0600.
     review_log_path: Path | None = None
+    # CANDIDATE, default off (owner's open item on the interpreter fix, narrow option): when true, an
+    # OPENING or ADDITION (a reading whose underlying action is OPEN or ADD) whose sentence looks like
+    # it may not be the publisher's own (a negation or an instead-form at the verb, a third-party or
+    # market subject, a non-position object, a question) keeps its reading and is HELD by the gateway
+    # (SOURCE_AMBIGUITIES, POSSIBLY_NOT_OWN_ACTION) instead of trading. Exits, reductions and stop
+    # changes are never held by it. It changes what executes unattended; only the owner turns it on.
+    hold_possibly_not_own_entries: bool = False
 
 
 class NotifyConfig(StrictModel):

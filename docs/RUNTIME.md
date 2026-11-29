@@ -48,7 +48,8 @@ resolve against the config file.
   `max_submit_attempts`, `settle_seconds`, `exit_no_trace_lookups` (at least 3),
   `max_intent_age_seconds`, `max_exit_intent_age_seconds`, `lookup_horizon_seconds`,
   `confirm_attempts`, `confirm_wait_seconds`.
-* Optional: `[interpreter] lexicon_path, review_log_path` (see "Vocabulary review"), `[notify] channels, macos, realert_seconds,
+* Optional: `[interpreter] lexicon_path, review_log_path` (see "Vocabulary review"), `[interpreter]
+  hold_possibly_not_own_entries` (default `false`; see "Possibly not the publisher's own entry"), `[notify] channels, macos, realert_seconds,
   alerts_file`, `[service] source_stall_after_seconds, activity_window_utc,
   heartbeat_stale_after_seconds` (alerting only), `[service]
   lockout_clear_requires_full_reconnect` (default `true`, see `docs/OPERATIONS.md`), `[mock]
@@ -279,6 +280,18 @@ placeholders before the first quote (a placeholder never counts; the current val
 how 2186 / 10090 / 10167 attach to a stream; how a TWS restart surfaces (socket close vs 1100) and
 how long reconnect takes; contract resolution for TLT with `exchange = "SMART"` and no primary
 exchange returning exactly one contract.
+
+## Possibly not the publisher's own entry (candidate, default off)
+
+`[interpreter] hold_possibly_not_own_entries = true` changes what executes unattended; it is off unless
+the owner sets it. When on, an OPENING or ADDITION (a reading whose underlying action is OPEN or ADD)
+whose sentence looks like it may not be the publisher's own action (a negation or instead-form at the
+verb, a question, a third-party or market subject, a non-position object) keeps its reading and gets
+the ambiguity `POSSIBLY_NOT_OWN_ACTION`; the gateway holds it (`SOURCE_AMBIGUITIES`). Exits, reductions
+and stop changes never get the code, and a held entry never joins an atomic group: the other actions of
+its sentence are grouped and executed as if the entry clause were not there (so a doubtful exit beside a
+held entry can execute where the group would otherwise have held it). The held action is a `SIGNAL_HOLD` exception; nothing
+on `main` releases it. Code: `tkl_interpreter.py` (`POSSIBLY_NOT_OWN_ACTION`, `group_linked_actions`).
 
 ## Vocabulary review (owner only)
 

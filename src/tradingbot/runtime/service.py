@@ -395,7 +395,9 @@ class RuntimeService:
             if config.interpreter.lexicon_path is not None:
                 lexicon, self.mapping.anchor_lexicon = load_lexicons(
                     config.interpreter.lexicon_path, allow_candidate=allow_candidate_lexicon)
-            self.interpreter = TklInterpreter(context=self.store.load_context(), lexicon=lexicon)
+            self.interpreter = TklInterpreter(
+                context=self.store.load_context(), lexicon=lexicon,
+                hold_possibly_not_own_entries=config.interpreter.hold_possibly_not_own_entries)
         except BaseException:
             self.coordinator.close()
             raise
