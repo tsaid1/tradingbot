@@ -1085,3 +1085,20 @@ def test_a_failed_sync_breaks_the_run_of_reads(tmp_path):
     step(h)
     assert [s.remaining for s in stops(h)] == [2]
     h.coord.close()
+
+
+def test_with_settle_seconds_zero_reads_still_count_at_most_one_per_second(tmp_path):
+    """settle_seconds = 0 must not turn syncs into reads: a counted read is at least 1 s after
+    the previous one."""
+    h = harness(tmp_path, settle_seconds=0.0)
+    opened(h)
+    out = close(h, "REJECT")
+    flip(h, out.order_ref, "Submitted")
+    step(h)
+    v = Views(h, out.order_ref)
+    v.persist = "ended"
+    for _ in range(4):
+        v.sync(None, seconds=0.2)  # 0.8 s in all
+    assert len(h.coord._ended_reads[out.order_ref]) == 1
+    assert count(h, EXIT_REVIVED_CANCEL_REQUESTED) == 0 and not stops(h)
+    h.coord.close()
