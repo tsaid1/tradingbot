@@ -100,9 +100,10 @@ is still chosen, and saving again without changing an answer stores the same rea
 same judgments (confidence is asked again, as at every save). Change an answer and the judgment
 of that question or row starts again from the rule's pre-set for the new answer, as on a first
 assessment; the others stay. A draft of the form, when one is kept, comes back as its page held
-it. The rule's pre-sets are shown instead when the stored judgments no longer fit: when an
-earlier form of the same post was saved again since (the position it leaves is what this form's
-answers follow), and for a question or row that has no stored judgment.
+it. A judgment belongs to the answer it was given for: a question or row whose answer now
+differs from the saved one (or that has no saved judgment, for example a position that is
+compared again after an earlier form of the post was saved with another market) is pre-set by
+the rule, with its note; every other one shows what you saved.
 
 **Resuming.** Everything shown comes from what is stored, on any device. The next unfinished step
 is:
