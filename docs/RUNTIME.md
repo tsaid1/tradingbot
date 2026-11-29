@@ -115,6 +115,14 @@ ideas keep the hold (`MULTIPLE_OPEN_IDEAS_IN_CONTEXT`); none keeps `NO_OPEN_IDEA
 never refers to a stated-closed idea. The publisher's book is not changed by this rule. It changes what
 executes unattended: only the owner turns it on.
 
+With the same key, a new OPENING on an asset and side where the bot still holds shares of an idea the
+publisher stated closed is held (`SOURCE_AMBIGUITIES`, `CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA`): no
+second lot is placed on top of the old one. The publisher's book still records the new idea as open, so
+its later exits and stop changes keep their reading; while the bot holds nothing of that new idea and
+exactly one stated-closed lot on its side, an exit or stop change acts on that lot (the trade action)
+and the publisher's book closes or amends its own idea (the reading). An addition to the new idea is
+held (`REFERENCED_ACTIVE_IDEA_NOT_FOUND`). Once both are closed a new opening trades normally.
+
 ## Failures, halt, notifications
 
 A broker that cannot be read stops the cycle before the source is touched, so no signal is consumed

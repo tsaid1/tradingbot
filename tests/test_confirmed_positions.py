@@ -345,3 +345,107 @@ def test_switch_absent_is_identical_to_aa7a902(job, expected):
 def test_switch_false_is_identical_to_aa7a902(index):
     job, expected = _identity_jobs()[index]
     assert run_sequence(job["posts"], follow=False, context=job["context"]) == expected["steps"]
+
+
+# ----------------------------------------------------------------------------- R3 / R4 (second commit)
+
+OPEN_TEXT = "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00."
+
+
+def test_r3_an_opening_over_a_bot_held_stated_closed_lot_is_held():
+    interp, _ = _interp(_context(), LONG2)
+    a = interp.interpret(_sp(OPEN_TEXT, 10)).parsed.actions[0]
+    assert a.action == Action.OPEN and a.ambiguities == ["CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA"]
+
+
+@pytest.mark.parametrize("held", [
+    {}, {"o:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=0, status="CLOSED")},
+])
+def test_r3_needs_the_bot_to_hold_the_lot(held):
+    interp, _ = _interp(_context(), held)
+    assert interp.interpret(_sp(OPEN_TEXT, 10)).parsed.actions[0].ambiguities == []
+
+
+def test_r3_other_side_is_left_to_the_existing_opposite_idea_check():
+    interp, _ = _interp(_context(), LONG2)
+    text = "We are now short $TLT at $88.50. Stop: $91.00. Target: $84.00."
+    assert interp.interpret(_sp(text, 10)).parsed.actions[0].ambiguities == []
+
+
+def _reopened_context() -> PointInTimeContext:
+    ctx = _context()   # o:a1 stated closed at minute 5, the bot still holds it
+    ctx.ideas["x:a1"] = IdeaView(idea_id="x:a1", source_id="x", asset="TLT", side=PositionSide.LONG,
+                                 opened_at=T0 + timedelta(minutes=7), stop_price="86.50")
+    return ctx
+
+
+@pytest.mark.parametrize("text", [RAISE, CLOSE, "$TLT: Selling half here."])
+def test_r4_exit_or_stop_change_acts_on_the_bot_held_lot_and_reads_the_publisher_idea(text):
+    interp, _ = _interp(_reopened_context(), LONG2)
+    out = interp.interpret(_sp(text, 10))
+    assert out.classifications[0].idea_reference == "x:a1"     # P: the publisher's open idea
+    assert out.parsed.actions[0].idea_reference == "o:a1"      # F: the lot the bot holds
+    assert out.parsed.actions[0].ambiguities == []
+
+
+@pytest.mark.parametrize("x_status", [
+    ConfirmedIdea(side=PositionSide.LONG, quantity=0, status="PENDING"),   # its entry is working
+    ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN"),      # the bot holds the new idea
+])
+def test_r4_does_not_redirect_when_the_publisher_idea_is_held_or_working(x_status):
+    interp, _ = _interp(_reopened_context(), {**LONG2, "x:a1": x_status})
+    a = interp.interpret(_sp(CLOSE, 10)).parsed.actions[0]
+    assert a.idea_reference == "x:a1"
+
+
+def test_r4_never_redirects_an_addition():
+    interp, _ = _interp(_reopened_context(), LONG2)
+    a = interp.interpret(_sp(ADD, 10)).parsed.actions[0]
+    assert a.action == Action.ADD and a.idea_reference == "x:a1"   # the gateway holds it (nothing held)
+
+
+def _d_posts(close_text=CLOSE, reopen=REOPEN, add=ADD, stop="$TLT: Raising our stop to $87.50.",
+             fresh="We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.", restart=False):
+    return [{"text": close_text, "halt": True}, reopen, add, {"text": stop, "restart": restart}, close_text,
+            fresh, "$TLT: Raising our stop to $87.00." if "long" in fresh else "$TLT: Lowering our stop to $90.50."]
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_d_held_close_reopen_add_stop_close_then_a_new_opening(restart):
+    off = run_sequence(_d_posts(restart=restart), follow=None)
+    on = run_sequence(_d_posts(restart=restart), follow=True)
+    # before: a second lot on top of the old one; the old lot survives the publisher's close
+    assert off[2]["position"] == ["TLT +4"] and off[3]["position"] == ["TLT +6"]
+    assert off[5]["position"] == ["TLT +2"] and off[5]["stops"] == ["TLT SELL 2 STOP 86.00"]
+    # after: R3 holds the reopening; the add is held (nothing held of the new idea); R4 takes the
+    # stop change and the close to the lot the bot holds; the publisher's book closes its idea
+    assert _reasons(on[2]) == [["SOURCE_AMBIGUITIES", "CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA"]]
+    assert on[2]["position"] == ["TLT +2"] and on[2]["publisher"][1] == "9002:a1 LONG open stop 86.50"
+    assert _reasons(on[3]) == [["REFERENCED_ACTIVE_IDEA_NOT_FOUND"]] and on[3]["position"] == ["TLT +2"]
+    assert on[4]["stop_changes"] == ["STOP 86.00->87.50"] and on[4]["targets"] == [f"MODIFY->{HELD}"]
+    assert on[5]["orders"] == ["SELL 2 LMT @87.62 RO"] and _end(on[5]) == ([], [])
+    assert on[5]["publisher"] == [f"{HELD} LONG closed stop 86.00", "9002:a1 LONG closed stop 87.50"]
+    # a completely new opening later executes normally, and its follow-up reaches it
+    assert on[6]["orders"] == ["BUY 2 LMT @88.50", "child:SELL 2 LMT @95.00 RO", "child:SELL 2 STP @86.00 RO"]
+    assert on[7]["stop_changes"] == ["STOP 86.00->87.00"] and on[7]["targets"] == ["MODIFY->9006:a1"]
+    assert on[7]["position"] == ["TLT +2"]
+
+
+def test_d_short_mirror():
+    posts = _d_posts(close_text="$TLT: Covering our short here.",
+                     reopen="We are now short $TLT at $88.50. Stop: $91.00. Target: $84.00.",
+                     add="$TLT: Adding to our short at $88.50.", stop="$TLT: Lowering our stop to $90.75.",
+                     fresh="We are now short $TLT at $88.50. Stop: $91.50. Target: $84.00.")
+    on = run_sequence(posts, follow=True, context="short")
+    assert _reasons(on[2]) == [["SOURCE_AMBIGUITIES", "CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA"]]
+    assert on[3]["position"] == ["TLT -2"]
+    assert on[4]["stop_changes"] == ["STOP 91.50->90.75"]
+    assert on[5]["orders"] == ["BUY 2 LMT @89.38 RO"] and _end(on[5]) == ([], [])
+    assert on[6]["orders"][0] == "SELL 2 LMT @88.50" and on[7]["stop_changes"] == ["STOP 91.50->90.50"]
+
+
+def test_r3_holds_a_reopening_over_legacy_lots():
+    posts = [HALTED_CLOSE, REOPEN, HALTED_CLOSE, {"text": REOPEN, "restart": True, "follow": True}]
+    run = run_sequence(posts, follow=None)
+    assert run[4]["orders"] == [] and run[4]["position"] == ["TLT +4"]
+    assert _reasons(run[4]) == [["SOURCE_AMBIGUITIES", "CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA"]]

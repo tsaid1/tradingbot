@@ -698,8 +698,15 @@ class TklInterpreter:
             if len(matches) == 1:
                 idea_reference = matches[0].idea_id
                 side = side or matches[0].side
+                if underlying in _FOLLOW_ACTIONS and _nothing_held(held, idea_reference):
+                    # R4: the publisher's open idea is one the bot never took (an opening R3 held);
+                    # the bot's shares are the stated-closed lot on the same side.
+                    recovered = self._stated_closed_held(asset, post.published_at, matches[0].side, held)
+                    if len(recovered) == 1:
+                        follow = recovered[0].idea_id
             elif not matches:
-                recovered = self._stated_closed_held(asset, post.published_at, side, underlying, held)
+                recovered = self._stated_closed_held(asset, post.published_at, side, held) \
+                    if underlying in _FOLLOW_ACTIONS else []
                 if len(recovered) == 1:
                     follow = recovered[0].idea_id
                     side = side or recovered[0].side
@@ -726,6 +733,11 @@ class TklInterpreter:
         if asset is not None and message_class == MessageClass.OPEN and side is not None \
                 and self.context.open_ideas(asset, post.published_at, side):
             ambiguities.append("EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT")
+        if asset is not None and message_class == MessageClass.OPEN and side is not None \
+                and self._stated_closed_held(asset, post.published_at, side, held):
+            # R3: the bot still holds shares of an idea the publisher stated closed on this asset and
+            # side; a new opening is not placed on top of them (the gateway holds it).
+            ambiguities.append(CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA)
         if follow is not None and targets is not None and message_class in _FOLLOW_CLASSES:
             targets[action_id] = follow   # the trade action carries the bot-held idea; the reading keeps None
         if message_class == MessageClass.OPEN and side is None:
@@ -741,15 +753,22 @@ class TklInterpreter:
                               idea_reference=idea_reference, exit_kind=exit_kind, clause=text[:200],
                               sentence=clause.sentence, ambiguities=[a for a in dict.fromkeys(ambiguities) if a])
 
-    def _stated_closed_held(self, asset: str, as_of: datetime, side: PositionSide | None, underlying: Action,
+    def _stated_closed_held(self, asset: str, as_of: datetime, side: PositionSide | None,
                             held: dict[str, ConfirmedIdea] | None) -> list[IdeaView]:
-        """follow_confirmed_positions, rule R1. The ideas an EXIT or STOP CHANGE (CLOSE, REDUCE, MODIFY,
-        and the past-tense exit that becomes EXIT_ANNOUNCEMENT) may refer to when the publisher's book
-        has no open idea on ``asset`` (and ``side``, when stated): the ideas whose close the publisher
+        """follow_confirmed_positions. The ideas on ``asset`` (and ``side``) whose close the publisher
         stated at or before ``as_of`` while the bot's ledger still holds shares of them on the same side
-        (quantity > 0). Never for an ADD (rule R2: no rule of this switch creates or increases exposure).
-        Empty when the switch is off."""
-        if held is None or underlying not in (Action.REDUCE, Action.CLOSE, Action.MODIFY):
+        (quantity > 0). Empty when the switch is off.
+
+        R1: an EXIT or STOP CHANGE (CLOSE, REDUCE, MODIFY, and the past-tense exit that becomes
+        EXIT_ANNOUNCEMENT) on an asset where the publisher's book has no open idea refers to the one
+        such idea. Never an ADD (R2: no rule of this switch creates or increases exposure).
+        R3: a new OPENING on an asset and side with such an idea is held
+        (CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA): no second lot on top of the old one.
+        R4: when the publisher's book has one open idea the bot holds nothing of (no ledger record, or
+        closed / never filled, nothing working: typically the opening R3 held) and there is exactly one
+        such idea on its side, an exit or stop change ACTS on that bot-held idea (the trade action)
+        while the reading keeps the publisher's idea (``observe`` closes or amends it in the book)."""
+        if held is None:
             return []
         out = []
         for idea in self.context.stated_closed_ideas(asset, as_of, side):
@@ -781,7 +800,7 @@ class TklInterpreter:
         entry = _price(c, PriceRole.ENTRY) if action in (Action.OPEN, Action.ADD) else None
         reason = f"{c.message_class.value}/{c.tense.value}" + (f"/{c.exit_kind}" if c.exit_kind else "")
         reference = c.idea_reference
-        if follow is not None and action in (Action.CLOSE, Action.REDUCE, Action.MODIFY):
+        if follow is not None and action in _FOLLOW_ACTIONS:
             reference, reason = follow, reason + "/confirmed_position"
         return TradeAction(
             action_id=c.action_id, action=action, timing=timing, instrument=instrument, position_side=c.side,
@@ -859,6 +878,18 @@ _SERIES_CODES = frozenset(code for _, code in SERIES)
 # carried on (follow_confirmed_positions). A recap or a stop-triggered report stays RETROSPECTIVE.
 _FOLLOW_CLASSES = frozenset({MessageClass.CLOSE, MessageClass.REDUCE, MessageClass.MODIFY,
                              MessageClass.EXIT_ANNOUNCEMENT})
+_FOLLOW_ACTIONS = frozenset({Action.CLOSE, Action.REDUCE, Action.MODIFY})
+# R3's ambiguity code: the gateway holds the opening (SOURCE_AMBIGUITIES) like any other ambiguity.
+CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA = "CONFIRMED_POSITION_OF_STATED_CLOSED_IDEA"
+
+
+def _nothing_held(held: dict[str, ConfirmedIdea] | None, idea_id: str) -> bool:
+    """R4: the ledger holds nothing of ``idea_id`` and nothing works for it (no record, or a closed
+    or never-filled idea). False when the switch is off."""
+    if held is None:
+        return False
+    pos = held.get(idea_id)
+    return pos is None or (pos.quantity == 0 and pos.status in ("CLOSED", "NOT_FILLED"))
 
 
 def _class_from_action(a: TradeAction) -> MessageClass:
