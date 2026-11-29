@@ -121,7 +121,9 @@ def test_on_adds_at_most_the_one_code_and_only_to_openings_and_additions(case):
 @pytest.mark.parametrize("job", FRESH_JOBS, ids=[j["id"] for j in FRESH_JOBS])
 def test_fresh_posts_on_adds_at_most_the_code_and_only_to_openings_and_additions(job):
     """The reviewer's fresh posts and sequences, read post by post (the interpreter's memory advancing
-    as in the runtime). Each post is read on the OFF memory, so that the comparison is per reading."""
+    as in the runtime). Before the V2 memory rule the readings ON equal OFF plus the code; with it, a
+    later post may differ only where an earlier held opening left no idea (checked in the runtime
+    records below), so here each post is read on the OFF memory."""
     opener = ev.OPENERS.get(job["context"])
     texts = ([opener] if opener else []) + [p["text"] if isinstance(p, dict) else p for p in job["posts"]]
     off_it = TklInterpreter()
@@ -273,6 +275,53 @@ def test_trace_mixed_post_is_exactly_as_today():
     assert r["candidate"]["orders"] == [] and r["candidate"]["stop_after"] == ["TLT SELL 2 STOP 86.00"]
 
 
+# ----------------------------------------------------------------------------- V2: no idea from a held opening
+
+NEGATED_OPENING = "$TLT: We are not going long at $88.50. Stop: $86.00. Target: $95.00."
+
+
+def test_v2_a_held_opening_does_not_become_an_idea_in_the_interpreters_memory():
+    for hold, ideas in ((False, 1), (True, 0)):
+        it = TklInterpreter(hold_possibly_not_own_entries=hold)
+        it.ingest(ev._post("9000", 0, NEGATED_OPENING))
+        assert len(it.context.ideas) == ideas
+    it = TklInterpreter(hold_possibly_not_own_entries=True)   # an opening without the code: an idea as today
+    it.ingest(ev._post("9000", 0, ev.OPENERS["long"]))
+    assert len(it.context.ideas) == 1
+
+
+def test_v2_the_memory_rule_needs_the_switch():
+    """Off, a reading that carried the code from elsewhere (constructed here) still opens an idea."""
+    it = TklInterpreter(hold_possibly_not_own_entries=True)
+    post = ev._post("9000", 0, NEGATED_OPENING)
+    interpreted = it.interpret(post)
+    assert POSSIBLY_NOT_OWN_ACTION in interpreted.classifications[0].ambiguities
+    off = TklInterpreter()
+    off.observe(post, interpreted)
+    assert len(off.context.ideas) == 1
+
+
+def _positions(job_id: str, run: str) -> list[list[str]]:
+    return [s["position"] for s in FRESH[run][job_id]["steps"]]
+
+
+def test_v2_s11_the_genuine_opening_after_a_held_negated_opening_is_followed():
+    job = "S11_negopen_then_open"
+    assert _positions(job, "base") == [["TLT +2"], ["TLT +2"], ["TLT +2"], ["TLT +2"]]   # aa7a902: long by accident
+    assert _positions(job, "on") == [[], ["TLT +2"], ["TLT +4"], []]                     # = the publisher
+    first = FRESH["on"][job]["steps"][0]
+    assert first["orders"] == [] and first["ctx_ideas"] == {}
+
+
+def test_v2_cost_a_genuine_opening_the_detection_flags():
+    """E03: the flagged genuine opening is held (follower flat while the publisher is long); its
+    re-announcement is then followed (no duplicate idea), so the follower enters late; the close follows.
+    On aa7a902 the re-announcement is a second idea, and the close is held (two open ideas)."""
+    job = "E03_genuine_flagged_then_reannouncement"
+    assert _positions(job, "base") == [["TLT +2"], ["TLT +2"], ["TLT +2"]]
+    assert _positions(job, "on") == [[], ["TLT +2"], []]
+
+
 # ----------------------------------------------------------------------------- G: the group rule
 
 def _last(job_id: str, context: str, text: str, *, hold: bool) -> dict:
@@ -386,3 +435,16 @@ def test_the_carried_actor_is_reset_between_posts():
     it.ingest(ev._post("9002", 120, "$TLT: Funds are closing longs."))
     second = it.interpret(ev._post("9003", 180, "$TLT: Adding to our long at $88.50."))
     assert [POSSIBLY_NOT_OWN_ACTION in c.ambiguities for c in second.classifications] == [False]
+
+
+def test_v2_a_stated_position_with_the_code_still_records_the_idea():
+    """Review SHOULD FIX 3: the V2 skip is for CURRENT openings only. A stated position the detection
+    misfires on ("rates" object rule) is reconciled, never held, so the publisher's idea is recorded."""
+    text = "We bought rates via $TLT at $88.50 last week."
+    for hold in (False, True):
+        it = TklInterpreter(hold_possibly_not_own_entries=hold)
+        interpreted = it.ingest(ev._post("9000", 0, text))
+        (c,) = interpreted.classifications
+        assert (c.message_class.value, c.underlying) == ("RETROSPECTIVE", Action.OPEN)
+        assert (POSSIBLY_NOT_OWN_ACTION in c.ambiguities) is hold
+        assert [(i.asset, i.side.value, i.closed_at) for i in it.context.ideas.values()] == [("TLT", "LONG", None)]

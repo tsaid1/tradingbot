@@ -16449,10 +16449,6 @@
       "9000:a1": [
        "LONG",
        "closed"
-      ],
-      "9001:a2": [
-       "SHORT",
-       null
       ]
      }
     }
@@ -16534,10 +16530,6 @@
       "9000:a1": [
        "LONG",
        "closed"
-      ],
-      "9001:a2": [
-       "SHORT",
-       null
       ]
      }
     }
@@ -16619,10 +16611,6 @@
       "9000:a1": [
        "LONG",
        "closed"
-      ],
-      "9001:a1": [
-       "SHORT",
-       null
       ]
      }
     }
@@ -19503,12 +19491,7 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     }
    ]
   },
@@ -19555,10 +19538,6 @@
       "ZQX SELL 2 STOP 39.80"
      ],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9000:a2": [
        "LONG",
        null
@@ -25908,10 +25887,6 @@
       "ZQX SELL 2 STOP 39.70"
      ],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9000:a2": [
        "LONG",
        null
@@ -27514,38 +27489,38 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
      "market": null,
      "reading": [
-      "OPEN/OPEN[EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT]"
+      "OPEN/OPEN"
      ],
      "actions": [
       {
        "action": "OPEN",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT"
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT BUY 2 LMT @88.50",
+      "child:TLT SELL 2 LMT @95.00 RO",
+      "child:TLT SELL 2 STP @86.00 RO"
+     ],
      "stop_changes": [],
-     "position": [],
-     "stops": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
        null
@@ -27556,27 +27531,30 @@
      "text": "$TLT: Adding to our long at $88.50.",
      "market": null,
      "reading": [
-      "ADD/ADD[MULTIPLE_OPEN_IDEAS_IN_CONTEXT]"
+      "ADD/ADD"
      ],
      "actions": [
       {
        "action": "ADD",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"
+        "PAPER_ADD",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT BUY 2 LMT @88.50"
+     ],
      "stop_changes": [],
-     "position": [],
-     "stops": [],
+     "position": [
+      "TLT +4"
+     ],
+     "stops": [
+      "TLT SELL 4 STOP 86.00"
+     ],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
        null
@@ -27587,30 +27565,29 @@
      "text": "$TLT: Closing our long here.",
      "market": null,
      "reading": [
-      "CLOSE/CLOSE[MULTIPLE_OPEN_IDEAS_IN_CONTEXT]"
+      "CLOSE/CLOSE"
      ],
      "actions": [
       {
        "action": "CLOSE",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT SELL 4 LMT @87.62 RO"
+     ],
      "stop_changes": [],
      "position": [],
      "stops": [],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
-       null
+       "closed"
       ]
      }
     }
@@ -28460,25 +28437,21 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "$TLT: Adding to our long at $88.50.",
      "market": null,
      "reading": [
-      "ADD/ADD"
+      "ADD/ADD[NO_OPEN_IDEA_IN_CONTEXT]"
      ],
      "actions": [
       {
        "action": "ADD",
        "status": "HOLD",
        "reasons": [
-        "REFERENCED_ACTIVE_IDEA_NOT_FOUND"
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
        ]
       }
      ],
@@ -28486,25 +28459,21 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "$TLT: Raising our stop to $87.00.",
      "market": null,
      "reading": [
-      "MODIFY/MODIFY"
+      "MODIFY/MODIFY[NO_OPEN_IDEA_IN_CONTEXT]"
      ],
      "actions": [
       {
        "action": "MODIFY",
        "status": "HOLD",
        "reasons": [
-        "REFERENCED_ACTIVE_IDEA_NOT_FOUND"
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
        ]
       }
      ],
@@ -28512,25 +28481,21 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "$TLT: Closing our long here.",
      "market": null,
      "reading": [
-      "CLOSE/CLOSE"
+      "CLOSE/CLOSE[NO_OPEN_IDEA_IN_CONTEXT]"
      ],
      "actions": [
       {
        "action": "CLOSE",
        "status": "HOLD",
        "reasons": [
-        "REFERENCED_ACTIVE_IDEA_NOT_FOUND"
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
        ]
       }
      ],
@@ -28538,12 +28503,7 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       "closed"
-      ]
-     }
+     "ctx_ideas": {}
     }
    ]
   },
@@ -28571,12 +28531,7 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "We are long $TLT from $88.50.",
@@ -28598,7 +28553,7 @@
      "position": [],
      "stops": [],
      "ctx_ideas": {
-      "9000:a1": [
+      "9001:a1": [
        "LONG",
        null
       ]
@@ -28624,7 +28579,7 @@
      "position": [],
      "stops": [],
      "ctx_ideas": {
-      "9000:a1": [
+      "9001:a1": [
        "LONG",
        null
       ]
@@ -28650,7 +28605,7 @@
      "position": [],
      "stops": [],
      "ctx_ideas": {
-      "9000:a1": [
+      "9001:a1": [
        "LONG",
        "closed"
       ]
@@ -28682,38 +28637,38 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
      "market": null,
      "reading": [
-      "OPEN/OPEN[EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT]"
+      "OPEN/OPEN"
      ],
      "actions": [
       {
        "action": "OPEN",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT"
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT BUY 2 LMT @88.50",
+      "child:TLT SELL 2 LMT @95.00 RO",
+      "child:TLT SELL 2 STP @86.00 RO"
+     ],
      "stop_changes": [],
-     "position": [],
-     "stops": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
        null
@@ -28724,30 +28679,29 @@
      "text": "$TLT: Closing our long here.",
      "market": null,
      "reading": [
-      "CLOSE/CLOSE[MULTIPLE_OPEN_IDEAS_IN_CONTEXT]"
+      "CLOSE/CLOSE"
      ],
      "actions": [
       {
        "action": "CLOSE",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT SELL 2 LMT @87.62 RO"
+     ],
      "stop_changes": [],
      "position": [],
      "stops": [],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
-       null
+       "closed"
       ]
      }
     }
@@ -28777,38 +28731,38 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
      "market": null,
      "reading": [
-      "OPEN/OPEN[EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT]"
+      "OPEN/OPEN"
      ],
      "actions": [
       {
        "action": "OPEN",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT"
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT BUY 2 LMT @88.50",
+      "child:TLT SELL 2 LMT @95.00 RO",
+      "child:TLT SELL 2 STP @86.00 RO"
+     ],
      "stop_changes": [],
-     "position": [],
-     "stops": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
        null
@@ -28819,27 +28773,30 @@
      "text": "$TLT: Adding to our long at $88.50.",
      "market": null,
      "reading": [
-      "ADD/ADD[MULTIPLE_OPEN_IDEAS_IN_CONTEXT]"
+      "ADD/ADD"
      ],
      "actions": [
       {
        "action": "ADD",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"
+        "PAPER_ADD",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT BUY 2 LMT @88.50"
+     ],
      "stop_changes": [],
-     "position": [],
-     "stops": [],
+     "position": [
+      "TLT +4"
+     ],
+     "stops": [
+      "TLT SELL 4 STOP 86.00"
+     ],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
        null
@@ -28850,30 +28807,29 @@
      "text": "$TLT: Closing our long here.",
      "market": null,
      "reading": [
-      "CLOSE/CLOSE[MULTIPLE_OPEN_IDEAS_IN_CONTEXT]"
+      "CLOSE/CLOSE"
      ],
      "actions": [
       {
        "action": "CLOSE",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT SELL 4 LMT @87.62 RO"
+     ],
      "stop_changes": [],
      "position": [],
      "stops": [],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
-       null
+       "closed"
       ]
      }
     }
@@ -28911,25 +28867,21 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "$TLT: Adding to our long at $88.50.",
      "market": null,
      "reading": [
-      "ADD/ADD"
+      "ADD/ADD[NO_OPEN_IDEA_IN_CONTEXT]"
      ],
      "actions": [
       {
        "action": "ADD",
        "status": "HOLD",
        "reasons": [
-        "REFERENCED_ACTIVE_IDEA_NOT_FOUND"
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
        ]
       }
      ],
@@ -28937,25 +28889,21 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "$TLT: Closing our long here.",
      "market": null,
      "reading": [
-      "CLOSE/CLOSE"
+      "CLOSE/CLOSE[NO_OPEN_IDEA_IN_CONTEXT]"
      ],
      "actions": [
       {
        "action": "CLOSE",
        "status": "HOLD",
        "reasons": [
-        "REFERENCED_ACTIVE_IDEA_NOT_FOUND"
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
        ]
       }
      ],
@@ -28963,12 +28911,7 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       "closed"
-      ]
-     }
+     "ctx_ideas": {}
     }
    ]
   },
@@ -28996,25 +28939,21 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "$TLT: Raising our stop to $87.00.",
      "market": null,
      "reading": [
-      "MODIFY/MODIFY"
+      "MODIFY/MODIFY[NO_OPEN_IDEA_IN_CONTEXT]"
      ],
      "actions": [
       {
        "action": "MODIFY",
        "status": "HOLD",
        "reasons": [
-        "REFERENCED_ACTIVE_IDEA_NOT_FOUND"
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
        ]
       }
      ],
@@ -29022,38 +28961,38 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
      "market": null,
      "reading": [
-      "OPEN/OPEN[EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT]"
+      "OPEN/OPEN"
      ],
      "actions": [
       {
        "action": "OPEN",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT"
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT BUY 2 LMT @88.50",
+      "child:TLT SELL 2 LMT @95.00 RO",
+      "child:TLT SELL 2 STP @86.00 RO"
+     ],
      "stop_changes": [],
-     "position": [],
-     "stops": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9002:a1": [
        "LONG",
        null
@@ -29064,30 +29003,29 @@
      "text": "$TLT: Closing our long here.",
      "market": null,
      "reading": [
-      "CLOSE/CLOSE[MULTIPLE_OPEN_IDEAS_IN_CONTEXT]"
+      "CLOSE/CLOSE"
      ],
      "actions": [
       {
        "action": "CLOSE",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT SELL 2 LMT @87.62 RO"
+     ],
      "stop_changes": [],
      "position": [],
      "stops": [],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9002:a1": [
        "LONG",
-       null
+       "closed"
       ]
      }
     }
@@ -29117,25 +29055,21 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "SHORT",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "$TLT: Lowering our stop to $90.00.",
      "market": null,
      "reading": [
-      "MODIFY/MODIFY"
+      "MODIFY/MODIFY[NO_OPEN_IDEA_IN_CONTEXT]"
      ],
      "actions": [
       {
        "action": "MODIFY",
        "status": "HOLD",
        "reasons": [
-        "REFERENCED_ACTIVE_IDEA_NOT_FOUND"
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
        ]
       }
      ],
@@ -29143,25 +29077,21 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "SHORT",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "$TLT: Covering our short here.",
      "market": null,
      "reading": [
-      "CLOSE/CLOSE"
+      "CLOSE/CLOSE[NO_OPEN_IDEA_IN_CONTEXT]"
      ],
      "actions": [
       {
        "action": "CLOSE",
        "status": "HOLD",
        "reasons": [
-        "REFERENCED_ACTIVE_IDEA_NOT_FOUND"
+        "SOURCE_AMBIGUITIES",
+        "NO_OPEN_IDEA_IN_CONTEXT"
        ]
       }
      ],
@@ -29169,12 +29099,7 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "SHORT",
-       "closed"
-      ]
-     }
+     "ctx_ideas": {}
     }
    ]
   },
@@ -29202,38 +29127,38 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
      "market": null,
      "reading": [
-      "OPEN/OPEN[EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT]"
+      "OPEN/OPEN"
      ],
      "actions": [
       {
        "action": "OPEN",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT"
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT BUY 2 LMT @88.50",
+      "child:TLT SELL 2 LMT @95.00 RO",
+      "child:TLT SELL 2 STP @86.00 RO"
+     ],
      "stop_changes": [],
-     "position": [],
-     "stops": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
        null
@@ -29244,27 +29169,30 @@
      "text": "$TLT: Adding to our long at $88.50.",
      "market": null,
      "reading": [
-      "ADD/ADD[MULTIPLE_OPEN_IDEAS_IN_CONTEXT]"
+      "ADD/ADD"
      ],
      "actions": [
       {
        "action": "ADD",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"
+        "PAPER_ADD",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT BUY 2 LMT @88.50"
+     ],
      "stop_changes": [],
-     "position": [],
-     "stops": [],
+     "position": [
+      "TLT +4"
+     ],
+     "stops": [
+      "TLT SELL 4 STOP 86.00"
+     ],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
        null
@@ -29275,27 +29203,30 @@
      "text": "$TLT: Raising our stop to $87.00.",
      "market": null,
      "reading": [
-      "MODIFY/MODIFY[MULTIPLE_OPEN_IDEAS_IN_CONTEXT]"
+      "MODIFY/MODIFY"
      ],
      "actions": [
       {
        "action": "MODIFY",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"
+        "PAPER_PROTECTION_AMENDMENT",
+        "BROKER_APPLIED",
+        "PROTECTION_CONFIRMED"
        ]
       }
      ],
      "orders": [],
-     "stop_changes": [],
-     "position": [],
-     "stops": [],
+     "stop_changes": [
+      "STOP TLT 86.00->87.00"
+     ],
+     "position": [
+      "TLT +4"
+     ],
+     "stops": [
+      "TLT SELL 4 STOP 87.00"
+     ],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
        null
@@ -29306,30 +29237,29 @@
      "text": "$TLT: Closing our long here.",
      "market": null,
      "reading": [
-      "CLOSE/CLOSE[MULTIPLE_OPEN_IDEAS_IN_CONTEXT]"
+      "CLOSE/CLOSE"
      ],
      "actions": [
       {
        "action": "CLOSE",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT SELL 4 LMT @87.62 RO"
+     ],
      "stop_changes": [],
      "position": [],
      "stops": [],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
-       null
+       "closed"
       ]
      }
     }
@@ -29359,38 +29289,38 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
      "market": null,
      "reading": [
-      "OPEN/OPEN[EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT]"
+      "OPEN/OPEN"
      ],
      "actions": [
       {
        "action": "OPEN",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT"
+        "PAPER_OPEN",
+        "BROKER_FILLED",
+        "PROTECTION_CONFIRMED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT BUY 2 LMT @88.50",
+      "child:TLT SELL 2 LMT @95.00 RO",
+      "child:TLT SELL 2 STP @86.00 RO"
+     ],
      "stop_changes": [],
-     "position": [],
-     "stops": [],
+     "position": [
+      "TLT +2"
+     ],
+     "stops": [
+      "TLT SELL 2 STOP 86.00"
+     ],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
        null
@@ -29401,30 +29331,29 @@
      "text": "$TLT: Closing our long here.",
      "market": null,
      "reading": [
-      "CLOSE/CLOSE[MULTIPLE_OPEN_IDEAS_IN_CONTEXT]"
+      "CLOSE/CLOSE"
      ],
      "actions": [
       {
        "action": "CLOSE",
-       "status": "HOLD",
+       "status": "EXECUTED",
        "reasons": [
-        "SOURCE_AMBIGUITIES",
-        "MULTIPLE_OPEN_IDEAS_IN_CONTEXT"
+        "PAPER_REDUCE_ONLY",
+        "BROKER_FILLED",
+        "PROTECTION_NOT_REQUIRED"
        ]
       }
      ],
-     "orders": [],
+     "orders": [
+      "TLT SELL 2 LMT @87.62 RO"
+     ],
      "stop_changes": [],
      "position": [],
      "stops": [],
      "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ],
       "9001:a1": [
        "LONG",
-       null
+       "closed"
       ]
      }
     }
@@ -29454,12 +29383,7 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     },
     {
      "text": "We are long $TLT from $88.50.",
@@ -29481,7 +29405,7 @@
      "position": [],
      "stops": [],
      "ctx_ideas": {
-      "9000:a1": [
+      "9001:a1": [
        "LONG",
        null
       ]
@@ -29507,7 +29431,7 @@
      "position": [],
      "stops": [],
      "ctx_ideas": {
-      "9000:a1": [
+      "9001:a1": [
        "LONG",
        "closed"
       ]
@@ -29830,12 +29754,7 @@
      "stop_changes": [],
      "position": [],
      "stops": [],
-     "ctx_ideas": {
-      "9000:a1": [
-       "LONG",
-       null
-      ]
-     }
+     "ctx_ideas": {}
     }
    ]
   },

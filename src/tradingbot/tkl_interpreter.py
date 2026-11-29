@@ -641,6 +641,12 @@ class TklInterpreter:
             is_open = c.message_class == MessageClass.OPEN and c.tense == Tense.PRESENT
             is_stated = c.message_class == MessageClass.RETROSPECTIVE and c.underlying == Action.OPEN
             if (is_open or is_stated) and c.side is not None:
+                if is_open and self.hold_possibly_not_own_entries and POSSIBLY_NOT_OWN_ACTION in c.ambiguities:
+                    # Candidate V2: the interpreter itself judged this CURRENT opening possibly not the
+                    # publisher's own (the gateway holds it), so it does not become an open idea; the
+                    # publisher's genuine opening that follows is then not held as a duplicate. A stated
+                    # position (is_stated) is reconciled, never held, so it still records the idea.
+                    continue
                 if is_stated and self.context.open_ideas(c.asset, when, c.side):
                     continue   # "we are long X from Y" restates a position already in view
                 idea_id = f"{post.source_id}:{c.action_id}"

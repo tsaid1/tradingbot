@@ -290,7 +290,8 @@ verb, a question, a third-party or market subject, a non-position object) keeps 
 the ambiguity `POSSIBLY_NOT_OWN_ACTION`; the gateway holds it (`SOURCE_AMBIGUITIES`). Exits, reductions
 and stop changes never get the code, and a held entry never joins an atomic group: the other actions of
 its sentence are grouped and executed as if the entry clause were not there (so a doubtful exit beside a
-held entry can execute where the group would otherwise have held it). The held action is a `SIGNAL_HOLD` exception; nothing
+held entry can execute where the group would otherwise have held it). A held current opening does not
+become an open idea in the interpreter's memory. The held action is a `SIGNAL_HOLD` exception; nothing
 on `main` releases it. Code: `tkl_interpreter.py` (`POSSIBLY_NOT_OWN_ACTION`, `group_linked_actions`).
 
 ## Vocabulary review (owner only)
