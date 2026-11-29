@@ -456,7 +456,10 @@ def test_nothing_is_placed_again_while_an_exits_outcome_is_unknown(tmp_path):
     h.coord.close()
 
 
-def test_by_default_a_failed_close_still_leaves_the_share_unprotected(tmp_path):
+def test_by_default_a_failed_close_now_gets_its_stop_back_too(tmp_path):
+    """Until the rejected-exit protection fix this pinned the defect (no stop, UNPROTECTED_POSITION
+    open for good). The default mode now places the stop again as well; the never-resend rule for
+    an exit of unknown outcome stays the bounded mode's (tests/test_rejected_exit_protection.py)."""
     from tradingbot.execution.broker import BrokerError
     h = one_share(tmp_path)  # the default mode
     opened(h)
@@ -470,7 +473,9 @@ def test_by_default_a_failed_close_still_leaves_the_share_unprotected(tmp_path):
     h.broker.submit = submit
     close(h, rest=False)
     h.coord.sync()
-    assert not stops(h) and UNPROTECTED_POSITION in open_kinds(h)  # unchanged without the mode
+    [stop] = stops(h)
+    assert stop.order_ref.endswith(".STP2") and stop.remaining == 1
+    assert UNPROTECTED_POSITION not in open_kinds(h)
     h.coord.close()
 
 

@@ -156,16 +156,62 @@ SourcePost -> PaperEventReplay.process  (gate_source, gate_action, atomic groups
     (docs/IBKR_PAPER_ORDERS.md, "Stage 3: the close"): `exit_price_policy="TOUCH"` prices the
     exit at the touch itself (a sell at the bid snapped up, a buy at the ask snapped down), and
     `exit_validity_seconds` bounds its life: `sync` cancels an exit still working after that long,
-    confirms the cancel and ends it `EXIT_UNFILLED_CANCELLED`; any exit that ends without
-    flattening the idea after its stop was cancelled for it gets that stop placed again (once, a
-    new order `<entry>.STP<n>`), and in touch mode the limit is priced again after the netting
-    (no usable quote: not sent, `EXIT_WITHOUT_QUOTE` / `AFTER_NETTING`). No stop is placed again
-    after an exit reported FILLED, nor while the broker reports exit fills the ledger has not
-    applied (`EXIT_FILLS_NOT_APPLIED`), and its size never exceeds the ledger, the broker position
-    less working sells, or what was held before the exit less its reported fill. TOUCH requires
-    `exit_validity_seconds` (refused at construction otherwise). An unconfirmed cancel opens
-    `EXIT_CANCEL_UNCONFIRMED` and places nothing, and an exit of unknown outcome is never resent
-    (`EXIT_OUTCOME_UNKNOWN`).
+    confirms the cancel and ends it `EXIT_UNFILLED_CANCELLED`, and in touch mode the limit is
+    priced again after the netting (no usable quote: not sent, `EXIT_WITHOUT_QUOTE` /
+    `AFTER_NETTING`). TOUCH requires `exit_validity_seconds` (refused at construction otherwise).
+    An unconfirmed cancel opens `EXIT_CANCEL_UNCONFIRMED` and places nothing, and in that mode an
+    exit of unknown outcome is never resent (`EXIT_OUTCOME_UNKNOWN`).
+  * **The stop after an exit that ended unfilled (both exit modes).** When the netting cancels
+    the idea's stop (or target, or backstop) because everything held is committed to exits, each
+    live exit of the idea is marked (`EXIT_STOP_CANCELLED`). Every `sync` then looks at the marked
+    exits that ENDED without a fill report: rejected (the ack, or the completed-orders row), the
+    rest cancelled after a part fill (a DAY exit expiring, an exit replaced or cancelled at the
+    broker), refused or halted. Each one gets the idea its stop back, once
+    (`PROTECTIVE_STOP_REPLACE_SUBMIT`, a new order `<entry>.STP<n>` at the ledger's stop price
+    that becomes the idea's stop), only when no attempt of that exit can still be alive, on
+    evidence (review round 2): either it was never sent (it ended before any submission), or every
+    submission has its own broker evidence (its acknowledgement, a definite submit error, its row
+    adopted from the broker's open or completed orders, or an operator settlement). An exit with
+    a submission of unknown outcome that only no-trace lookups resolved (resent, then halted,
+    refused or rejected; or refused at the re-price while still unknown) never gets its stop
+    back: that close may still work or have filled at the broker, and a stop beside it could
+    reverse the position. One `PROTECTIVE_STOP_NOT_REPLACED` row says so and
+    `UNPROTECTED_POSITION` stays open, exactly as before this change. Further conditions, from
+    broker reads made then: no exit of the idea is recorded, of unknown outcome or working (in the
+    default mode an exit of unknown outcome stays unresolved until it is adopted or resent, so it
+    counts as live throughout); the old stop is gone from the working orders and cancelled in the
+    completed orders; and the broker reports no exit fill the ledger has not applied
+    (`EXIT_FILLS_NOT_APPLIED`). Never after an exit reported FILLED. Its size is the smallest of
+    the ledger after every applied fill, the broker position less every working exit-side order
+    in the contract (one-cancels-other siblings once) and what was held before the exit less its
+    reported fill; nothing when that is zero. It is written ahead and never resent: a lost
+    acknowledgement is adopted by its ref if it appears, a rejection or a definite failure is not
+    retried, and `UNPROTECTED_POSITION` stays open (evidence only: a confirmed stop or a flat
+    idea). A read that fails at that moment defers it to the next sync
+    (`PROTECTIVE_STOP_REPLACE_DEFERRED`). The halt does not stop it (protective orders are sized
+    under the halt; a reduce-only stop capped at what is held adds no exposure). The journal
+    markers make it survive a restart. In the default mode, if an exit whose stop was placed
+    again is later seen working at the broker under its own ref (a contradiction of the evidence
+    it ended on), it is live again: the intent becomes WORKING, counts as committed, the stop is
+    sized beside it (cancelled when everything held is committed) and `EXIT_SEEN_AFTER_ITS_END`
+    opens until the idea is flat. Only a plain execution-series stop is placed again: a
+    reference-series stop or a backstop (multi-asset) is left to a human
+    (`PROTECTIVE_STOP_NOT_REPLACED`, `UNPROTECTED_POSITION` open), because placed apart, outside
+    their bracket, two protective orders could sell twice what is held. For the same reason a
+    target is never placed again: in the default mode the stop comes back alone and
+    `PROTECTIVE_TARGET_NOT_REPLACED` (a record, blocking nothing, resolved when the idea is flat)
+    says so; a later target change, or a change of stop and target together, then fails as a
+    whole (`MODIFY_NOT_CONFIRMED`). The bounded mode keeps its earlier rule and leaves an idea with
+    a target to a human. A REDUCE that leaves part of the position uncommitted only resizes the
+    children (it cancels nothing), so a reduction that ends unfilled has its stop and target
+    sized back up by the ordinary upkeep, in both modes. Each sync reads only the journal rows
+    added since the last one (by seq) and looks only at ideas that still hold a position, so its
+    cost does not grow with the history. Positions left without a stop by a build before this
+    change carry no marker and are not healed by it: they need a human or the publisher's next
+    close. Visible differences from before: in the runtime's action rows a rejected close whose
+    stop came back reads `REJECTED` (protection confirmed) where it read `EXCEPTION`, and an
+    ended exit on a reference-series or backstop idea adds one `PROTECTIVE_STOP_NOT_REPLACED`
+    journal row (its orders, ledger and exceptions are unchanged).
   * MODIFY amends the working stop or target to an absolute price, then confirms the new price at
     the broker.
 

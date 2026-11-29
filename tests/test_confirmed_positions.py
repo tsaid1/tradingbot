@@ -233,11 +233,13 @@ def test_b_genuine_close_not_carried_out_then_stop_change_then_close(held_close)
     assert off[3]["position"] == ["TLT +2"]
     assert on[2]["targets"] == [f"MODIFY->{HELD}"] and on[3]["targets"] == [f"CLOSE->{HELD}"]
     if held_close.get("submit") == "REJECT":
-        # the rejected exit had already taken the stop off (netting); the amendment finds no stop to
-        # move and is refused by the execution core, as for any idea without a working stop
-        assert on[2]["actions"][0]["status"] == "EXCEPTION"
-    else:
-        assert on[2]["stop_changes"] == ["STOP 86.00->87.00"]
+        # the rejected exit had taken the stop off (netting); since the rejected-exit protection fix
+        # the stop is placed again (a new order) when the exit ends, so the amendment moves it
+        # (before that fix: no stop to move, the amendment ended EXCEPTION)
+        for r in (off, on):
+            assert r[1]["stops"] == ["TLT SELL 2 STOP 86.00"] and r[1]["working"] == []
+    assert on[2]["stop_changes"] == ["STOP 86.00->87.00"]
+    assert on[2]["actions"][0]["status"] == "EXECUTED"
     assert on[3]["orders"] == ["SELL 2 LMT @87.62 RO"] and _end(on[3]) == ([], [])
 
 

@@ -39,6 +39,10 @@ EXCEPTION_ACTIONS: dict[str, tuple[str, str]] = {
     "STALE_AFTER_UNKNOWN_OUTCOME": (ACKNOWLEDGE, "nothing was sent; acknowledge"),
     "MODIFY_NOT_CONFIRMED": (ACKNOWLEDGE, "compare the working stop with the ledger; acknowledge"),
     "PROTECTIVE_LEVEL_NOT_LOOSENED": (ACKNOWLEDGE, "review the kept level; acknowledge"),
+    # The stop was placed again after an exit ended unfilled; the target was not (default mode).
+    "PROTECTIVE_TARGET_NOT_REPLACED": (
+        ACKNOWLEDGE, ("the stop alone protects the position; the target is not worked. Review; "
+                      "acknowledge")),
     # Closes on its own once the entry's outcome is known and the idea is flat.
     "EXIT_WHILE_ENTRY_UNKNOWN": (
         ACKNOWLEDGE, ("the publisher exited while the entry's outcome was unknown: check the "
@@ -51,6 +55,10 @@ EXCEPTION_ACTIONS: dict[str, tuple[str, str]] = {
     "UNPROTECTED_POSITION": (
         EVIDENCE, "restore the stop or exit the position; clears when the stop is confirmed"),
     "PROTECTION_UNVERIFIED": (EVIDENCE, "clears on the next successful broker check"),
+    # An exit that had ended (its stop placed again) is seen working at the broker (default mode).
+    "EXIT_SEEN_AFTER_ITS_END": (
+        EVIDENCE, ("check the exit order at the broker; the bot counts it as working again and "
+                   "sizes the stop beside it; clears when the idea is flat")),
     "ENTRY_REMAINDER_NOT_CANCELLED": (
         EVIDENCE, "cancel the remainder at the broker; clears when the cancel is seen"),
     "BROKER_STATE_UNKNOWN": (EVIDENCE, "restore the broker connection; clears on a full sync"),
