@@ -252,6 +252,162 @@ RECAP_RE = _r(r"\b(?:yesterday|last (?:week|month|year|session|night)|earlier (?
 _close_past_index = next(i for i, (_rx, cls, tense) in enumerate(VERBS)
                          if cls == MessageClass.CLOSE and tense == Tense.PAST)
 VERBS.insert(_close_past_index, (STOP_TRIGGERED_RE, MessageClass.CLOSE, Tense.PAST))
+# HOLD-ON-AMBIGUITY CANDIDATE FOR ENTRIES ONLY (TklInterpreter(hold_possibly_not_own_entries=True); OFF
+# by default, and OFF nothing below is called). The detection is the one of the parked full rule set
+# (branch fix/interpreter-negated-actions, 36ae1fd), copied unchanged; what differs is the consequence.
+# There a detected verb was DROPPED (and a later verb tried); here the base reading is KEPT exactly as it
+# is and, ONLY WHEN THE READING CREATES OR INCREASES EXPOSURE (its underlying action is OPEN or ADD:
+# a current opening or addition, a past-tense one, and a conditional or infinitive one such as "we do
+# not plan to add"), the clause gets the ambiguity POSSIBLY_NOT_OWN_ACTION, which the gateway's existing
+# rule turns into HOLD SOURCE_AMBIGUITIES (validator._gate_action, step 2). A reading whose underlying
+# action is REDUCE, CLOSE, MODIFY or anything else never gets the code, whatever the detection says:
+# exits and stop changes behave exactly as without the switch (a held exit orphans the position; see the
+# independent review of the broad candidate). No fallback to a later verb, no new reading, no sentence
+# marker. Only the verb the base reading used is checked (the detection runs on every OPEN / ADD /
+# REDUCE / CLOSE verb, so that a third-party subject detected on an exit is still carried to the rest
+# of its sentence), and only the code's placement is restricted. A sentence whose FIRST verb is an exit
+# but which also states an addition ("Not trimming but adding to the long") is read as the exit and is
+# therefore untouched. The detected constructions (the parked branch's wording, "rejected" there):
+#   1. Governing negation: directly before the verb group, a negator (not, n't, never, neither, nor,
+#      cannot, no longer, no plan(s) to), optionally followed by one comma-delimited insertion of at
+#      most five words ("not, as some think, closing"), or the inversion "never would/will/do/did/
+#      could/can we/I"; then only NEGATION_FILLERS words. Or "no" directly before the matched words.
+#      "not just / only / merely / simply X" means X and more and is not a negation.
+#   2. The verb directly after "without", "rather than", "instead of" or "far from" (fillers between).
+#   3. A question: the clause, after an optional "$TICKER:" prefix, begins with an interrogative
+#      auxiliary followed by "we" or "I" ("are we", "should we", "did I") or with "is it time to",
+#      and ends with "?". An announcement followed by a question mark keeps its reading.
+#   4. A plainly non-position object directly after the verb: an optional determiner (its, their,
+#      his, her, our, the), an optional modifier from a short list (bond, policy, rate, ...), then a
+#      noun of _NON_POSITION_OBJECT_RE ("reducing its balance sheet", "trimming their forecasts").
+#   5. A money-flow idiom: a stated subject other than we / I, then rotating / flowing / pouring
+#      directly before "out of X" ("money is rotating out of TECH"; not "Rotating out of $TLT").
+#   6. A third-party actor as the grammatical subject: the head noun of the subject is in
+#      THIRD_PARTY_ACTORS, the subject has no "our" / "my" and no preposition (after, into, like, ...),
+#      and the verb group follows it. Later subject-less clauses of the same sentence that came from
+#      the conjunction split are rejected too ("funds are closing longs and covering shorts").
+#   7. Other people's positions: a crowd word (many, plenty of, a lot of, lots of, trapped, late)
+#      before "longs" / "shorts", with no "our" / "my" in that phrase, as the subject of the verb or as
+#      the noun phrase right after it ("stopped out plenty of late shorts").
+#   8. The market's own close: the whole subject is a market (a $TICKER, a known ETF, a series name,
+#      bonds, stocks, equities, yields, the market, markets; any case, article included), the verb is
+#      an ACTIVE close (not passive, not "closed out" / "closing out"), and directly after it (an
+#      optional "the day / session / week" first) comes a direction: up, down, higher, lower, flat,
+#      unchanged, green, red, in the green / red, at / near the (its, session, new, record) highs /
+#      lows, with an optional size before it ("15 points higher", "1% lower"). Not when the clause
+#      states a trade result ("for a gain", "for +6%", "+6% gain"). A time or session word alone is
+#      not a market close.
+# Plus a negated infinitive ("we do not plan to exit") and, for a subject-less clause split from a
+# sentence whose explicit third-party subject was detected, the carried actor.
+_PHRASE_BREAK_RE = _r(r"[,;:()]|\s-\s|\b(?:and|but|so|then|while|as|because|whereas)\b")
+_RELATIVE_RE = _r(r"\b(?:that|which|who|whom|where|when|whether|if|once|unless)\b")
+NEGATION_FILLERS = ("yet", "currently", "really", "actually", "even", "been", "being", "be", "to",
+                    "going", "planning", "looking", "about", "ready", "willing", "on", "in any hurry",
+                    "in a hurry", "in any rush", "in a rush", "went", "go", "got", "getting", "get")
+_FILLER_ALT = "|".join(re.escape(w).replace(r"\ ", r"\s+") for w in NEGATION_FILLERS)
+_INSERTION = r"(?:\s*,\s*(?:[\w'$.%+-]+\s+){0,4}[\w'$.%+-]+\s*,)?"   # ", as some think,"
+_INVERSION = r"\bnever\s+(?:would|will|do|did|could|can)\s+(?:we|i)\b"
+NEGATION_RE = _r(rf"(?:(?:(?:\b(?:not|never|neither|nor|cannot|no longer|no plans? to)|n't){_INSERTION}|{_INVERSION})"
+                 rf"(?:\s+(?:{_FILLER_ALT}))*|\bno)\s+$")
+_NOT_INSTEAD_RE = _r(rf"\b(?:without|rather than|instead of|far from)(?:\s+(?:{_FILLER_ALT}))*\s+$")
+_QUESTION_RE = _r(r"^\s*(?:\$[A-Z]{1,5}\s*:\s*)?(?:(?:are|is|am|was|were|do|does|did|should|shall|will|would|"
+                  r"can|could|have|has|had|must)\s+(?:we|i)\b|is it time to\b).*\?\s*$")
+THIRD_PARTY_ACTORS = frozenset({
+    "traders", "funds", "banks", "bank", "dealers", "buyers", "sellers", "investors", "retail", "bulls", "bears",
+    "crowd", "others", "everyone", "everybody", "speculators", "specs", "institutions", "participants", "managers",
+    "ctas", "pensions", "officials", "fed", "treasury", "exchange"})
+_PREPOSITIONS = frozenset({"after", "into", "before", "ahead", "like", "as", "with", "for", "by", "at", "on", "from",
+                           "since", "despite", "against", "behind", "unlike", "amid", "following", "than", "of",
+                           "in", "to", "about", "over", "under", "per", "via"})
+_POSSESSIVES = frozenset({"our", "my"})
+_SUBJECT_TAIL = frozenset({"is", "are", "was", "were", "has", "have", "had", "been", "being", "be", "'s", "'re", "'ve",
+                           "now", "also", "already", "still", "just", "reportedly", "all", "went", "got", "go",
+                           "keep", "keeps", "kept"})
+_FIRST_PERSON = frozenset({"we", "i"})
+_GERUND_RE = re.compile(r"^[a-z]{3,}ing$", re.IGNORECASE)
+_CROWD_RE = _r(r"\b(?:many|plenty of|a lot of|lots of|trapped|late)\b(?:(?!\b(?:our|my)\b)[^,.;:!?])*?\b(?:longs|shorts)\b")
+_PASSIVE_AUX = frozenset({"is", "are", "was", "were", "been", "'s", "'re"})
+_MARKET_SUBJECT_RE = re.compile(rf"^(?i:the\s+)?(?:\$[A-Z]{{1,5}}|{'|'.join(sorted(KNOWN_ETFS))}|"
+                                rf"(?i:{SERIES_ALT}|bonds|stocks|equities|yields|market|markets))$")
+_CLOSE_WORD_RE = _r(r"\bclos(?:ed|ing|es)\b")
+_SIZE = r"(?:[+-]?\d+(?:\.\d+)?\s?%|\d+(?:\.\d+)?\s+points?)"
+_DIRECTION_RE = _r(rf"^\s*(?:the\s+(?:day|session|week)\s+)?(?:{_SIZE}\s+)?(?:up|down|higher|lower|flat|unchanged|"
+                   rf"green|red|in\s+the\s+(?:green|red)|(?:at|near)\s+(?:(?:the|its|session|new|record)\s+){{1,2}}"
+                   rf"(?:highs?|lows?))\b")
+_TRADE_RESULT_RE = _r(r"\bfor\s+(?:a\s+|an\s+)?(?:small\s+|nice\s+|big\s+)?(?:[+-]?\d+(?:\.\d+)?\s?%\s+)?"
+                      r"(?:gain|loss|profit)\b|\bfor\s+[+-]?\d+(?:\.\d+)?\s?%|[+-]?\d+(?:\.\d+)?\s?%\s+(?:gain|loss|profit)\b")
+_FLOW_IDIOM_RE = _r(r"\b(?:rotat\w*|flow\w*|pour\w*)\s*$")
+_NON_POSITION_OBJECT_RE = _r(r"^\s*(?:(?:its|their|his|her|our|the)\s+)?"
+                             r"(?:(?:bond|asset|policy|interest|growth|earnings|inflation|price|rate|tax|government)\s+)?"
+                             r"(?:prices?|rates?|taxes|"
+                             r"spending|deficits?|costs?|forecasts?|estimates?|guidance|expectations?|"
+                             r"balance sheet|purchases|debt|tariffs?|headcount)\b")
+_AUTHOR_CHECKED = frozenset({MessageClass.OPEN, MessageClass.ADD, MessageClass.REDUCE, MessageClass.CLOSE})
+
+
+def _phrase_before(text: str, start: int) -> str:
+    """The words of ``text`` before ``start`` back to the nearest phrase break."""
+    head = text[:start]
+    breaks = list(_PHRASE_BREAK_RE.finditer(head))
+    return head[breaks[-1].end():] if breaks else head
+
+
+def _is_negated(text: str, start: int) -> bool:
+    """A negator governs the verb starting at ``start`` (see NEGATION_RE)."""
+    return NEGATION_RE.search(text[:start]) is not None
+
+
+def _subject(phrase: str) -> tuple[list[str], list[str]]:
+    """(subject words as written, trailing auxiliary words in lower case) of the phrase before a verb."""
+    relative = list(_RELATIVE_RE.finditer(phrase))
+    phrase = phrase[relative[-1].end():] if relative else phrase
+    words = re.findall(r"[\w$&]+|'(?:s|re|ve)\b", phrase)
+    tail: list[str] = []
+    while words and (words[-1].lower() in _SUBJECT_TAIL or _GERUND_RE.match(words[-1])):
+        tail.insert(0, words.pop().lower())   # "we are rotating": the subject is "we"
+    return words, tail
+
+
+def _not_own_action(text: str, m: re.Match[str], *, carried_actor: bool = False) -> str | None:
+    """The construction (see the comment above) that shows the verb matched at ``m`` is not the
+    publisher's own action, or None: the base reading stands."""
+    lead = re.match(r"(?:have|has|had|were|was|got)\s+", m.group(0), re.IGNORECASE)
+    verb_start = m.start() + (lead.end() if lead else 0)   # "$TLT was closed": "was" belongs to the subject
+    if _is_negated(text, verb_start):
+        return "negation"
+    if _NOT_INSTEAD_RE.search(text[:verb_start]):
+        return "instead"
+    if _QUESTION_RE.match(text):
+        return "question"
+    after = text[m.end():]
+    if _NON_POSITION_OBJECT_RE.match(after):
+        return "object"
+    phrase = _phrase_before(text, verb_start)
+    words, tail = _subject(phrase)
+    lower = [w.lower() for w in words]
+    if carried_actor and not words:
+        return "carried_actor"          # "funds are closing longs and covering shorts"
+    if lower and lower[-1] in _FIRST_PERSON:
+        return None
+    if lower and _FLOW_IDIOM_RE.search(phrase) and m.group(0).lower().startswith("out of"):
+        return "flow"                   # "money is rotating out of TECH"
+    if lower and lower[-1] in THIRD_PARTY_ACTORS and not _POSSESSIVES.intersection(lower) \
+            and not _PREPOSITIONS.intersection(lower):
+        return "actor"                  # "hedge funds are covering"; not "our funds", "after the Fed"
+    if (_CROWD_RE.search(" ".join(words)) and not _POSSESSIVES.intersection(lower)) or _CROWD_RE.match(after.strip()):
+        return "crowd"                  # "many shorts were stopped out"; not "many of our shorts"
+    verb = m.group(0).lower()
+    passive = bool(tail) and tail[-1] in _PASSIVE_AUX and verb.endswith("closed")
+    if _CLOSE_WORD_RE.search(verb) and not passive and not re.search(r"\bout\b", verb) \
+            and _MARKET_SUBJECT_RE.match(" ".join(words)) and _DIRECTION_RE.match(after) \
+            and not _TRADE_RESULT_RE.search(text):
+        return "market"                 # "$TLT is closing at the highs", "bonds closed 1% lower"
+    return None
+
+
+POSSIBLY_NOT_OWN_ACTION = "POSSIBLY_NOT_OWN_ACTION"   # the one ambiguity code the candidate adds
+# The underlying actions that create or increase exposure: the only readings that can get the code.
+_HELD_ENTRY_ACTIONS = frozenset({Action.OPEN, Action.ADD})
 SIDE_LONG_RE = _r(r"\b(?:longs?|buy|buying|bought)\b")
 SIDE_SHORT_RE = _r(r"\b(?:shorts?|shorting|shorted|covering|covered|cover)\b")
 
@@ -370,7 +526,8 @@ class _Clause:
 class TklInterpreter:
     def __init__(self, context: PointInTimeContext | None = None, backend: StructuredBackend | None = None,
                  *, external_processing_permitted: bool = False, lexicon: LexiconExtension | None = None,
-                 confirmed_positions: ConfirmedPositions | None = None):
+                 confirmed_positions: ConfirmedPositions | None = None,
+                 hold_possibly_not_own_entries: bool = False):
         self.context = context or PointInTimeContext()
         # [interpreter] follow_confirmed_positions (default off). None: today's interpreter, byte for
         # byte; nothing of the rule below runs. Otherwise a READ-ONLY reader of the bot's execution
@@ -379,6 +536,10 @@ class TklInterpreter:
         # stated closed while the bot still holds its shares (see _stated_closed_held). The interpreter
         # never writes the ledger; every action still goes through the gateway.
         self.confirmed_positions = confirmed_positions
+        # The HOLD-on-ambiguity candidate for openings and additions only (see POSSIBLY_NOT_OWN_ACTION).
+        # False: today's interpreter, byte for byte; nothing of the candidate runs.
+        self.hold_possibly_not_own_entries = hold_possibly_not_own_entries
+        self._actor_sentence: int | None = None
         self.backend = backend
         self.external_processing_permitted = external_processing_permitted
         self.lexicon = lexicon or LexiconExtension()
@@ -522,6 +683,12 @@ class TklInterpreter:
             is_open = c.message_class == MessageClass.OPEN and c.tense == Tense.PRESENT
             is_stated = c.message_class == MessageClass.RETROSPECTIVE and c.underlying == Action.OPEN
             if (is_open or is_stated) and c.side is not None:
+                if is_open and self.hold_possibly_not_own_entries and POSSIBLY_NOT_OWN_ACTION in c.ambiguities:
+                    # Candidate V2: the interpreter itself judged this CURRENT opening possibly not the
+                    # publisher's own (the gateway holds it), so it does not become an open idea; the
+                    # publisher's genuine opening that follows is then not held as a duplicate. A stated
+                    # position (is_stated) is reconciled, never held, so it still records the idea.
+                    continue
                 if is_stated and self.context.open_ideas(c.asset, when, c.side):
                     continue   # "we are long X from Y" restates a position already in view
                 idea_id = f"{post.source_id}:{c.action_id}"
@@ -591,6 +758,7 @@ class TklInterpreter:
         out: list[Classification] = []
         summary_parts: list[str] = []
         carried_asset: str | None = None
+        self._actor_sentence = None   # candidate only: a sentence whose third-party subject was detected
         for clause in self._clauses(text):
             if summary_mode and _is_summary_clause(clause.text):
                 summary_parts.append(clause.text)
@@ -738,6 +906,10 @@ class TklInterpreter:
                 # positions keep the ambiguity, which the gateway turns into HOLD.
                 message_class, exit_kind = MessageClass.EXIT_ANNOUNCEMENT, "announcement"
                 ambiguities = [a for a in ambiguities if a != "NO_OPEN_IDEA_IN_CONTEXT"]
+        if self.hold_possibly_not_own_entries and message_class not in (MessageClass.COMMENTARY, MessageClass.CANCEL):
+            cue = self._not_own_cue(clause, verb, infinitive)
+            if cue is not None and underlying in _HELD_ENTRY_ACTIONS:
+                ambiguities.append(POSSIBLY_NOT_OWN_ACTION)   # the reading stands; the gateway holds it
         if asset is not None and message_class == MessageClass.OPEN and side is not None \
                 and self.context.open_ideas(asset, post.published_at, side):
             ambiguities.append("EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT")
@@ -792,6 +964,21 @@ class TklInterpreter:
             if pos is not None and pos.quantity > 0 and pos.side == idea.side:
                 out.append(idea)
         return out
+
+    def _not_own_cue(self, clause: _Clause, verb, infinitive) -> str | None:
+        """Candidate only. The construction (see POSSIBLY_NOT_OWN_ACTION) that suggests the verb the
+        base reading used is not the publisher's own action, or None. Remembers a detected third-party
+        subject so that the subject-less rest of the same sentence is detected too."""
+        text = clause.text
+        carried = self._actor_sentence == clause.sentence
+        cue = None
+        if verb is not None and verb[0] in _AUTHOR_CHECKED:
+            cue = _not_own_action(text, verb[2], carried_actor=carried)
+        elif verb is None and infinitive is not None and _is_negated(text, infinitive.start()):
+            cue = "negated_infinitive"   # "we do not plan to exit"
+        if cue in ("actor", "carried_actor"):
+            self._actor_sentence = clause.sentence
+        return cue
 
     def _to_trade_action(self, c: Classification, follow: str | None = None) -> TradeAction:
         """``follow`` (follow_confirmed_positions only): the bot-held idea the action acts on when it is
@@ -873,14 +1060,32 @@ def group_linked_actions(interpreted: InterpretedPost) -> ParsedPost:
     grouping them would only turn their RECONCILE / HOLD into an atomic rejection of the rest."""
     by_key: dict[tuple[int, str], list[str]] = {}
     actions = []
+    by_id = {}
     for a in interpreted.parsed.actions:
         c = next(x for x in interpreted.classifications if x.action_id == a.action_id)
+        by_id[a.action_id] = (a, c)
         if a.action != Action.NO_TRADE and a.timing == Timing.CURRENT and c.asset:
             by_key.setdefault((c.sentence, c.asset), []).append(a.action_id)
+    for key, ids in by_key.items():
+        by_key[key] = _without_held_entries(ids, by_id)
     groups = {aid: f"s{k[0]}-{k[1]}" for k, ids in by_key.items() if len(ids) > 1 for aid in ids}
     for a in interpreted.parsed.actions:
         actions.append(a.model_copy(update={"atomic_group": groups.get(a.action_id)}) if a.action_id in groups else a)
     return ParsedPost(actions=actions, summary=interpreted.parsed.summary)
+
+
+def _without_held_entries(ids: list[str], by_id: dict) -> list[str]:
+    """Candidate only (hold_possibly_not_own_entries; with the switch off no reading carries
+    POSSIBLY_NOT_OWN_ACTION, so this returns ``ids`` unchanged). THE GROUP RULE, unconditional: an action
+    that carries POSSIBLY_NOT_OWN_ACTION (only an opening or addition can) never joins an atomic group;
+    the gateway holds it on its own, and the other members of its sentence and asset are grouped among
+    themselves exactly as before (two or more: a group; one: a single action). So the candidate never
+    holds an exit, a reduction or a stop change, directly or through a group.
+    Known price: a doubtful exit beside a held entry is decided as if the entry clause were not there,
+    so it can execute where today's grouping happened to hold it ("We are not adding to the long at N,
+    and we are not exiting this position here." sells the long; so does a third party's close beside a
+    third party's addition). Such an order only reduces exposure."""
+    return [i for i in ids if POSSIBLY_NOT_OWN_ACTION not in by_id[i][1].ambiguities]
 
 
 # ----------------------------------------------------------------------------- helpers
