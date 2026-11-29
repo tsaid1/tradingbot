@@ -155,9 +155,9 @@ def test_a_changed_answer_starts_its_judgment_from_the_rule_again(site):  # noqa
     assert shown.value("ui.vp.side") == "CORRECT"
     assert _judgment(shown.text, "row.n:1") == ("UNSURE", False)
     assert _judgment(shown.text, "action") == ("CONFIRM", False)
-    # Back to the saved answer: the rule's pre-set for it (as on a first assessment).
+    # Back to the saved answer: the saved judgment again, as the reviewer's own.
     shown = b.set({"side": "SHORT"})
-    assert _judgment(shown.text, "side") == ("CONFIRM", True)
+    assert _judgment(shown.text, "side") == ("UNSURE", False)
     assert _judgment(shown.text, "row.n:1") == ("UNSURE", False)
     # A changed row: its judgment starts from the rule; the side stays as it is now.
     b.set({"v.side": "UNSURE"})
@@ -267,6 +267,65 @@ def test_judgments_the_form_fixes_stay_fixed(tmp_path, store, dsn):  # noqa: F81
     assert "Saved." in b.save().text
     one, two = _after(site, "i07")
     assert one["field_verdicts"] == two["field_verdicts"]
+
+
+def test_an_answer_changed_and_changed_back_brings_back_the_saved_judgment(site):  # noqa: F811
+    """The browser tester's sequence on a reopened assessment (a cell of price row 1 and the
+    side): a changed answer is pre-set by the rule with its note; changed back, the saved
+    "Unsure" is chosen again as the reviewer's own, through the page and the fragment; the
+    draft the round trips kept shows it in a new session; the save keeps it."""
+    b = site.browser().sign_in(FIRST)
+    _assess_with_unsure(b)
+    shown = b.open("i07")
+    was = shown.value("lv.n:1.exactness")
+    shown = b.set({"lv.n:1.exactness": "APPROXIMATE" if was != "APPROXIMATE" else "EXACT"})
+    assert _judgment(shown.text, "row.n:1")[1] is True
+    assert shown.value("ui.vp.row.n:1") == _checked(shown.text, "row.n:1")
+    shown = b.set({"side": "LONG"})
+    assert _judgment(shown.text, "side") == ("CORRECT", True)
+    text = b.post("/form/i07/state", shown.data(), headers=FRAGMENT).get_data(as_text=True)
+    assert _judgment(text, "row.n:1")[1] is True and _judgment(text, "side") == ("CORRECT", True)
+    shown = b.set({"lv.n:1.exactness": was})
+    assert _judgment(shown.text, "row.n:1") == ("UNSURE", False)
+    assert shown.value("ui.vp.row.n:1") is None
+    text = b.post("/form/i07/state", shown.data(), headers=FRAGMENT).get_data(as_text=True)
+    assert _judgment(text, "row.n:1") == ("UNSURE", False)
+    shown = b.set({"side": "SHORT"})
+    assert _judgment(shown.text, "side") == ("UNSURE", False)
+    assert shown.value("ui.vp.side") is None
+    # The draft kept by those round trips, in a new session (after signing out).
+    b.post("/sign-out", {"_csrf": b.csrf()})
+    other = site.browser().sign_in(FIRST)
+    shown = other.open("i07")
+    assert "Draft kept" in shown.text
+    assert _judgment(shown.text, "row.n:1") == ("UNSURE", False)
+    assert _judgment(shown.text, "side") == ("UNSURE", False)
+    assert "Saved." in other.save(confidence="HIGH").text
+    one, two = _after(site)
+    assert two["reading"] == one["reading"] and two["field_verdicts"] == one["field_verdicts"]
+    assert two["field_verdicts"][A.LEVELS]["n:1"] == "UNSURE"
+
+
+def test_another_judgment_picked_on_a_reopened_form_wins(site):  # noqa: F811
+    """On a reopened form the reviewer picks another judgment for the same answer: it is
+    posted with that answer's tag and wins over the stored one, through the page and fragment
+    round trips, the kept draft and the save."""
+    b = site.browser().sign_in(FIRST)
+    _assess_with_unsure(b)
+    b.open("i07")
+    shown = b.set({"v.row.n:1": "CORRECT"})
+    shown = b.set({"notes": "a round trip"})
+    assert _judgment(shown.text, "row.n:1") == ("CORRECT", False)
+    text = b.post("/form/i07/state", shown.data(), headers=FRAGMENT).get_data(as_text=True)
+    assert _judgment(text, "row.n:1") == ("CORRECT", False)
+    other = site.browser().sign_in(FIRST)
+    shown = other.open("i07")
+    assert "Draft kept" in shown.text and _judgment(shown.text, "row.n:1") == ("CORRECT", False)
+    assert _judgment(shown.text, "side") == ("UNSURE", False)
+    assert "Saved." in other.save(confidence="HIGH").text
+    rec = _after(site)[-1]
+    assert rec["field_verdicts"][A.LEVELS]["n:1"] == "CORRECT"
+    assert rec["field_verdicts"]["side"] == "UNSURE"
 
 
 # ------------------------------------------------------------- R4: judgments that no longer fit
@@ -419,6 +478,9 @@ def _journey(site, app) -> tuple[list[str], list[str], list[dict], str]:  # noqa
     first.append(b.post("/form/i07/state", saved.data(), headers=FRAGMENT).get_data(
         as_text=True))
     first.append(b.set({"v.side": "UNSURE"}).text)
+    first.append(b.set({"side": "LONG"}).text)  # a changed answer: the rule's pre-set
+    first.append(b.set({"side": "SHORT"}).text)  # and back: the rule's pre-set (no assessment)
+    first.append(b.set({"v.side": "UNSURE"}).text)
     first.append(b.set({"lv.n:1.exactness": "APPROXIMATE"}).text)
     first.append(b.post("/form/i07/state", b.shown.data(), headers=FRAGMENT).get_data(
         as_text=True))
@@ -445,6 +507,8 @@ def test_before_the_reveal_and_a_first_assessment_are_the_same_bytes_as_before(
         assert "ZQSYS" not in a and W.VERDICTS["CONFIRM"] not in a
     for k, (a, c) in enumerate(zip(old[1], new[1], strict=True)):
         assert _same(a) == _same(c), ("first assessment", k)
+    assert _judgment(new[1][3], "side") == ("CORRECT", True)
+    assert _judgment(new[1][4], "side") == ("CONFIRM", True)  # changed back: pre-set, as before
     # The same records but for the time of storing (the store's own clock) and the chain's
     # hash of the line before, which holds that time.
     def kept(records):
