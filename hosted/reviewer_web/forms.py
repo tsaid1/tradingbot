@@ -647,13 +647,32 @@ def _invalid_message(code: str) -> str:
     return "This value can't be stored: choose one of the options, or shorten the text."
 
 
+def _saved_judgments(bundle: A.Bundle, item: dict, records: list[dict], session: A.Session,
+                     assessed: dict | None, earlier: list) -> dict:
+    """The judgments of the reviewer's stored assessment (``field_verdicts``), for the form that
+    reopens it with nothing posted; else nothing. They belong to the answers of that reading in
+    the context it was saved in: when an earlier form of the post was saved again since (its
+    position is what this form's derived answers follow), none of them is used and the form
+    pre-sets every judgment by the rule, as before. A judgment a question or row does not have
+    stored (or not as one of the three) is pre-set by the rule too (``verdict``)."""
+    if not assessed or not isinstance(assessed.get("field_verdicts"), dict):
+        return {}
+    then = [r for r in records if r.get("seq", 0) <= assessed["seq"]]
+    if A.earlier_positions(then, bundle, item, session.login) != earlier:
+        return {}
+    return assessed["field_verdicts"]
+
+
 def build(bundle: A.Bundle, item: dict, records: list[dict], session: A.Session, *, phase: str,
           system: dict | None, defaults: dict, posted=None,
-          notice: tuple[str, str] | None = None) -> Form:
+          notice: tuple[str, str] | None = None, assessed: dict | None = None) -> Form:
     """The form of ``item`` for this reviewer. ``system`` is the system's reading and is given
     ONLY after the reveal (then every compared field shows the system's value and carries a
     verdict, and the two mapping questions are asked); before it nothing of the system is read
-    here. ``defaults``: the stored reading the form starts from. ``posted``: what the page sent."""
+    here. ``defaults``: the stored reading the form starts from. ``posted``: what the page sent.
+    ``assessed``: the reviewer's stored assessment after the reveal that ``defaults`` is the
+    reading of (a reopened form): with nothing posted, its judgments are the form's
+    (``_saved_judgments``)."""
     revealed = system is not None
     earlier = A.earlier_positions(records, bundle, item, session.login)
     ctx = A.form_context(bundle, item, revealed=revealed, earlier_positions=earlier)
@@ -675,15 +694,19 @@ def build(bundle: A.Bundle, item: dict, records: list[dict], session: A.Session,
     first = _latest(records, item["item_id"], bundle, A.INDEPENDENT, session.login) \
         if revealed else None
     original = first["reading"] if first is not None else {}
+    saved = _saved_judgments(bundle, item, records, session, assessed, earlier) \
+        if revealed and posted is None else {}
     anchors: dict[str, str] = {}  # field or row key -> the id of the element showing it
     order: list[tuple[str, bool]] = []  # (anchor, answered) of every asked control, in page order
 
-    def verdict(name: str, tag: str, pre: str, nothing: str = "", cells=()) -> dict:
+    def verdict(name: str, tag: str, pre: str, nothing: str = "", cells=(),
+                stored=None) -> dict:
         """A judgment of the system's answer, pre-set by the rubric's rule; a pre-set one says
         why. ``nothing``: the reviewer's own answer in words when the system read nothing.
         ``cells``: of a price row pre-set to CORRECT, the cells the two answers differ in (the
-        note names them; display only)."""
-        chosen = given.get(f"v.{name}") if given.get(f"vt.{name}") == tag else None
+        note names them; display only). ``stored``: the judgment the reviewer saved for this
+        answer (a reopened form, nothing posted): it is chosen, as the reviewer's own."""
+        chosen = given.get(f"v.{name}") if given.get(f"vt.{name}") == tag else stored
         # Still the pre-set one when the page sent back the judgment it was given (ui.vp.*:
         # the interface's own note of it, never stored).
         mine = chosen in A.VERDICTS and not (chosen == pre == given.get(f"ui.vp.{name}"))
@@ -772,7 +795,7 @@ def build(bundle: A.Bundle, item: dict, records: list[dict], session: A.Session,
                 e["verdict"] = verdict(f, _tag(repr(value)),
                                        R.prefill_verdict(f, value, system.get(f, "")),
                                        W.shown(f, value) if system.get(f) in (None, "", [])
-                                       else "")
+                                       else "", stored=saved.get(f))
                 verdicts[f] = e["verdict"]["chosen"]
             if f in original and original[f] != value and original[f] not in (
                     "", R.NOT_APPLICABLE, []):
@@ -828,6 +851,7 @@ def build(bundle: A.Bundle, item: dict, records: list[dict], session: A.Session,
             return block
         sys_rows = A.system_rows(bundle, item) if revealed else {}
         row_verdicts = {}
+        saved_rows = saved.get(A.LEVELS) if isinstance(saved.get(A.LEVELS), dict) else {}
         for shown, row, completed in zip(block["rows"], raw[A.LEVELS], done[A.LEVELS],
                                          strict=True):
             n, key = shown["n"], shown["key"]
@@ -863,7 +887,8 @@ def build(bundle: A.Bundle, item: dict, records: list[dict], session: A.Session,
             shown["compare_label"] = f"Number {n} ({shown['label']}): {W.ROW_COMPARE_HEAD}"
             shown["verdict"] = verdict(f"row.{key}", _tag("|".join(row[c] for c in R.ROW_KEYS)),
                                        pre, cells=[c["column"] for c in shown["compare"]
-                                                   if c["differs"]])
+                                                   if c["differs"]],
+                                       stored=saved_rows.get(key))
             row_verdicts[key] = shown["verdict"]["chosen"]
         if revealed:
             verdicts[A.LEVELS] = row_verdicts

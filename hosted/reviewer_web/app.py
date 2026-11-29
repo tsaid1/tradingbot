@@ -666,14 +666,15 @@ def create_app(store, mailer, config: dict) -> Flask:
 
     def build(bundle, item, records, gate, phase, posted):
         """The form of one phase. The system's reading is read here only for the phase after
-        the reveal, and the callers allow that phase only for a gate that is marked."""
+        the reveal, and the callers allow that phase only for a gate that is marked. A saved
+        assessment (``gate.after``) is given too: reopened, the form shows its judgments."""
         after = phase == A.AFTER_REVEAL
         source = (gate.after or gate.ind) if after else None
         return F.build(bundle, item, records, g.who.session, phase=phase,
                        system=A.system_reading(bundle, item) if after else None,
                        defaults=source["reading"] if source else {}, posted=posted,
                        notice=F.saved_notice(gate.ind, gate.after, gate.returned)
-                       if after else None)
+                       if after else None, assessed=gate.after if after else None)
 
     def phase_of(bundle, item, records, gate) -> str | None:
         """The form the page of ``item`` shows, by ``forms.step_state`` (the one function that
