@@ -94,6 +94,13 @@ class InterpreterConfig(StrictModel):
     # line per entry-rule hold caused by vocabulary, with the words and sentences involved. Must
     # lie outside the repository and every git work tree; created with mode 0600.
     review_log_path: Path | None = None
+    # Default off (owner's item: position tracking). When true, the interpreter reads the bot's
+    # confirmed positions (the execution ledger, read-only) beside the publisher's book as read: a
+    # later exit or stop change on an asset where the publisher's book has no open idea refers to the
+    # one idea whose close the publisher stated while the bot still holds its shares, and the gateway
+    # then decides it with all its usual checks (docs/RUNTIME.md, "Confirmed positions"). It changes
+    # what executes unattended; only the owner turns it on.
+    follow_confirmed_positions: bool = False
     # CANDIDATE, default off (owner's open item on the interpreter fix, narrow option): when true, an
     # OPENING or ADDITION (a reading whose underlying action is OPEN or ADD) whose sentence looks like
     # it may not be the publisher's own (a negation or an instead-form at the verb, a third-party or
