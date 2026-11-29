@@ -302,32 +302,70 @@ def test_stored_judgments_that_do_not_fit_are_not_forced(site):  # noqa: F811
     assert build(None).verdicts == pre  # no judgments stored at all
 
 
-def test_an_earlier_form_saved_again_since_brings_back_the_pre_sets(site):  # noqa: F811
-    """The judgments of s14b were given for the position its earlier form s14a left. When s14a
-    is saved again with another reading, s14b's answers may follow differently: s14b reopens
-    with every judgment pre-set by the rule, as before this fix."""
+def _assess(b, item_id: str, changes: dict) -> None:
+    shown = b.open(item_id)
+    b.set({n: "YES" for n in R.MAPPING_FIELDS if n in shown.names})
+    if changes:
+        b.set(changes)
+    assert "Saved." in b.save().text, b.shown.visible()[-600:]
+
+
+def test_a_later_save_of_the_earlier_form_keeps_each_judgment_whose_answer_stayed(
+        site):  # noqa: F811
+    """s14a and s14b are the two forms of one post. s14b is assessed while s14a's assessment
+    puts s14a in GOLD, s14b's own market: s14b's position is then not compared (no judgment),
+    and its side (an answer of s14b alone) is judged "Unsure". s14a's assessment is saved again
+    in CRUDE: s14b's position is compared again. Reopened, s14b shows the "Unsure" as saved (its
+    answer did not change) and pre-sets the position, which has no stored judgment, by the rule
+    with its note; saving it again with only the confidence chosen keeps the "Unsure"."""
     b = site.browser().sign_in(FIRST)
     b.review("s14a", after=False)
     b.review("s14b", after=False)
-    for item_id in ("s14a", "s14b"):
-        shown = b.open(item_id)
-        b.set({n: "YES" for n in R.MAPPING_FIELDS if n in shown.names})
-        if item_id == "s14b":
-            b.set({"v.side": "UNSURE"})
-        assert "Saved." in b.save().text
-    assert _judgment(b.open("s14b").text, "side") == ("UNSURE", False)
-    # s14a saved again unchanged: the context is the same, the stored judgment stays.
-    b.open("s14a")
-    assert "Saved." in b.save().text
-    assert _judgment(b.open("s14b").text, "side") == ("UNSURE", False)
-    # s14a saved again with another market: s14b's position context is not what it was.
-    shown = b.open("s14a")
-    other = next(c for c in shown._form.options["family"] if c and c != shown.value("family"))
-    shown = b.set({"family": other})
-    assert "Saved." in b.save().text, shown.visible()[-600:]
+    _assess(b, "s14a", {"family": "GOLD"})
+    _assess(b, "s14b", {"v.side": "UNSURE"})
+    [first] = _after(site, "s14b")
+    assert first["field_verdicts"]["side"] == "UNSURE"
+    assert "position_state" not in first["field_verdicts"]
     shown = b.open("s14b")
-    assert _judgment(shown.text, "side") == ("CONFIRM", True)
-    assert PRESET_NOTE in shown.text
+    assert _judgment(shown.text, "side") == ("UNSURE", False)
+    assert shown.value("v.position_state") is None
+    # s14a saved again with another reading: s14b's context changes.
+    _assess(b, "s14a", {"family": "CRUDE"})
+    shown = b.open("s14b")
+    assert _judgment(shown.text, "side") == ("UNSURE", False)
+    assert _judgment(shown.text, "position_state") == ("CONFIRM", True)
+    assert _judgment(shown.text, "action") == ("CONFIRM", False)  # its answer stayed: stored
+    assert "Saved." in b.save(confidence="HIGH").text
+    second = _after(site, "s14b")[-1]
+    assert second["reading"] == first["reading"]
+    assert second["field_verdicts"]["side"] == "UNSURE"
+    assert second["field_verdicts"]["position_state"] == "CONFIRM"
+    assert {k: v for k, v in second["field_verdicts"].items() if k in first["field_verdicts"]} \
+        == first["field_verdicts"]
+    shown = b.open("s14b")
+    assert _judgment(shown.text, "side") == ("UNSURE", False)
+    assert _judgment(shown.text, "position_state") == ("CONFIRM", False)
+
+
+def test_a_judgment_whose_stored_answer_differs_is_pre_set(site):  # noqa: F811
+    """The comparison itself: a stored judgment is used only where the stored reading's answer
+    (a question's value, a row's cells) equals the answer the form shows now."""
+    b = site.browser().sign_in(FIRST)
+    _assess_with_unsure(b)
+    bundle, item = site.bundle, site.bundle.items["i07"]
+    session, records = site.reviewers[FIRST].session(), site.records(FIRST)
+    rec = _after(site)[-1]
+    then = json.loads(json.dumps(rec["reading"]))
+    then["side"] = "LONG" if then["side"] != "LONG" else "SHORT"
+    for row in then[A.LEVELS]:
+        if row["row"] == "n:1":
+            row["exactness"] = "APPROXIMATE" if row["exactness"] != "APPROXIMATE" else "EXACT"
+    got = F.build(bundle, item, records, session, phase=A.AFTER_REVEAL,
+                  system=A.system_reading(bundle, item), defaults=rec["reading"],
+                  assessed={**rec, "reading": then}).verdicts
+    assert got["side"] == "CONFIRM" and got[A.LEVELS]["n:1"] == "CONFIRM"
+    assert got[A.LEVELS]["n:0"] == rec["field_verdicts"][A.LEVELS]["n:0"]
+    assert got["action"] == rec["field_verdicts"]["action"]
 
 
 # ------------------------------------------------------------------ R5: a returned assessment
