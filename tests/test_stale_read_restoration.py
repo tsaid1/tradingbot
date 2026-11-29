@@ -501,7 +501,12 @@ def test_a_restored_stop_the_broker_rejected_is_not_sent_again_after_a_flip(tmp_
     step(h)
     flip(h, out.order_ref, "Rejected")
     step(h)
-    step(h)
+    tried = []
+    real_restore = h.coord._restore_stop
+    h.coord._restore_stop = lambda intent: (tried.append(intent.order_ref), real_restore(intent))
+    for _ in range(3):
+        step(h)
+    assert tried == []  # nothing owed: the exit is not even looked at again (no broker reads)
     assert count(h, EXIT_ENDED_AGAIN) == 1 and EXIT_SEEN_AFTER_ITS_END not in kinds(h)
     assert h.broker.submit_calls == calls and not stops(h)
     assert count(h, "PROTECTIVE_STOP_REPLACE_SUBMIT") == 1 and UNPROTECTED_POSITION in kinds(h)
@@ -546,6 +551,27 @@ def test_a_revived_exit_of_unknown_outcome_records_no_end_and_places_nothing(tmp
         assert h.coord.intent(out.order_ref).state in (IntentState.UNRESOLVED,
                                                        IntentState.WORKING)
         assert count(h, EXIT_ENDED_AGAIN) == 0 and not stops(h)
+        marks_equal_journal(h)
+    h.coord.close()
+
+
+def test_an_exit_still_listed_among_the_open_orders_is_not_shown_ended(tmp_path):
+    """A broker that keeps the revived close in its open orders with a terminal status: the
+    intent reads REJECTED, but the order has not left the working set, so no end is recorded and
+    nothing is placed (the record stays open, no churn)."""
+    h = harness(tmp_path)
+    opened(h)
+    out = close(h, "REJECT")
+    flip(h, out.order_ref, "Submitted")
+    step(h)
+    b = h.broker
+    real_open = b.open_orders
+    b.open_orders = lambda: [o.model_copy(update={"status": OrderStatus.REJECTED})
+                             if o.order_ref == out.order_ref else o for o in real_open()]
+    for _ in range(3):
+        step(h)
+        assert count(h, EXIT_ENDED_AGAIN) == 0 and count(h, EXIT_SEEN_AFTER_ITS_END) == 1
+        assert not stops(h) and EXIT_SEEN_AFTER_ITS_END in kinds(h)
         marks_equal_journal(h)
     h.coord.close()
 
