@@ -403,7 +403,8 @@ class RuntimeService:
             self.interpreter = TklInterpreter(
                 context=self.store.load_context(), lexicon=lexicon,
                 confirmed_positions=(self._confirmed_positions
-                                     if config.interpreter.follow_confirmed_positions else None))
+                                     if config.interpreter.follow_confirmed_positions else None),
+                hold_possibly_not_own_entries=config.interpreter.hold_possibly_not_own_entries)
         except BaseException:
             self.coordinator.close()
             raise

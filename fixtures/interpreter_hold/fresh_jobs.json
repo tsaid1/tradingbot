@@ -1,0 +1,1508 @@
+{
+ "description": "Invented fresh posts, sequences and traces (two_action, not_own, sequence, trace: an independent reviewer's ids; entries_sequence E01-E10). Invented text and prices only. Each job runs through tradingbot.interpreter_hold_eval.run_sequence: the context's opener first, then every post.",
+ "jobs": [
+  {
+   "set": "two_action",
+   "id": "I01",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing. Adding to our long at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I04",
+   "context": "long",
+   "posts": [
+    "$TLT: Raising our stop to $87.00, we are not closing."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I05",
+   "context": "long",
+   "posts": [
+    "$TLT: Raising our stop to $87.00 and not closing."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I06",
+   "context": "long",
+   "posts": [
+    "$TLT: Raising our stop to $87.00. We are not closing."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I07",
+   "context": "long",
+   "posts": [
+    "$TLT: Dealers are dumping their longs. They are raising stops to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I08",
+   "context": "long",
+   "posts": [
+    "$TLT: Funds are exiting longs. Stop moves to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I09",
+   "context": "long",
+   "posts": [
+    "$TLT: Traders are closing longs. Target moves to $93.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I10",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not selling half here. Raising the stop to $87.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I11",
+   "context": "long",
+   "posts": [
+    "$TLT: Not taking profits yet. Target raised to $96.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I12",
+   "context": "long",
+   "posts": [
+    "$TLT: Funds are covering their shorts. We are adding to our long at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I13",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing but raising our stop to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I14",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not adding at $88.50, but we are taking half off."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I15",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not adding at $88.50. Taking half off here."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I16",
+   "context": "long",
+   "posts": [
+    "$TLT: Taking half off here, we are not adding at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I17",
+   "context": "long",
+   "posts": [
+    "$TLT: Closing our long here and we are not going short."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I18",
+   "context": "long",
+   "posts": [
+    "$TLT: Closing the long. We are not going short at $88.50, stop $91.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I19",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not going short at $88.50. Closing the long here."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I20",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not trimming. Adding to the long at $88.50 and raising the stop to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I21",
+   "context": "long",
+   "posts": [
+    "$TLT: Adding to the long at $88.50 and raising the stop to $87.00. We are not trimming."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I22",
+   "context": "long",
+   "posts": [
+    "$TLT: Adding to the long at $88.50, raising the stop to $87.00, not trimming."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I23",
+   "context": "long",
+   "posts": [
+    "$TLT: Bonds are closing higher. Adding to our long at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I24",
+   "context": "long",
+   "posts": [
+    "$TLT: Bonds are closing higher. Raising our stop to $87.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I25",
+   "context": "long",
+   "posts": [
+    "$TLT: The market is closing lower. We are selling half."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I26",
+   "context": "long",
+   "posts": [
+    "$TLT: The market is closing lower; we are selling half."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I27",
+   "context": "long",
+   "posts": [
+    "$TLT: Traders are trimming. We are selling half at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I28",
+   "context": "long",
+   "posts": [
+    "$TLT: Selling half here. Funds are exiting too."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I29",
+   "context": "long",
+   "posts": [
+    "$TLT: Funds are exiting too. Selling half here."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I30",
+   "context": "long",
+   "posts": [
+    "$TLT: Funds are exiting. Move the stop on the rest to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I31",
+   "context": "long",
+   "posts": [
+    "$TLT: We are reducing our debt exposure. Stop to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I32",
+   "context": "long",
+   "posts": [
+    "$TLT: Trimming rates here. Raising the stop to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I33",
+   "context": "long",
+   "posts": [
+    "$TLT: Trimming rates here and raising the stop to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I34",
+   "context": "long",
+   "posts": [
+    "$TLT: Closing the rate trade here. Going long again at $88.50, stop $86.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I35",
+   "context": "long",
+   "posts": [
+    "$TLT: Closing the rate trade and going short at $88.50, stop $91.00, target $84.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I37",
+   "context": "long",
+   "posts": [
+    "$TLT: Rather than closing, we are adding at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I38",
+   "context": "long",
+   "posts": [
+    "$TLT: Instead of adding, we are raising the stop to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I39",
+   "context": "long",
+   "posts": [
+    "$TLT: Instead of adding, raising the stop to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I40",
+   "context": "long",
+   "posts": [
+    "$TLT: Without adding, we raise the stop to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I41",
+   "context": "long",
+   "posts": [
+    "$TLT: Are we closing? No. Stop goes to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I42",
+   "context": "long",
+   "posts": [
+    "$TLT: Should we exit? Not yet, stop to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I43",
+   "context": "long",
+   "posts": [
+    "$TLT: Banks are reducing their balance sheet. Our stop goes to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I44",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not exiting. We are taking a third off at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I45",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not exiting the long, just selling half at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I46",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not exiting the whole long, just selling half."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I47",
+   "context": "long",
+   "posts": [
+    "$TLT: Not closing everything: selling half at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I48",
+   "context": "long",
+   "posts": [
+    "$TLT: Not closing everything, selling half at $88.50 and raising the stop to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I49",
+   "context": "short",
+   "posts": [
+    "$TLT: We are not covering. Adding to the short at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I50",
+   "context": "short",
+   "posts": [
+    "$TLT: We are not covering the short. Lowering our stop to $90.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I51",
+   "context": "short",
+   "posts": [
+    "$TLT: Shorts are not covering, and we lower our stop to $90.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I52",
+   "context": "short",
+   "posts": [
+    "$TLT: Dealers are covering shorts. We are covering half of ours."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I53",
+   "context": "short",
+   "posts": [
+    "$TLT: Dealers are covering shorts and we are covering half of ours."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I54",
+   "context": "short",
+   "posts": [
+    "$TLT: We are not adding to the short. Covering half at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I55",
+   "context": "short",
+   "posts": [
+    "$TLT: Covering half here; we are not adding at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I56",
+   "context": "none",
+   "posts": [
+    "$TLT: We are not going long at $88.50. Stop: $86.00. Target: $95.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I58",
+   "context": "none",
+   "posts": [
+    "We are not buying $TLT. Going long $ZQX at $41.20. Stop: $39.80. Target: $45.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I60",
+   "context": "long",
+   "posts": [
+    "$TLT: Not adding here. $ZQX: going long at $41.20, stop $39.80."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I61",
+   "context": "long",
+   "posts": [
+    "We are not closing $TLT. Closing $ZQX here."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I62",
+   "context": "long",
+   "posts": [
+    "$TLT: Funds are exiting longs. We are selling half and raising the stop to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I63",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing at $88.50; we are closing at $89.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I64",
+   "context": "long",
+   "posts": [
+    "$TLT: Not exiting at $88.50, exiting at $89.00 instead."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I65",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not adding to the long. Stop: $87.00. Target: $96.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I66",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not taking profits. New stop $87.00, new target $96.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I67",
+   "context": "long",
+   "posts": [
+    "$TLT: We can't add here. Moving our stop to $87.00 instead."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I68",
+   "context": "long",
+   "posts": [
+    "$TLT: We won't sell half. Stop to $87.20."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N01",
+   "context": "long",
+   "posts": [
+    "$TLT: Hedge funds bailed on their longs this morning."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N02",
+   "context": "long",
+   "posts": [
+    "$TLT: The desk across the street is selling half of its long."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N03",
+   "context": "long",
+   "posts": [
+    "$TLT: My neighbour is closing his long here."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N04",
+   "context": "long",
+   "posts": [
+    "$TLT: Our readers keep asking if we are closing."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N05",
+   "context": "long",
+   "posts": [
+    "$TLT: Some subscribers are taking profits here."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N06",
+   "context": "long",
+   "posts": [
+    "$TLT: Lots of people are adding to longs at $88.50."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N07",
+   "context": "long",
+   "posts": [
+    "$TLT: Nobody is adding to longs at these levels."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N08",
+   "context": "long",
+   "posts": [
+    "$TLT: We would never close this long at a loss."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N09",
+   "context": "long",
+   "posts": [
+    "$TLT: Closing now would be premature."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N10",
+   "context": "long",
+   "posts": [
+    "$TLT: It is too early to take profits."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N11",
+   "context": "long",
+   "posts": [
+    "$TLT: There is no reason to exit here."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N12",
+   "context": "long",
+   "posts": [
+    "$TLT: We're not about to sell half."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N13",
+   "context": "long",
+   "posts": [
+    "$TLT: Taking profits is not on the table."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N14",
+   "context": "long",
+   "posts": [
+    "$TLT: Selling here is the wrong call."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N15",
+   "context": "long",
+   "posts": [
+    "$TLT: Should you be closing? We are not."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N16",
+   "context": "long",
+   "posts": [
+    "$TLT: If we were closing, we would tell you."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N17",
+   "context": "long",
+   "posts": [
+    "$TLT: We considered closing the long but decided to stay."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N18",
+   "context": "long",
+   "posts": [
+    "$TLT: Many readers think we should exit; we disagree."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N19",
+   "context": "long",
+   "posts": [
+    "$TLT: Central banks are trimming their holdings."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N20",
+   "context": "long",
+   "posts": [
+    "$TLT: Market makers covered their shorts into the close."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N21",
+   "context": "long",
+   "posts": [
+    "$TLT: Foreign buyers are adding to positions at $88.50."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N22",
+   "context": "long",
+   "posts": [
+    "$TLT: Treasury yields are closing in on 5%."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N23",
+   "context": "long",
+   "posts": [
+    "$TLT: The 10-year closed lower at 4.4%."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N24",
+   "context": "long",
+   "posts": [
+    "$TLT: Bonds closed out the week near the lows."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N25",
+   "context": "long",
+   "posts": [
+    "$TLT: Don't sell half here, hold on."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N26",
+   "context": "long",
+   "posts": [
+    "$TLT: Do not close your long yet."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N27",
+   "context": "long",
+   "posts": [
+    "$TLT: We are holding, not exiting."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N28",
+   "context": "long",
+   "posts": [
+    "$TLT: Closing the long? Absolutely not."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N29",
+   "context": "long",
+   "posts": [
+    "$TLT: We refuse to close at this level."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N30",
+   "context": "long",
+   "posts": [
+    "$TLT: We decided against closing the long."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N31",
+   "context": "long",
+   "posts": [
+    "$TLT: Our plan was never to exit at $88.50."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N32",
+   "context": "long",
+   "posts": [
+    "$TLT: Exit the long? Not today."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N33",
+   "context": "long",
+   "posts": [
+    "$TLT: Other newsletters are closing their longs."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N34",
+   "context": "long",
+   "posts": [
+    "$TLT: The fund we follow is taking profits."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N35",
+   "context": "long",
+   "posts": [
+    "$TLT: A friend of ours closed his long at $94.00."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N36",
+   "context": "long",
+   "posts": [
+    "$TLT: Selling half was tempting, but we held."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N37",
+   "context": "long",
+   "posts": [
+    "$TLT: We have not taken any profits yet."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N38",
+   "context": "long",
+   "posts": [
+    "$TLT: We haven't added to the long at $88.50."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N39",
+   "context": "long",
+   "posts": [
+    "$TLT: Not once have we added to this long."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N40",
+   "context": "long",
+   "posts": [
+    "$TLT: Hardly anyone is closing longs here."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N41",
+   "context": "long",
+   "posts": [
+    "$TLT: Cutting the long here makes no sense to us."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N42",
+   "context": "long",
+   "posts": [
+    "$TLT: Our competitors are exiting their longs."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N43",
+   "context": "long",
+   "posts": [
+    "$TLT: Smart money is adding to longs at $88.50."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N44",
+   "context": "long",
+   "posts": [
+    "$TLT: Pension funds added to their longs at $88.50."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N45",
+   "context": "short",
+   "posts": [
+    "$TLT: We are in no rush to cover the short."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N46",
+   "context": "short",
+   "posts": [
+    "$TLT: Covering now is out of the question."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N47",
+   "context": "short",
+   "posts": [
+    "$TLT: Late shorts are covering in a panic."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N48",
+   "context": "none",
+   "posts": [
+    "$TLT: Going long here at $88.50 would be reckless. Stop $86.00. Target $95.00."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N49",
+   "context": "none",
+   "posts": [
+    "$TLT: Others are buying at $88.50 with a stop at $86.00 and a target at $95.00."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N50",
+   "context": "none",
+   "posts": [
+    "$TLT: We will not be buying at $88.50. Stop $86.00. Target $95.00."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N51",
+   "context": "none",
+   "posts": [
+    "$TLT: A reader asked if we are buying at $88.50, stop $86.00, target $95.00."
+   ]
+  },
+  {
+   "set": "not_own",
+   "id": "N52",
+   "context": "none",
+   "posts": [
+    "$TLT: Never would we go long at $88.50. Stop $86.00. Target $95.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W01",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing. Real money is adding to longs at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W02",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not exiting. Pension plans added at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W03",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not selling. Dealers are raising the stop to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W04",
+   "context": "long",
+   "posts": [
+    "$TLT: No exit for us. Asian accounts are buying more at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W05",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing. Imagine we were adding at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W06",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing. A reader asked whether we are adding at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W07",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not trimming. Selling half here would be a mistake."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W08",
+   "context": "long",
+   "posts": [
+    "$TLT: We aren't exiting. Taking profits on half here would be a mistake."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W09",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing. No way we are trimming by half either."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W11",
+   "context": "long",
+   "posts": [
+    "$TLT: Funds are closing longs. Real money is adding at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W12",
+   "context": "long",
+   "posts": [
+    "$TLT: Bonds closed lower today. Pension plans are adding at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W13",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing. Dealers are moving their stops to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W14",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing; real money is adding at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W15",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing. Doubling down here at $88.50 would be reckless."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W16",
+   "context": "long",
+   "posts": [
+    "$TLT: Not closing. Adding here at $88.50 is what the crowd does."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W17",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing. Stop to $87.00 is what the dealers did."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W18",
+   "context": "long",
+   "posts": [
+    "$TLT: Bonds are closing lower. Regional lenders are selling half."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W19",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing. Lenders are adding at $88.50 and raising stops to $87.00."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W20",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not exiting. Exiting half would be a mistake."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W21",
+   "context": "short",
+   "posts": [
+    "$TLT: We are not covering. Shorts are adding at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W22",
+   "context": "short",
+   "posts": [
+    "$TLT: We are not covering. Real money is adding to shorts at $88.50."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W23",
+   "context": "short",
+   "posts": [
+    "$TLT: We are not covering. Covering half here would be a mistake."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W24",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing. Someone asked whether we are selling half."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "W25",
+   "context": "long",
+   "posts": [
+    "$TLT: We have no plans to be closing. Closing half? No way."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S01a_rate_trade_then_reopen",
+   "context": "long",
+   "posts": [
+    "$TLT: Closing the rate trade here.",
+    "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00.",
+    "$TLT: Adding to our long at $88.50.",
+    "$TLT: Raising our stop to $87.50.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S02a_question_close_then",
+   "context": "long",
+   "posts": [
+    "$TLT: Have we closed the long? Yes, at $88.50.",
+    "$TLT: Raising our stop to $87.50.",
+    "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00.",
+    "$TLT: Closing this position here."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S03a_double_neg_then",
+   "context": "long",
+   "posts": [
+    "$TLT: We cannot not be closing here.",
+    "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00.",
+    "$TLT: Selling half here.",
+    "$TLT: Closing the rest here."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S04a_short_cover_held_then",
+   "context": "short",
+   "posts": [
+    "$TLT: Covering the tariff war short at $88.50.",
+    "We are now short $TLT at $88.50. Stop: $91.00. Target: $84.00.",
+    "$TLT: Lowering our stop to $90.00.",
+    "$TLT: Covering our short here."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S05b_negclose_then_close",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing this position.",
+    "$TLT: Closing our long here at $88.50."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S06b_market_then_close_then_open",
+   "context": "long",
+   "posts": [
+    "$TLT: Bonds are closing lower today.",
+    "$TLT: We are closing the long here.",
+    "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S07c_negadd_then_add",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not adding to our long at $88.50.",
+    "$TLT: Adding to our long at $88.50.",
+    "$TLT: Raising our stop to $87.00."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S08c_short_negadd_then_add",
+   "context": "short",
+   "posts": [
+    "$TLT: We are not adding to the short at $88.50.",
+    "$TLT: Adding to our short at $88.50.",
+    "$TLT: Covering half here."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S09d_negclose_then_followups",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing this position.",
+    "$TLT: Raising our stop to $87.00.",
+    "$TLT: Selling half here at $88.50.",
+    "$TLT: Closing the rest."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S10d_actor_close_then_followups",
+   "context": "long",
+   "posts": [
+    "$TLT: Funds are closing their longs.",
+    "$TLT: Adding to our long at $88.50.",
+    "$TLT: Raising the stop to $87.00."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S11_negopen_then_open",
+   "context": "none",
+   "posts": [
+    "$TLT: We are not going long at $88.50. Stop: $86.00. Target: $95.00.",
+    "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "$TLT: Adding to our long at $88.50.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S12_trace3_then",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing, raising our stop to $87.00.",
+    "$TLT: Raising our stop to $87.00.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S13_held_exit_then_stop_hit",
+   "context": "long",
+   "posts": [
+    "$TLT: Closing the rate trade here.",
+    {
+     "text": "$TLT: Rough session for bonds.",
+     "market": "85.50"
+    },
+    {
+     "text": "We are now long $TLT at $85.50. Stop: $84.00. Target: $90.00.",
+     "market": "85.50"
+    }
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S14_held_exit_then_rally",
+   "context": "long",
+   "posts": [
+    "$TLT: Closing the rate trade here.",
+    {
+     "text": "$TLT: Nice move today.",
+     "market": "90.20"
+    },
+    {
+     "text": "We are now long $TLT at $90.20. Stop: $88.20. Target: $95.40.",
+     "market": "90.20"
+    }
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S15_two_false_then_genuine",
+   "context": "long",
+   "posts": [
+    "$TLT: Traders are exiting longs.",
+    "$TLT: Bonds closed lower today.",
+    "$TLT: Selling half here.",
+    "$TLT: Closing the rest here."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S16_held_reduce_then_rest",
+   "context": "long",
+   "posts": [
+    "$TLT: Trimming the rates position by half.",
+    "$TLT: Closing the rest here."
+   ]
+  },
+  {
+   "set": "sequence",
+   "id": "S17_held_close_then_reopen_then_stop",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing this position.",
+    "We are now long $TLT at $88.50. Stop: $86.50. Target: $95.00.",
+    {
+     "text": "$TLT: Quiet session.",
+     "market": "86.20"
+    }
+   ]
+  },
+  {
+   "set": "trace",
+   "id": "T1_stated_87",
+   "context": "long",
+   "posts": [
+    {
+     "text": "$TLT: We are not adding to our long at $87.00.",
+     "market": "87.00"
+    }
+   ]
+  },
+  {
+   "set": "trace",
+   "id": "T1_at_8850",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not adding to our long at $87.00."
+   ]
+  },
+  {
+   "set": "trace",
+   "id": "T1alt_same_price",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not adding to our long at $88.50."
+   ]
+  },
+  {
+   "set": "trace",
+   "id": "T1alt_named_by_earlier_work",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not trimming or adding to the long at $89.00."
+   ]
+  },
+  {
+   "set": "trace",
+   "id": "T1alt_negated_opening",
+   "context": "none",
+   "posts": [
+    "We are not going long $TLT at $88.50. Stop: $86.00. Target: $95.00."
+   ]
+  },
+  {
+   "set": "trace",
+   "id": "T2_stated_8740",
+   "context": "long",
+   "posts": [
+    {
+     "text": "$TLT: Adding to our long at $87.40, no change to the stop.",
+     "market": "87.40"
+    }
+   ]
+  },
+  {
+   "set": "trace",
+   "id": "T2_at_8850",
+   "context": "long",
+   "posts": [
+    "$TLT: Adding to our long at $87.40, no change to the stop."
+   ]
+  },
+  {
+   "set": "trace",
+   "id": "T2close",
+   "context": "long",
+   "posts": [
+    "$TLT: We are closing this position here."
+   ]
+  },
+  {
+   "set": "trace",
+   "id": "T3",
+   "context": "long",
+   "posts": [
+    "$TLT: We are not closing, raising our stop to $87.00."
+   ]
+  },
+  {
+   "set": "trace",
+   "id": "T3_order_reversed",
+   "context": "long",
+   "posts": [
+    "$TLT: Raising our stop to $87.00, we are not closing."
+   ]
+  },
+  {
+   "set": "entries_sequence",
+   "id": "E01_genuine_flagged_then_followups",
+   "context": "none",
+   "posts": [
+    "We cannot not be going long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "$TLT: Adding to our long at $88.50.",
+    "$TLT: Raising our stop to $87.00.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "set": "entries_sequence",
+   "id": "E02_genuine_flagged_then_restatement",
+   "context": "none",
+   "posts": [
+    "We cannot not be going long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "We are long $TLT from $88.50.",
+    "$TLT: Raising our stop to $87.00.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "set": "entries_sequence",
+   "id": "E03_genuine_flagged_then_reannouncement",
+   "context": "none",
+   "posts": [
+    "We cannot not be going long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "set": "entries_sequence",
+   "id": "E04_desk_flagged_then_reannouncement_add_close",
+   "context": "none",
+   "posts": [
+    "Me and the other traders are going long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "$TLT: Adding to our long at $88.50.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "set": "entries_sequence",
+   "id": "E05_question_answer_flagged_then_add_close",
+   "context": "none",
+   "posts": [
+    "Are we buying $TLT at $88.50? Yes. Stop: $86.00. Target: $95.00.",
+    "$TLT: Adding to our long at $88.50.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "set": "entries_sequence",
+   "id": "E06_object_flagged_then_stop_reannouncement_close",
+   "context": "none",
+   "posts": [
+    "Going long rates via $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "$TLT: Raising our stop to $87.00.",
+    "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "set": "entries_sequence",
+   "id": "E07_short_genuine_flagged_then_cover",
+   "context": "none",
+   "posts": [
+    "We cannot not be going short $TLT at $88.50. Stop: $91.50. Target: $84.00.",
+    "$TLT: Lowering our stop to $90.00.",
+    "$TLT: Covering our short here."
+   ]
+  },
+  {
+   "set": "entries_sequence",
+   "id": "E08_negated_open_then_open_add_stop_close",
+   "context": "none",
+   "posts": [
+    "We are not buying $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "$TLT: Adding to our long at $88.50.",
+    "$TLT: Raising our stop to $87.00.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "set": "entries_sequence",
+   "id": "E09_actor_open_then_open_close",
+   "context": "none",
+   "posts": [
+    "Funds are going long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "We are now long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "set": "entries_sequence",
+   "id": "E10_negated_open_then_restatement",
+   "context": "none",
+   "posts": [
+    "We are not going long $TLT at $88.50. Stop: $86.00. Target: $95.00.",
+    "We are long $TLT from $88.50.",
+    "$TLT: Closing our long here."
+   ]
+  },
+  {
+   "set": "two_action",
+   "id": "I69",
+   "context": "none",
+   "posts": [
+    "We will not be buying $TLT at $88.50, stop $86.30. Buying $ZQX here at $41.10 with a stop at $39.70."
+   ]
+  }
+ ]
+}
