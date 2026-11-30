@@ -151,8 +151,11 @@ EXIT_REPORT_ALERT_TITLE = "Publisher reported an exit; the ledger still holds th
 EXIT_REPORTS_KEY = "exit_reports_of_held_lots"
 # One journal row per recorded report (never per cycle, never for a duplicate delivery).
 EXIT_REPORT_RECORDED = "EXIT_REPORT_RECORDED"
-# The one alert while the per-cycle check itself keeps failing (journaled at the first failure and at
-# the recovery only).
+# The alerts while the per-cycle check itself keeps failing, each journaled at its first failure and at
+# its recovery only: one per failing lot (EXIT_REPORT_CHECK_KEY + ":" + idea id), so a lot that starts
+# failing while another already fails is notified and journaled at once, and one for a failure of the
+# check as a whole or of its shared resolution step (EXIT_REPORT_CHECK_KEY itself).
+EXIT_REPORT_CHECK_PREFIX = "EXIT_REPORT_CHECK:"
 EXIT_REPORT_CHECK_KEY = "EXIT_REPORT_CHECK:FAILED"
 RESYNCING = "RESYNCING"
 # The alert kind each open execution exception raises (anything else: EXECUTION_EXCEPTION).
@@ -1144,9 +1147,12 @@ class RuntimeService:
         value of EXIT_REPORTS_KEY and one EXIT_REPORT_RECORDED row per report not yet recorded. Both
         are written with the signal, in its transaction; nothing is notified here. A post handled
         again (a retry after a failure, a duplicate delivery) records nothing twice, and one that
-        failed before its signal was stored is recorded on its retry. A report whose clause names a
-        contract month other than the lot's (a month- or strike-selected family) is not about that
-        lot and is not recorded for it. Returns (None, None) when there is nothing new."""
+        failed before its signal was stored is recorded on its retry. In a month- or strike-selected
+        family every report is recorded for the lot too; one whose clause does not name the lot's own
+        contract month clearly (``_report_month``: another month, several, a date, a month in words
+        about time, a month or number not read) is also listed as unmatched (and, naming only other
+        readable months, as other), and the alert says it may concern the idea. Returns (None, None)
+        when there is nothing new."""
         ledger = self.coordinator.ledger()             # one snapshot for both uses
         positions = {p.idea_id: p for p in ledger}
         held = self._confirmed_positions(ledger)
@@ -1160,15 +1166,15 @@ class RuntimeService:
             p = positions[idea_id]
             month = "NONE" if held[idea_id].single_contract \
                 else _report_month(clauses.get(action_id), p.contract)
-            if month == "OTHER":
-                continue                       # every month it names is another readable month
             report = f"{post.source_id}:{post.revision}:{action_id}"
             rec = state.setdefault(idea_id, {"reports": [], "first_at": now.isoformat()})
             if report in rec["reports"]:
                 continue
             rec["reports"].append(report)
-            if month == "UNMATCHED":
+            if month in ("UNMATCHED", "OTHER"):            # never dropped: it may concern this lot
                 rec.setdefault("unmatched", []).append(report)
+            if month == "OTHER":
+                rec.setdefault("other", []).append(report)
             events.append((EXIT_REPORT_RECORDED, {
                 "idea_id": idea_id, "source_id": post.source_id, "revision": post.revision,
                 "action_id": action_id, "quantity": p.quantity}))
@@ -1177,47 +1183,59 @@ class RuntimeService:
         return {EXIT_REPORTS_KEY: state}, events
 
     def _run_exit_report_check(self, now: datetime) -> None:
-        """The per-cycle check, contained: a failure never stops the cycle. While it keeps failing
-        one deduplicated EXIT_REPORT_CHECK_FAILED alert is open (re-notified on the usual
-        ``realert_seconds`` schedule) saying how many recorded reports wait; the first failure and
-        the recovery are journaled, not every cycle; the alert resolves at the first cycle the check
-        works again. A failure for one lot only (``_check_exit_reports`` returns it) is reported the
-        same way for that lot; every other lot was handled as usual in the same cycle."""
+        """The per-cycle check, contained: a failure never stops the cycle. Each failure has its own
+        deduplicated EXIT_REPORT_CHECK_FAILED alert, open while it lasts and re-notified on the usual
+        ``realert_seconds`` schedule: one per failing lot (``_check_exit_reports`` returns them; every
+        other lot was handled as usual in the same cycle), and one when the check fails as a whole or
+        in its shared resolution step. Each says what fails, its error type and how many recorded
+        reports wait. A lot that starts failing while another already fails opens its own alert, so it
+        is notified and journaled at once. Each alert is journaled when it opens and when it resolves
+        (the first cycle in which that failure is gone), never per cycle. A failure as a whole
+        evaluates no lot, so the alerts of lots that were failing stay open through it."""
         try:
-            failed = self._check_exit_reports(now)
+            failed, whole = self._check_exit_reports(now) or [], None
         except Exception as exc:  # noqa: BLE001 - surfaced below; the next cycle tries again
-            failed = [(None, exc)]
-        if failed:
-            exc = failed[0][1]
-            ideas = [i for i, _ in failed if i is not None]
-            whole = len(ideas) != len(failed)            # the check failed as a whole, not per lot
-            try:
-                if not self.store.open_alerts_under(EXIT_REPORT_CHECK_KEY):
-                    self.store.event(now, N.EXIT_REPORT_CHECK_FAILED, error=_safe_error(exc),
-                                     ideas=ideas or None)
-                try:
-                    state = self.store.get(EXIT_REPORTS_KEY) or {}
-                    waiting = str(sum(len(r.get("reports", ())) for i, r in state.items()
-                                      if whole or i in ideas))
-                except Exception:  # noqa: BLE001 - the stored reports may be what is broken
-                    waiting = "an unknown number of"
-                if whole:
-                    which = "as a whole"
-                else:
-                    which = (f"for {len(ideas)} lot(s) ({', '.join(ideas[:5])}"
-                             f"{', ...' if len(ideas) > 5 else ''}); every other lot is handled as usual")
-                self.alerter.raise_(
-                    EXIT_REPORT_CHECK_KEY, N.EXIT_REPORT_CHECK_FAILED, "Exit-report check failing",
-                    f"{N.EXIT_REPORT_CHECK_FAILED} ({type(exc).__name__}): the per-cycle check of "
-                    f"recorded exit reports fails {which}; {waiting} recorded report(s) wait, and no "
-                    f"{N.EXIT_REPORTED_POSITION_STILL_HELD} alert can open or be updated for them "
-                    "until it works again. Orders and protection are not affected", now)
-            except Exception:  # noqa: BLE001, S110 - the runtime store itself is failing: other alerts say so
-                pass
+            failed, whole = [], exc
+        try:
+            opened = {a["key"] for a in self.store.open_alerts_under(EXIT_REPORT_CHECK_PREFIX)}
+        except Exception:  # noqa: BLE001 - the runtime store itself is failing: other alerts say so
             return
-        if self.store.open_alerts_under(EXIT_REPORT_CHECK_KEY):
-            self.alerter.sweep(EXIT_REPORT_CHECK_KEY, set(), now)
-            self.store.event(now, "EXIT_REPORT_CHECK_RECOVERED")
+        if not failed and whole is None and not opened:
+            return                                       # the usual cycle: one read, no write
+        now_failing: dict[str, tuple[str | None, Exception, str]] = {}
+        if whole is not None:
+            now_failing[EXIT_REPORT_CHECK_KEY] = (None, whole, "WHOLE")
+        for idea_id, exc in failed:
+            if idea_id is None:
+                now_failing[EXIT_REPORT_CHECK_KEY] = (None, exc, "RESOLVING")
+            else:
+                now_failing[f"{EXIT_REPORT_CHECK_KEY}:{idea_id}"] = (idea_id, exc, "LOT")
+        waiting = self._waiting_reports() if now_failing else None
+        for key, (idea_id, exc, scope) in now_failing.items():
+            try:                                         # each failure alert on its own
+                if key not in opened:
+                    self.store.event(now, N.EXIT_REPORT_CHECK_FAILED, error=_safe_error(exc),
+                                     **({"idea_id": idea_id} if idea_id else {"scope": scope}))
+                self.alerter.raise_(key, N.EXIT_REPORT_CHECK_FAILED, "Exit-report check failing",
+                                    exit_report_check_text(scope, idea_id, exc, waiting), now)
+            except Exception:  # noqa: BLE001, S112 - the runtime store itself is failing
+                continue
+        keep = set(now_failing) | (opened if whole is not None else set())
+        try:
+            for key in sorted(self.alerter.sweep(EXIT_REPORT_CHECK_PREFIX, keep, now)):
+                idea_id = key[len(EXIT_REPORT_CHECK_KEY) + 1:]
+                self.store.event(now, "EXIT_REPORT_CHECK_RECOVERED",
+                                 **({"idea_id": idea_id} if idea_id else {}))
+        except Exception:  # noqa: BLE001, S110 - the runtime store itself is failing: other alerts say so
+            pass
+
+    def _waiting_reports(self) -> dict[str, int] | None:
+        """The number of recorded reports per lot, or None when the stored value cannot be read."""
+        try:
+            state = self.store.get(EXIT_REPORTS_KEY) or {}
+            return {i: len(r.get("reports", ())) for i, r in state.items()}
+        except Exception:  # noqa: BLE001 - the stored reports may be what is broken
+            return None
 
     def _check_exit_reports(self, now: datetime) -> list[tuple[str, Exception]]:
         """Every cycle, the one place that opens, refreshes and resolves EXIT_REPORTED_POSITION_STILL_HELD,
@@ -1228,11 +1246,14 @@ class RuntimeService:
           stored without a notification when it changed;
         * once the ledger no longer holds the lot, the record is dropped and the alert resolves.
         With the switch off no alert is opened; one left open from before is still refreshed and
-        resolved. With nothing recorded and no such alert open it reads two rows and writes nothing."""
+        resolved. With nothing recorded and no such alert open it reads two rows and writes nothing.
+        Returns the failures: (idea id, error) for a lot that could not be evaluated (its alert is
+        kept as it is), and (None, error) when the shared resolution step failed (dropping the records
+        of flat lots and resolving their alerts); every lot still held was handled before it."""
         state = self.store.get(EXIT_REPORTS_KEY) or {}
         opened = {a["key"]: a for a in self.store.open_alerts_under(EXIT_REPORT_ALERT_PREFIX)}
         if not state and not opened:
-            return
+            return []
         ledger = self.coordinator.ledger()
         positions = {p.idea_id: p for p in ledger}
         held = self._confirmed_positions(ledger)
@@ -1264,9 +1285,12 @@ class RuntimeService:
             except Exception as exc:  # noqa: BLE001 - this lot only; reported by _run_exit_report_check
                 keep.add(key)                            # never resolve what could not be evaluated
                 failed.append((idea_id, exc))
-        if changed:
-            self.store.put(EXIT_REPORTS_KEY, state, now)
-        self.alerter.sweep(EXIT_REPORT_ALERT_PREFIX, keep, now)
+        try:
+            if changed:
+                self.store.put(EXIT_REPORTS_KEY, state, now)
+            self.alerter.sweep(EXIT_REPORT_ALERT_PREFIX, keep, now)
+        except Exception as exc:  # noqa: BLE001 - the resolution step; reported by _run_exit_report_check
+            failed.append((None, exc))
         return failed
 
     def _held_contracts(self) -> dict[str, ContractRef]:
@@ -1757,10 +1781,19 @@ def exit_report_detail(p, record: dict | None, reach: tuple[str, object], asset:
     if reports:
         source_id, revision, action_id = reports[0].rsplit(":", 2)
         unmatched = len((record or {}).get("unmatched", []))
-        caveat = (f"; {unmatched} of them name a contract month not matched to this lot's (more than one "
-                  "month, a date, or a month that could not be read)") if unmatched else ""
-        # Only when every report names a month not matched to the lot's is it uncertain that any of
-        # them concerns this idea; then the text says so instead of stating it.
+        other = min(len((record or {}).get("other", [])), unmatched)
+        if unmatched and not _lot_month(p.contract):
+            notes = [(f"{unmatched} of them name a month, and the ledger records no contract month for "
+                      "this lot to match it with")]
+        else:
+            notes = [f"{other} of them name only contract months other than this lot's"] if other else []
+            if unmatched - other:
+                notes.append(f"{unmatched - other} of them name a contract month not matched to this lot's "
+                             "(more than one month, a date, a month after a word about time, or a month or "
+                             "number that could not be read)")
+        caveat = "".join(f"; {n}" for n in notes)
+        # Only when no report names this lot's own contract month clearly (or names none) is it
+        # uncertain that any of them concerns this idea; then the text says so instead of stating it.
         subject = "an exit that may concern this idea" if unmatched == len(reports) else "an exit of this idea"
         told = (f"the publisher reported {subject}, whose close it had stated, "
                 f"{len(reports)} time(s) (first: source {source_id} r{revision} {action_id}){caveat}; "
@@ -1794,33 +1827,92 @@ def exit_report_detail(p, record: dict | None, reach: tuple[str, object], asset:
             "broker by hand")
 
 
-def _report_month(clause: str | None, contract: str | None) -> str:
-    """How a report clause relates to the contract month of a lot in a month-selected family:
-    "NONE" (it names no month), "OWN" (only the lot's month), "OTHER" (only readable months other
-    than the lot's: the report is about another contract and is not attributed to the lot), or
-    "UNMATCHED" (anything else: several months including the lot's, a month written with a two-digit
-    number that may be a day ("Jun 30"), a full date, a month word that could not be read, or a lot
-    whose month is unknown). Only OTHER keeps a report from the lot."""
-    terms = extract_terms(clause)
-    if not terms.names_a_month and not terms.expiries:
-        return "NONE"
+def exit_report_check_text(scope: str, idea_id: str | None, exc: BaseException,
+                           waiting: dict[str, int] | None) -> str:
+    """The text of one EXIT_REPORT_CHECK_FAILED alert: the error type and identifiers only. ``scope``:
+    "LOT" (the check fails for the lot ``idea_id``), "WHOLE" (it fails as a whole) or "RESOLVING" (it
+    fails in its shared resolution step); ``waiting``: the recorded reports per lot, None when they
+    cannot be read."""
+    head = (f"{N.EXIT_REPORT_CHECK_FAILED} ({type(exc).__name__}): the per-cycle check of recorded exit "
+            "reports fails")
+    tail = "Orders and protection are not affected"
+    alert = N.EXIT_REPORTED_POSITION_STILL_HELD
+    if scope == "LOT":
+        n = "an unknown number of" if waiting is None else str(waiting.get(idea_id, 0))
+        return (f"{head} for lot {idea_id}; {n} recorded report(s) wait for it, and its {alert} alert cannot "
+                f"open, be updated or resolve until it works again. Every other lot is handled as usual. "
+                f"{tail}")
+    if scope == "RESOLVING":
+        return (f"{head} in its shared resolution step: the {alert} alert of a lot the ledger no longer "
+                "holds stays open, and the lot's recorded reports are kept, until it works again. Every "
+                f"other lot was handled as usual. {tail}")
+    n = "an unknown number of" if waiting is None else str(sum(waiting.values()))
+    return (f"{head} as a whole; {n} recorded report(s) wait, and no {alert} alert can open, be updated "
+            f"or resolve until it works again. {tail}")
+
+
+# A number shaped like a contract month that NUMERIC_MONTH_RE leaves unread, because a "/" or a "-"
+# touches it ("2026-08/2026-09", "202608/202609", "08/2026-09/2026") or because it is part of a date
+# ("2026/06/30", "30/06/2026", "2026-06-31"). A decimal point or a thousands comma never makes one, so
+# a price ("2026.50", "201550.5") is not one.
+_MONTH_SHAPED_RE = re.compile(
+    r"(?<![\d.,])(?:20\d{2}[-/]\d{1,2}|\d{1,2}[-/]20\d{2}|20\d{4})(?!\d|[.,]\d)")
+# A day written before a month and year makes it a date ("30 Jun 2026", "30th of June 2026"); a word
+# about when something happened directly before a month makes it a time ("opened in Jun 2026", "since
+# March 2026", "mid-Jun 2026"). Neither is clearly a contract month. The list is closed and generic:
+# other wording about time is not recognised, and such a month is read as a contract month.
+_DAY_BEFORE_RE = re.compile(r"(?<![\d.,])\d{1,2}(?:st|nd|rd|th)?\.?\s*(?:of\s+)?$", re.IGNORECASE)
+_TIME_WORD_BEFORE_RE = re.compile(
+    r"\b(?:in|since|on|from|until|till|through|thru|during|by|before|after|of|around|early|late|mid|"
+    r"end|start|beginning|back)[\s-]*$", re.IGNORECASE)
+
+
+def _lot_month(contract: str | None) -> str:
+    """The contract month (YYYYMM) of a ledger lot's recorded contract, or "" when none is recorded
+    or the record cannot be read."""
     try:
         expiry = (ContractRef.model_validate_json(contract).expiry or "") if contract else ""
     except ValueError:
         expiry = ""
-    if len(expiry) < 6 or terms.unrecognised_months or terms.expiries:
+    return expiry[:6] if len(expiry) >= 6 else ""
+
+
+def _report_month(clause: str | None, contract: str | None) -> str:
+    """How a report clause relates to the contract month of a lot in a month-selected family:
+    "NONE" (it names no month, no date and no month-shaped number), "OWN" (only the lot's month, each
+    time in a contract-month form), "OTHER" (only readable contract months other than the lot's), or
+    "UNMATCHED" (anything else: several months including the lot's; a month written with a two-digit
+    number that may be a day ("Jun 30"); a day before a month and year ("30 Jun 2026"); a month after a
+    word about time ("opened in Jun 2026"); a full date; a month word that could not be read; a number
+    shaped like a month that is not read ("2026-08/2026-09"); or a lot whose month is unknown). No
+    report is kept from the lot: OTHER and UNMATCHED are recorded for it, and the alert says the
+    report may concern the idea."""
+    text = clause or ""
+    terms = extract_terms(text)
+    read = [m.span() for m in NUMERIC_MONTH_RE.finditer(text)]
+    unread = [m for m in _MONTH_SHAPED_RE.finditer(text)
+              if not any(a <= m.start() and m.end() <= b for a, b in read)]
+    if not terms.names_a_month and not terms.expiries and not unread:
+        return "NONE"
+    expiry = _lot_month(contract)
+    if not expiry or terms.unrecognised_months or terms.expiries or unread:
         return "UNMATCHED"
     year, month = expiry[:4], int(expiry[4:6])
     own: list[bool] = []
-    for m in MONTH_YEAR_RE.finditer(clause or ""):
+    for m in MONTH_YEAR_RE.finditer(text):
         if len(m.group("year")) != 4 and not re.search(r"['\u2018\u2019]", m.group(0)):
             return "UNMATCHED"                 # "Jun 30": a day or a year, not known
+        before = text[:m.start()]
+        if _DAY_BEFORE_RE.search(before) or _TIME_WORD_BEFORE_RE.search(before):
+            return "UNMATCHED"                 # a date, or the time something happened
         y = m.group("year") if len(m.group("year")) == 4 else "20" + m.group("year")
-        own.append(f"{y}{_MONTH_NAMES[m.group('mon')[:3].lower()]:02d}" == expiry[:6])
-    for m in NUMERIC_MONTH_RE.finditer(clause or ""):
+        own.append(f"{y}{_MONTH_NAMES[m.group('mon')[:3].lower()]:02d}" == expiry)
+    for m in NUMERIC_MONTH_RE.finditer(text):
+        if _TIME_WORD_BEFORE_RE.search(text[:m.start()]):
+            return "UNMATCHED"
         y = m.group("y1") or m.group("y2") or m.group("y3")
         mo = m.group("m1") or m.group("m2") or m.group("m3")
-        own.append(f"{y}{int(mo):02d}" == expiry[:6])
+        own.append(f"{y}{int(mo):02d}" == expiry)
     own += [n == month for n in terms.bare_months]
     own += [n == month and year.endswith(digits) for _, _, n, digits in terms.month_codes]
     if not own:
