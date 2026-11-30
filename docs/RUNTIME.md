@@ -146,30 +146,51 @@ changed text is stored without a notification. It resolves in the first cycle in
 longer holds the lot (a later close the gateway executed, the stop filled), and the record is dropped; a
 later discrepancy (another lot) opens it again and notifies. With two or more such lots, each gets its
 alert. No report is kept from a lot: every report is recorded for each lot it names, and the alert
-text says how sure the match is. A report counts plainly only when its clause referred to no idea of the
-publisher or to this lot's own idea, it was recorded for no other lot (or it names, in a contract-month
-form, this lot's month and not another recorded lot's), and, in a month- or strike-selected family, it
-names no month or only the lot's own month in a contract-month form ("Jul 2026", "the Jul contract", a
-month code, "2026-07"). Any other report counts with a caveat in the alert text: one whose clause referred
-to another idea of the publisher, named in the text ("referred to another idea of the publisher": for
-example a stop-triggered report or a recap of the publisher's open idea in another contract month, which
-the report closed; for a stock or fund, the publisher's reopened idea of the reopening rule below, which
-is not this lot's idea although an exit of it would act on this lot); one recorded for another lot too
-("also recorded for another lot the bot holds on this asset and side": the clause names no idea and no
-month that tells the lots apart); one that names only readable contract months other than the lot's ("Aug
-2026", "the Aug contract", "QOFQ6") ("name only contract months other than this lot's"); and one whose
-month cannot be matched to the lot's ("name a contract month not matched to this lot's"): several months including the lot's own; a month with a
-two-digit number that may be a day ("Jun 30"); a day before a month and year ("30 Jun 2026"); a month
-directly after a word about when something happened ("opened in Jun 2026", "since March 2026",
-"mid-Jun 2026"; a closed, generic list, so other wording about time is read as a contract month); a full
-date; a month word that is not read ("July"); or a number shaped like a month that is not read
-("2026-08/2026-09", "202608/202609", "30/06/2026", "20260819", "08/26"; a number with a decimal point,
-such as a price, or a fraction in 32nds or 64ths is never one). When the ledger records no contract month for the lot, every report that names a month
-carries a caveat saying so. A report on a lot whose family has a single contract (a stock or fund whose
-contract is recorded) is never read for a month. When every report of a lot carries a caveat, the alert
-does not state that the publisher reported an exit of this idea: it says the report "may concern this
-idea", followed by the caveat; a later report that counts plainly makes it state it (the text is
-refreshed without a new notification). The alert names the publisher's code for the asset.
+text says how sure the match is. A report counts plainly only when all of these hold: its clause referred
+to no idea of the publisher, or to this lot's own idea; in a month- or strike-selected family, it names
+no month or only the lot's own month in a contract-month form ("Jul 2026", "the Jul contract", a month
+code, "2026-07"); naming no month and referring to no idea, it does not follow the publisher's stated
+close of another idea on this asset and side, stated after this lot's idea's close (the report then most
+plausibly concerns that idea); and it was recorded for no other lot, unless it referred to this lot's
+own idea, or names this lot's month and not the other's. Any other report counts with a caveat in the
+alert text:
+- one whose clause referred to another idea of the publisher, named in the text ("referred to another
+  idea of the publisher"): for example a stop-triggered report or a recap of the publisher's open idea in
+  another contract month, which the report closed; for a stock or fund, the publisher's reopened idea of
+  the reopening rule below, which is not this lot's idea although an exit of it would act on this lot;
+- one that follows the publisher's stated close of another idea on this asset and side, later than this
+  lot's idea's, named in the text (the latest such idea; "came after the publisher stated the close of
+  another idea"): for example a recap after a current close of the publisher's June idea, on a July lot,
+  or, for a stock, after a current close of the reopened idea that the reopening rule took to this lot
+  and the gateway refused;
+- one recorded for another lot too ("also recorded for another lot held then on this asset and side":
+  the clause names no idea and no month that tells the lots apart);
+- one that names only readable contract months other than the lot's ("Aug 2026", "the Aug contract",
+  "QOFQ6") ("name only contract months other than this lot's");
+- and one whose month cannot be matched to the lot's ("name a contract month not matched to this
+  lot's"): several months including the lot's own; a month with a two-digit number that may be a day
+  ("Jun 30"); a day before a month and year ("30 Jun 2026"); a month directly after a word about when
+  something happened ("opened in Jun 2026", "since March 2026", "mid-Jun 2026"; a closed, generic list,
+  so other wording about time is read as a contract month); a full date; a month word that is not read
+  ("July"); or a number shaped like a month that is not read ("2026-08/2026-09", "202608/202609",
+  "30/06/2026", "20260819", "08/26"). A number with a decimal point, such as a price, or a fraction in
+  16ths, 32nds or 64ths is never one; another fraction with a two-digit denominator ("1/10") is, and a
+  six-digit number from 200000 to 209999 is read as a year and a month (as the contract-term reader
+  reads it): either only makes the wording conditional.
+
+When the ledger records no contract month for the lot, every report that names a month carries a caveat
+saying so. A report on a lot whose family has a single contract (a stock or fund whose contract is
+recorded) is never read for a month. When every report of a lot carries a caveat, the alert does not
+state that the publisher reported an exit of this idea: it says the report "may concern this idea",
+followed by the caveat; a later report that counts plainly makes it state it (the text is refreshed
+without a new notification). The caveats are decided when a report is recorded, from the publisher's
+book as the interpreter holds it then. A limit: if handling a post fails after the interpreter advanced
+its book and before the post's signal was stored, the retry in the same process reads the report
+against the advanced book, in which the failed post already closed the idea it reported. A report that
+referred to another idea is then recorded with the caveat that it came after that idea's close, not
+that it referred to it; a caveat that rests only on the book as it stood before the post could be lost
+(a runtime-store failure in that window only; wording only, never an order). The alert names the
+publisher's code for the asset.
 
 *If the check itself fails.* The per-cycle check never stops the cycle. A failure while deciding about,
 building or refreshing one lot's alert is contained to that lot: every other lot's alert opens,
