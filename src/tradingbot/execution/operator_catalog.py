@@ -61,6 +61,13 @@ EXCEPTION_ACTIONS: dict[str, tuple[str, str]] = {
                    "counts it as working and sizes the stop beside it; clears when its end is "
                    "confirmed (its fill, or a cancel the bot confirmed) or the idea is flat "
                    "(after repeated flips: only when the idea is flat)")),
+    # An exit's cancel was not confirmed: the bounded mode's expiry cancel, or the default mode's
+    # cancel of a revived exit shown ended.
+    "EXIT_CANCEL_UNCONFIRMED": (
+        EVIDENCE, ("check the exit order at the broker: it may still work or may have filled; "
+                   "nothing is placed for the idea meanwhile; clears on broker evidence (a "
+                   "confirmed cancel, the order's end or its applied fill; in the default mode "
+                   "also when the idea is flat and the order is not listed working)")),
     # The bot cancelled a revived exit shown ended, to make sure it has ended (default mode).
     "EXIT_CANCELLED_TO_CONFIRM_END": (
         ACKNOWLEDGE, ("the bot cancelled the exit to make sure it had ended; the record says "

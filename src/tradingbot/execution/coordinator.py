@@ -579,8 +579,8 @@ class ExecutionCoordinator:
         self._exit_marks_seq = 0
         # Review R2-1 / S1 (default mode): the exit refs seen working after their end whose end
         # is not confirmed since (derived from the marks), and per such ref the times of the
-        # current run of counted reads showing it ended (in memory: a read showing it working, a
-        # failed sync or a restart restarts it).
+        # current run of counted reads showing it ended (in memory: a read showing it working or
+        # a restart restarts it; a failed sync neither counts nor restarts it, review C3).
         self._revived_refs: set[str] = set()
         self._ended_reads: dict[str, list[datetime]] = {}
         # Risk gates (tradingbot.risk): each mapped family's risk terms, and the owner's per-unit
@@ -767,7 +767,8 @@ class ExecutionCoordinator:
             )
             self.broker.positions()
         except BrokerError as exc:
-            self._ended_reads.clear()  # review S1: only consecutive successful reads count
+            # Review C3: a failed sync neither counts as a read of a revived exit nor restarts
+            # the count (it is evidence of neither); only a read that lists it working does.
             self._broker_unreadable("sync", exc)
             return False
         if self.store.resolve_exceptions(now, BROKER_STATE_UNKNOWN, idea_id=None):
@@ -1081,8 +1082,10 @@ class ExecutionCoordinator:
         calls: a read counts only ``_revived_read_gap()`` seconds or more after the previous
         counted one, so ``exit_no_trace_lookups`` counted reads span at least ``settle_seconds``
         and several syncs inside one ``execute()`` are one read. A read that shows it working (or
-        of unknown outcome, refused or halted), a failed sync and a restart break the run (in
-        memory, like the position runs). That evidence alone never brings the stop back (review
+        of unknown outcome, refused or halted) and a restart break the run (in memory, like the
+        position runs); a failed sync is evidence of neither and leaves it as it is (review C3).
+        Its own executions covering it end it at once, whatever state an earlier completed row
+        left the intent in (review C2). That evidence alone never brings the stop back (review
         S1: a broker that omits a live order and still lists its old rejection gives the same
         reads): ``_cancel_revived_exits`` then cancels the exit and confirms the cancel, and only
         a confirmed cancel is recorded as its end (``_record_end_again``). An exit whose intent
@@ -1099,15 +1102,30 @@ class ExecutionCoordinator:
             return
         gap = self._revived_read_gap()
         for intent in self.store.intents_for(shown):
-            ref = intent.order_ref
+            ref, m = intent.order_ref, marks[intent.order_ref]
+            ended = intent.state in (IntentState.CANCELLED, IntentState.REJECTED)
+            filled = self.store.filled_quantity(ref) if ended else 0
+            if ended and filled >= intent.quantity > 0:
+                # Review C2: its own executions cover it, whatever state its earlier completed
+                # row left the intent in: it is FILLED (never a stop after it, never a cancel).
+                self.store.set_state(ref, IntentState.FILLED, now, broker_status="Filled")
+                self.store.log(now, "INTENT_FILLED", order_ref=ref, idea_id=intent.idea_id,
+                               filled=filled, rule="a revived exit's own executions cover it, "
+                               "whatever its earlier completed row said")
+                intent = self.store.intent(ref)
             if intent.state == IntentState.FILLED:
                 self._ended_reads.pop(ref, None)
-                self._record_end_again(intent, marks[ref], now, evidence="filled",
+                self._record_end_again(intent, m, now, evidence="filled",
                                        broker_status=intent.broker_status)
-            elif intent.state in (IntentState.CANCELLED, IntentState.REJECTED):
+            elif ended:
                 run = self._ended_reads.setdefault(ref, [])
                 if not run or (now - run[-1]).total_seconds() >= gap:
                     run.append(now)
+                if m.cancels:  # review C1: an unconfirmed cancel of a flat idea's exit
+                    pos = self.store.position(intent.idea_id)
+                    if pos is not None and pos.quantity <= 0:
+                        self.store.resolve_exceptions(now, EXIT_CANCEL_UNCONFIRMED,
+                                                      idea_id=intent.idea_id, order_ref=ref)
             else:
                 self._ended_reads.pop(ref, None)  # unknown outcome, refused or halted
 
@@ -1160,7 +1178,8 @@ class ExecutionCoordinator:
                       f"{self.config.exit_no_trace_lookups} reads over "
                       f"{self.config.settle_seconds:g} s, at most {REVIVED_EXIT_CANCEL_ATTEMPTS} "
                       "times in all. Check the order at the broker. Resolves when a cancel is "
-                      "confirmed or the order is reported filled.")
+                      "confirmed, when the order's own fill is applied, or when the idea is flat "
+                      "and the order is not listed working.")
             if self.store.raise_exception(now, EXIT_CANCEL_UNCONFIRMED, detail, idea_id=idea,
                                           order_ref=ref):
                 self.store.log(now, EXIT_CANCEL_UNCONFIRMED, order_ref=ref, idea_id=idea)
@@ -1202,10 +1221,14 @@ class ExecutionCoordinator:
                   "held; if UNPROTECTED_POSITION is open for this idea, no stop works. A later "
                   "publisher close or stop change goes through the normal path. Resolves when "
                   "acknowledged or when the idea is flat.")
-        if self.store.raise_exception(now, EXIT_CANCELLED_TO_CONFIRM_END, detail, idea_id=idea,
-                                      order_ref=ref):
-            self.store.log(now, EXIT_CANCELLED_TO_CONFIRM_END, order_ref=ref, idea_id=idea,
-                           state=state.value, filled=reported)
+        # Journaled always; the record only when a person may want to know before the idea is
+        # flat (review C2): not for an exit that filled, nor for an idea already flat.
+        self.store.log(now, EXIT_CANCELLED_TO_CONFIRM_END, order_ref=ref, idea_id=idea,
+                       state=state.value, filled=reported)
+        pos = self.store.position(idea)
+        if state != IntentState.FILLED and pos is not None and pos.quantity > 0:
+            self.store.raise_exception(now, EXIT_CANCELLED_TO_CONFIRM_END, detail, idea_id=idea,
+                                       order_ref=ref)
         self._record_end_again(self.store.intent(ref), m, now, evidence="cancel confirmed",
                                broker_status=row.status.value if row is not None else None)
 
