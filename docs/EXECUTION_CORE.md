@@ -210,8 +210,14 @@ SourcePost -> PaperEventReplay.process  (gate_source, gate_action, atomic groups
        previous counted one, so several syncs inside one `execute()` are one read, and
        `exit_no_trace_lookups` counted reads span at least `settle_seconds` (defaults: 3 reads,
        one per 5 s, 10 s). A read that shows it working (or of unknown outcome, refused or
-       halted), a failed sync and a restart start the count again (it is kept in memory, like
-       the position runs; a restart only delays the stop). One wrong read does nothing.
+       halted) and a restart start the count again (it is kept in memory, like the position
+       runs). A failed sync neither counts nor restarts it (review C3): failed reads in between
+       only delay the stop, by the cycles they take. One wrong read does nothing. What still
+       holds the stop off: a restart before every counted read (each new process counts from
+       one), and a broker that shows the exit working again before the third counted read.
+       Meanwhile the operator sees `UNPROTECTED_POSITION` (alerted, blocking new exposure in
+       the instrument) and `EXIT_SEEN_AFTER_ITS_END`, whose text says the bot cancels the exit
+       after 3 reads over 10 s; protect or exit by hand if that does not happen.
     2. *The proof.* After the last counted read the bot cancels that exit and confirms the
        cancel (`EXIT_REVIVED_CANCEL_REQUESTED`, then the usual cancel confirmation: the cancel
        applied or the order not found, then the ref gone from the working orders and listed in
@@ -222,7 +228,8 @@ SourcePost -> PaperEventReplay.process  (gate_source, gate_action, atomic groups
        race, CANCELLED after a part fill) and the public reason `EXIT_CANCELLED_TO_CONFIRM_END`;
        a record of that name (acknowledge class, blocking nothing, resolved when acknowledged or
        when the idea is flat) tells the operator that the bot cancelled the exit to make sure of
-       it and whether it executed. `EXIT_ENDED_AGAIN` is journaled (evidence "cancel confirmed")
+       it and whether it executed. The record is raised only while the idea still holds a
+       position and the exit did not fill (review C2); the journal row is always written. `EXIT_ENDED_AGAIN` is journaled (evidence "cancel confirmed")
        and the `EXIT_SEEN_AFTER_ITS_END` record resolved. The stop the revival cancelled may then
        come back, sized and checked exactly as above (never after FILLED; after a part fill, for
        what is still held; the evidence rule included). A later publisher close or stop change
@@ -232,11 +239,14 @@ SourcePost -> PaperEventReplay.process  (gate_source, gate_action, atomic groups
        mode's, its own text), nothing is placed for the idea while it is open, and the cancel is
        asked again only after a new full count of reads, at most
        `REVIVED_EXIT_CANCEL_ATTEMPTS` = 3 times per exit (the count is journaled, so it survives
-       a restart). A later confirmed cancel resolves it (`EXIT_CANCEL_SETTLED`), as does the
-       order's own fill. After the third unconfirmed attempt nothing more is asked; the record
-       stays open for a human.
+       a restart). A later confirmed cancel resolves it (`EXIT_CANCEL_SETTLED`), as do the
+       order's own fill and the idea being flat while the order is not listed working (review
+       C1). After the third unconfirmed attempt nothing more is asked; the record stays open
+       until one of those, and its operator action says what to check.
     An exit whose own fill ends it (its executions, or its row reports it filled) is recorded at
-    once (evidence "filled"); nothing follows it. `EXIT_ENDED_AGAIN` is written only for these
+    once (evidence "filled"); nothing follows it. That holds whatever state an earlier completed
+    row left the intent in: once its applied executions cover its quantity it becomes FILLED
+    (`INTENT_FILLED`), and no cancel is sent for it (review C2). `EXIT_ENDED_AGAIN` is written only for these
     two kinds of end, never for a refusal or a halt (review N1). **Residual:** a stop can still
     sit beside a live exit only if the broker, for an order that is in fact working, both omits it
     from its open orders and lists a terminal completed row for it on reads spread over
