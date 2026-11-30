@@ -51,6 +51,8 @@ ROLL_DUE = "ROLL_DUE_FLATTEN_REQUIRED"
 # [interpreter] follow_confirmed_positions: the publisher reported an exit (past tense) of an idea it
 # stated closed while the ledger still holds that idea's shares; no order was sent (identifiers only).
 EXIT_REPORTED_POSITION_STILL_HELD = "EXIT_REPORTED_POSITION_STILL_HELD"
+# The per-cycle check of recorded exit reports keeps failing: no such alert can open until it works.
+EXIT_REPORT_CHECK_FAILED = "EXIT_REPORT_CHECK_FAILED"
 PIPELINE_FAILURE = "PIPELINE_FAILURE"
 SOURCE_STALLED = "SOURCE_STALLED"
 BROKER_RECONNECTED = "BROKER_RECONNECTED"
