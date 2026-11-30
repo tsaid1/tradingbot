@@ -607,6 +607,9 @@ def test_a_part_fill_before_the_cancel_gets_a_stop_for_what_is_still_held(tmp_pa
     assert [s.remaining for s in stops(h)] == [1]
     assert h.coord.intent(out.order_ref).state == IntentState.CANCELLED
     assert "executed 1 of 2" in record(h, EXIT_CANCELLED_TO_CONFIRM_END).detail
+    h.broker.set_quote(SYMBOL, *FALLEN)  # the stop sells the last share: the idea is flat
+    step(h)
+    assert held(h) == 0 and EXIT_CANCELLED_TO_CONFIRM_END not in kinds(h)
     h.coord.close()
 
 
@@ -1170,6 +1173,12 @@ def test_c1_an_unconfirmed_cancel_clears_when_the_idea_is_flat_and_the_order_not
         IntentState.FILLED
     step(h)
     assert held(h) == 0 and EXIT_CANCEL_UNCONFIRMED not in kinds(h)
+    # The count goes on; the next cancel is confirmed (it ends the hidden order at the broker)
+    # while the idea is flat: journaled, but no record is raised for a flat idea (review C2).
+    confirm_reads(h)
+    assert count(h, EXIT_REVIVED_CANCEL_REQUESTED) == 2
+    assert count(h, EXIT_CANCELLED_TO_CONFIRM_END) == 1
+    assert not any(e.kind == EXIT_CANCELLED_TO_CONFIRM_END for e in h.coord.store.exceptions())
     h.coord.close()
 
 
