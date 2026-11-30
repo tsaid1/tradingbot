@@ -422,17 +422,60 @@ def test_f1_a_one_shot_failure_never_loses_the_alert(tmp_path, where):
         run.close()
 
 
+class _Crash(BaseException):
+    """Escapes every ``except Exception`` of the service: the process dies at that point."""
+
+
 def test_f1_a_crash_after_the_signal_then_a_restart_still_alerts_once(tmp_path):
-    run = _drive(tmp_path, [CLOSE, ANNOUNCED], hooks={2: lambda r: _once_after(r.service.store, "record_signal")})
+    def dies_after_the_report_signal(run):
+        real = run.service.store.record_signal
+
+        def dies(*a, **k):
+            out = real(*a, **k)
+            if k["signal"]["source_id"] == "9002":
+                raise _Crash()
+            return out
+        run.service.store.record_signal = dies
+
+    from confirmed_position_harness import RecordingNotifier, SequenceRun
+    run = SequenceRun(tmp_path, [OPENERS["long"], CLOSE, ANNOUNCED], follow=True, notifier=RecordingNotifier())
     try:
-        assert _exit_alerts(run) == [(KEY, True, 1)]
-        # a crash at the same point, before any cycle could open the alert: a new service on the files
-        run.store.resolve_alerts(run.clock.now(), keep=set(), prefix="EXIT_REPORTED_HELD:")
-        with run.store.tx() as c:
-            c.execute("DELETE FROM alerts WHERE key LIKE 'EXIT_REPORTED_HELD:%'")
-        run.restart()
+        run.run_until(30)
+        run.config.paths.halt_file.write_text("invented halt\n", encoding="utf-8")
+        run.run_until(90)
+        run.config.paths.halt_file.unlink()
+        dies_after_the_report_signal(run)
+        with pytest.raises(_Crash):
+            run.run_until(150)
+        assert _exit_alerts(run) == [] and len(_rows(run)) == 1     # recorded, not yet alerted
+        run.restart()                                              # a new service on the same files
         run.run_until(700)
-        assert _exit_alerts(run) == [(KEY, True, 1)] and len(_rows(run)) == 1
+        assert _exit_alerts(run) == [(KEY, True, 1)] and len(_rows(run)) == 1 and _sent(run) == 1
+    finally:
+        run.close()
+
+
+def test_f3_a_report_recorded_before_a_rollback_opens_no_alert_with_the_switch_off(tmp_path):
+    from confirmed_position_harness import RecordingNotifier, SequenceRun
+    run = SequenceRun(tmp_path, [OPENERS["long"], CLOSE, ANNOUNCED], follow=True, notifier=RecordingNotifier())
+    try:
+        run.run_until(30)
+        run.config.paths.halt_file.write_text("invented halt\n", encoding="utf-8")
+        run.run_until(90)
+        run.config.paths.halt_file.unlink()
+        real = run.service.store.record_signal
+
+        def dies(*a, **k):
+            out = real(*a, **k)
+            if k["signal"]["source_id"] == "9002":
+                raise _Crash()
+            return out
+        run.service.store.record_signal = dies
+        with pytest.raises(_Crash):
+            run.run_until(150)
+        run.restart(follow=False)                                  # rolled back before any cycle check
+        run.run_until(700)
+        assert len(_rows(run)) == 1 and _exit_alerts(run) == [] and _sent(run) == 0
     finally:
         run.close()
 
