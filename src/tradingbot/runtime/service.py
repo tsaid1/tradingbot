@@ -1150,15 +1150,21 @@ class RuntimeService:
         are written with the signal, in its transaction; nothing is notified here. A post handled
         again (a retry after a failure, a duplicate delivery) records nothing twice, and one that
         failed before its signal was stored is recorded on its retry. No report is dropped. A report
-        is certain for the lot only when its clause referred to no idea of the publisher or to the
-        lot's own, the month rule (``_report_month``; a lot whose family has a single contract names
-        no month) reads NONE or OWN, and the clause was recorded for no other lot (or names, in a
-        contract-month form, this lot's month and no other recorded lot's). Any other report is also
-        listed as unmatched, with one reason: "idea" (it referred to another idea of the publisher:
-        report -> that idea), "other" (only other readable contract months), "shared" (the same
-        clause was recorded for another lot too) or none listed (a month not matched to the lot's);
-        the alert then says the report may concern the idea. Returns (None, None) when there is
-        nothing new."""
+        is certain for the lot only when all of these hold:
+        * its clause referred to no idea of the publisher, or to the lot's own;
+        * the month rule (``_report_month``; a lot whose family has a single contract names no month)
+          reads NONE or OWN;
+        * reading NONE and referring to no idea, it does not follow the publisher's stated close of
+          another idea on the lot's asset and side, stated after the lot's idea's close and at or
+          before the post (the report then most plausibly concerns that idea);
+        * it was recorded for no other lot, unless it referred to this lot's own idea, or names, in a
+          contract-month form, this lot's month and not another recorded lot's.
+        Any other report is also listed as unmatched, with one reason: "idea" (it referred to another
+        idea of the publisher: report -> that idea), "after" (it follows the close of another idea,
+        as above: report -> the latest such idea), "other" (only other readable contract months),
+        "shared" (the same clause was recorded for another lot too) or none listed (a month not
+        matched to the lot's); the alert then says the report may concern the idea. Returns
+        (None, None) when there is nothing new."""
         ledger = self.coordinator.ledger()             # one snapshot for both uses
         positions = {p.idea_id: p for p in ledger}
         held = self._confirmed_positions(ledger)
@@ -1181,10 +1187,14 @@ class RuntimeService:
             if report in rec["reports"]:
                 continue
             rec["reports"].append(report)
+            later = (self._closed_after(idea_id, post.published_at)
+                     if ref is None and month == "NONE" else None)
             if ref is not None and ref != idea_id:
                 why = "idea"                               # it referred to another idea
             elif month in ("OTHER", "UNMATCHED"):
                 why = month                                # another month, or one not matched
+            elif later is not None:
+                why = "after"                              # another idea's close was stated since
             elif ref is None and same_clause and (month != "OWN" or "OWN" in same_clause):
                 why = "shared"                             # the clause was recorded for another lot too
             else:
@@ -1193,6 +1203,8 @@ class RuntimeService:
                 rec.setdefault("unmatched", []).append(report)
             if why == "idea":
                 rec.setdefault("idea", {})[report] = ref
+            elif why == "after":
+                rec.setdefault("after", {})[report] = later
             elif why == "OTHER":
                 rec.setdefault("other", []).append(report)
             elif why == "shared":
@@ -1203,6 +1215,18 @@ class RuntimeService:
         if not events:
             return None, None
         return {EXIT_REPORTS_KEY: state}, events
+
+    def _closed_after(self, idea_id: str, as_of: datetime) -> str | None:
+        """Read-only, from the publisher's book as the interpreter keeps it: the latest idea other than
+        ``idea_id`` on its asset and side whose close the publisher stated after ``idea_id``'s close
+        and at or before ``as_of``, or None (also when ``idea_id`` is not in the book or not closed)."""
+        book = self.interpreter.context
+        own = book.ideas.get(idea_id)
+        if own is None or own.closed_at is None:
+            return None
+        later = [i for i in book.stated_closed_ideas(own.asset, as_of, own.side)
+                 if i.idea_id != idea_id and i.closed_at > own.closed_at]
+        return max(later, key=lambda i: (i.closed_at, i.idea_id)).idea_id if later else None
 
     def _run_exit_report_check(self, now: datetime) -> None:
         """The per-cycle check, contained: a failure never stops the cycle. Each failure has its own
@@ -1810,13 +1834,19 @@ def exit_report_detail(p, record: dict | None, reach: tuple[str, object], asset:
         rec = record or {}
         unmatched = len(rec.get("unmatched", []))
         ideas = dict(rec.get("idea", {}))                  # report -> the idea it referred to
+        after = dict(rec.get("after", {}))                 # report -> the idea closed since this one
         other, shared = len(rec.get("other", [])), len(rec.get("shared", []))
-        month = max(unmatched - len(ideas) - other - shared, 0)     # a month not matched to the lot's
+        month = max(unmatched - len(ideas) - len(after) - other - shared, 0)   # a month not matched
+
+        def named(by_report):
+            ids = list(dict.fromkeys(by_report.values()))
+            return f"{', '.join(ids[:3])}{', ...' if len(ids) > 3 else ''}"
         notes = []
         if ideas:
-            refs = list(dict.fromkeys(ideas.values()))
-            notes.append(f"{len(ideas)} of them referred to another idea of the publisher "
-                         f"({', '.join(refs[:3])}{', ...' if len(refs) > 3 else ''})")
+            notes.append(f"{len(ideas)} of them referred to another idea of the publisher ({named(ideas)})")
+        if after:
+            notes.append(f"{len(after)} of them came after the publisher stated the close of another idea on "
+                         f"this asset and side, later than this one's ({named(after)})")
         if (other or month) and not _lot_month(p.contract):
             notes.append(f"{other + month} of them name a month, and the ledger records no contract month "
                          "for this lot to match it with")
@@ -1828,12 +1858,12 @@ def exit_report_detail(p, record: dict | None, reach: tuple[str, object], asset:
                              "month, a date, a month after a word about time, or a month or number that could "
                              "not be read)")
         if shared:
-            notes.append(f"{shared} of them were also recorded for another lot the bot holds on this asset "
+            notes.append(f"{shared} of them were also recorded for another lot held then on this asset "
                          "and side")
         caveat = "".join(f"; {n}" for n in notes)
-        # Only when every report is uncertain for this lot (another idea of the publisher, a month not
-        # clearly the lot's, or a clause recorded for several lots) is it uncertain that any of them
-        # concerns this idea; then the text says so instead of stating it.
+        # Only when every report is uncertain for this lot (another idea of the publisher, referred to
+        # or closed since, a month not clearly the lot's, or a clause recorded for several lots) is it
+        # uncertain that any of them concerns this idea; then the text says so instead of stating it.
         subject = "an exit that may concern this idea" if unmatched == len(reports) else "an exit of this idea"
         told = (f"the publisher reported {subject}, whose close it had stated, "
                 f"{len(reports)} time(s) (first: source {source_id} r{revision} {action_id}){caveat}; "
@@ -1895,11 +1925,14 @@ def exit_report_check_text(scope: str, idea_id: str | None, exc: BaseException,
 # touches it ("2026-08/2026-09", "202608/202609", "08/2026-09/2026"), because it is part of a date
 # ("2026/06/30", "30/06/2026", "2026-06-31", "20260819"), or because it is a month with a two-digit
 # year or a month and a day ("08/26", "6/30"). A decimal point or a thousands comma never makes one,
-# so a price ("2026.50", "201550.5") is not one, and neither is a fraction in 32nds or 64ths ("3/32").
+# so a price ("2026.50", "201550.5") is not one, and neither is a fraction in 16ths, 32nds or 64ths
+# ("5/16", "3/32"). Other fractions with a two-digit denominator ("1/10") still read as one, and so
+# does a six-digit number from 200000 to 209999 (the contract-term reader reads it as a year and a
+# month): both only make the alert's wording conditional.
 _MONTH_SHAPED_RE = re.compile(
     r"(?<![\d.,])(?:20\d{2}[-/]\d{1,2}|\d{1,2}[-/]20\d{2}"
     r"|20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|20\d{4})(?!\d|[.,]\d)"
-    r"|(?<![\d.,/])(?:0?[1-9]|1[0-2])/(?!32|64)\d{2}(?![\d/]|[.,]\d)")
+    r"|(?<![\d.,/])(?:0?[1-9]|1[0-2])/(?!16|32|64)\d{2}(?![\d/]|[.,]\d)")
 # A day written before a month and year makes it a date ("30 Jun 2026", "30th of June 2026"); a word
 # about when something happened directly before a month makes it a time ("opened in Jun 2026", "since
 # March 2026", "mid-Jun 2026"). Neither is clearly a contract month. The list is closed and generic:
