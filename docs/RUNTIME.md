@@ -120,13 +120,14 @@ executes unattended: only the owner turns it on.
 (underlying CLOSE or REDUCE in the past tense: a fresh announcement such as "we closed", a stop-triggered
 report, a recap) where the bot holds a lot of an idea the publisher stated closed stays a report: read
 `RETROSPECTIVE`, journaled `RECONCILE` (`HISTORICAL_REPORT_NO_ORDER`), no order, and the lot's working
-stop and target stay exactly as they are (same orders, same prices). This holds where the publisher's
-book has no open idea on that asset and side (the situation of the first rule: the reading is then the
-one the switch-off build gives) and where its one open idea is one the bot never took (the reopening
-rule below: the report reconciles and closes that idea in the publisher's book; the bot's lot is not
-touched). Instead the operator is told, once, by the alert `EXIT_REPORTED_POSITION_STILL_HELD` (key
-`EXIT_REPORTED_HELD:<idea id>`, one per lot; docs/OPERATIONS.md). Identifiers, codes and numbers only, never
-post text.
+stop and target stay exactly as they are (same orders, same prices). This holds wherever the bot holds
+such a lot on the report's asset and side: where the publisher's book has no open idea there (the
+situation of the first rule: the reading is then the one the switch-off build gives), and where it has an
+open idea the bot never took, which the report reconciles and closes in the publisher's book (for a stock
+or fund the reopening rule below; in a month-selected family it may be another contract month); the
+bot's lot is not touched. Instead the operator is told, once, by the alert
+`EXIT_REPORTED_POSITION_STILL_HELD` (key `EXIT_REPORTED_HELD:<idea id>`, one per lot;
+docs/OPERATIONS.md). Identifiers, codes and numbers only, never post text.
 
 *How it is raised.* The handling of the post only records: each report of such a lot (post id, revision,
 clause) is stored in the runtime store (`kv` entry `exit_reports_of_held_lots`) with one journal row
@@ -144,19 +145,26 @@ book has its own open idea there, which it refers to; or, with the key off, noth
 changed text is stored without a notification. It resolves in the first cycle in which the ledger no
 longer holds the lot (a later close the gateway executed, the stop filled), and the record is dropped; a
 later discrepancy (another lot) opens it again and notifies. With two or more such lots, each gets its
-alert. In a month- or strike-selected family no report is kept from the lot for the month it names:
-every report is recorded for it, and the alert text says how sure the match is. A report that names no
-month, or only the lot's own month in a contract-month form ("Jul 2026", "the Jul contract", a month
-code, "2026-07"), counts plainly. Any other report counts with a caveat in the alert text: one that
-names only readable contract months other than the lot's ("Aug 2026", "the Aug contract", "QOFQ6") ("name
-only contract months other than this lot's"), and one whose month cannot be matched to the lot's ("name a
-contract month not matched to this lot's"): several months including the lot's own; a month with a
+alert. No report is kept from a lot: every report is recorded for each lot it names, and the alert
+text says how sure the match is. A report counts plainly only when its clause referred to no idea of the
+publisher or to this lot's own idea, it was recorded for no other lot (or it names, in a contract-month
+form, this lot's month and not another recorded lot's), and, in a month- or strike-selected family, it
+names no month or only the lot's own month in a contract-month form ("Jul 2026", "the Jul contract", a
+month code, "2026-07"). Any other report counts with a caveat in the alert text: one whose clause referred
+to another idea of the publisher, named in the text ("referred to another idea of the publisher": for
+example a stop-triggered report or a recap of the publisher's open idea in another contract month, which
+the report closed; for a stock or fund, the publisher's reopened idea of the reopening rule below, which
+is not this lot's idea although an exit of it would act on this lot); one recorded for another lot too
+("also recorded for another lot the bot holds on this asset and side": the clause names no idea and no
+month that tells the lots apart); one that names only readable contract months other than the lot's ("Aug
+2026", "the Aug contract", "QOFQ6") ("name only contract months other than this lot's"); and one whose
+month cannot be matched to the lot's ("name a contract month not matched to this lot's"): several months including the lot's own; a month with a
 two-digit number that may be a day ("Jun 30"); a day before a month and year ("30 Jun 2026"); a month
 directly after a word about when something happened ("opened in Jun 2026", "since March 2026",
 "mid-Jun 2026"; a closed, generic list, so other wording about time is read as a contract month); a full
 date; a month word that is not read ("July"); or a number shaped like a month that is not read
-("2026-08/2026-09", "202608/202609", "30/06/2026"; a number with a decimal point, such as a price, is
-never one). When the ledger records no contract month for the lot, every report that names a month
+("2026-08/2026-09", "202608/202609", "30/06/2026", "20260819", "08/26"; a number with a decimal point,
+such as a price, or a fraction in 32nds or 64ths is never one). When the ledger records no contract month for the lot, every report that names a month
 carries a caveat saying so. A report on a lot whose family has a single contract (a stock or fund whose
 contract is recorded) is never read for a month. When every report of a lot carries a caveat, the alert
 does not state that the publisher reported an exit of this idea: it says the report "may concern this
@@ -171,12 +179,15 @@ built for it, so its alert resolves even when its text could not be built before
 own alert `EXIT_REPORT_CHECK_FAILED`, open while it lasts and re-notified on the usual `realert_seconds`
 schedule. One per failing lot (key `EXIT_REPORT_CHECK:FAILED:<idea id>`) names the lot, the error type
 and how many of its recorded reports wait, so a lot that starts failing while another already fails is
-notified at once. One more (key `EXIT_REPORT_CHECK:FAILED`) is open when the check fails as a whole (no
+notified at once; with several failing lots the operator gets one message per lot, and one re-alert per
+lot on that schedule. One (key `EXIT_REPORT_CHECK:FAILED`) is open while the check fails as a whole (no
 lot is evaluated, and the failing lots' alerts stay open through it; it says how many reports wait in
-all) or only in its shared resolution step (resolving the alerts of lots the ledger no longer holds and
-dropping their stored reports: such an alert stays open until it works; every held lot was handled).
-Each failure is journaled when its alert opens and when it resolves, never per cycle; it resolves at the
-first cycle in which that failure is gone, when the waiting lot's alert opens once. Recording happens
+all), and one (key `EXIT_REPORT_CHECK:RESOLVING`) while only its shared resolution step fails (every
+held lot was handled; the step first resolves the alerts of lots the ledger no longer holds, then stores
+the reports without theirs, so while it fails such a lot's recorded reports are kept and its alert may
+stay open). Each failure is journaled when its alert opens and when it resolves (`idea_id`, or `scope`
+`WHOLE` or `RESOLVING`), never per cycle; it resolves at the first cycle in which that failure is gone,
+when the waiting lot's alert opens once (with the key on). Recording happens
 while the post is handled, before its signal is stored: a fault that repeats on one post holds back the
 later posts, as any pipeline fault does (`PIPELINE_FAILURE`). The stored reports keep one id per report
 (about 14 bytes) while the lot is held and are dropped when it is flat; there is no cap, because a cap
