@@ -1004,6 +1004,28 @@ class TklInterpreter:
                     out.append((c.action_id, idea.idea_id))
         return out
 
+    def lot_reach(self, idea_id: str, held: dict[str, ConfirmedIdea], as_of: datetime) -> tuple[str, object]:
+        """For the operator's alert text (EXIT_REPORTED_POSITION_STILL_HELD): what a later CURRENT
+        close, reduction or stop change of the publisher on the asset and side of the bot-held,
+        stated-closed idea ``idea_id`` would refer to as of ``as_of``, by the rules above. Read-only.
+        ("OFF", None): the switch is off (no rule reaches the lot); ("REACHES", None): R1 or R4 takes
+        it to this lot; ("MULTIPLE", n): n such lots, every exit and stop change there is held;
+        ("OTHER_IDEA", idea id): the publisher's book has its own open idea there, which it refers to."""
+        idea = self.context.ideas.get(idea_id)
+        if self.confirmed_positions is None or idea is None:
+            return "OFF", None
+        lots = self._stated_closed_held(idea.asset, as_of, idea.side, held)
+        opened = self.context.open_ideas(idea.asset, as_of, idea.side)
+        if not opened:
+            return ("REACHES", None) if len(lots) == 1 else ("MULTIPLE", len(lots))
+        if len(opened) == 1 and _nothing_held(held, opened[0].idea_id):
+            single = _single_contract(lots, held)
+            if len(single) > 1:
+                return "MULTIPLE", len(single)
+            if [i.idea_id for i in single] == [idea_id]:
+                return "REACHES", None
+        return "OTHER_IDEA", opened[0].idea_id if len(opened) == 1 else len(opened)
+
     def _not_own_cue(self, clause: _Clause, verb, infinitive) -> str | None:
         """Candidate only. The construction (see POSSIBLY_NOT_OWN_ACTION) that suggests the verb the
         base reading used is not the publisher's own action, or None. Remembers a detected third-party

@@ -295,9 +295,13 @@ class RuntimeStore:
         exceptions: list[dict],
         context: PointInTimeContext,
         at: datetime,
+        kv: dict | None = None,
+        events: list[tuple[str, dict]] | None = None,
     ) -> int:
         """One transaction: the signal, its actions, any held-signal exceptions and the interpreter
-        context as advanced by this post."""
+        context as advanced by this post. ``kv`` and ``events`` (optional; nothing is written for
+        them when absent): further key-value entries and service events that must be durable together
+        with the signal (the exit reports of [interpreter] follow_confirmed_positions)."""
         with self.tx() as c:
             cols = list(signal)
             cur = c.execute(
@@ -316,6 +320,13 @@ class RuntimeStore:
             for e in exceptions:
                 self._insert_exception(c, at, signal_seq=seq, **e)
             self.put("interpreter_context", context_to_json(context), at, c=c)
+            for key, value in (kv or {}).items():
+                self.put(key, value, at, c=c)
+            for event, detail in events or ():
+                c.execute(
+                    "INSERT INTO service_events (at,event,detail) VALUES (?,?,?)",
+                    (at.isoformat(), event, json.dumps(detail, sort_keys=True, default=str)),
+                )
         return seq
 
     def signals(self) -> list[dict]:
@@ -469,6 +480,16 @@ class RuntimeStore:
             for key in gone:
                 c.execute("UPDATE alerts SET resolved_at=? WHERE key=?", (at.isoformat(), key))
         return gone
+
+    def open_alerts_under(self, prefix: str) -> list[dict]:
+        """The open alerts whose key starts with ``prefix`` (read in SQL: the cost does not grow
+        with the resolved history)."""
+        with self.tx() as c:
+            rows = c.execute(
+                "SELECT * FROM alerts WHERE resolved_at IS NULL AND key LIKE ? ORDER BY opened_at, key",
+                (prefix + "%",),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def alerts(self, *, open_only: bool = False) -> list[dict]:
         with self.tx() as c:

@@ -92,6 +92,7 @@ from tradingbot.runtime import notify as N
 from tradingbot.runtime import vocab_review
 from tradingbot.runtime.alerts import Alerter
 from tradingbot.runtime.config import ConfigError, RuntimeConfig
+from tradingbot.runtime.instruction_terms import extract_terms
 from tradingbot.runtime.mapping import (
     AnchorLexicon,
     FamilyMapping,
@@ -138,6 +139,12 @@ ROLL_DUE = N.ROLL_DUE
 # past-tense exit report named (docs/RUNTIME.md, "Confirmed positions"; docs/OPERATIONS.md).
 EXIT_REPORT_ALERT_PREFIX = "EXIT_REPORTED_HELD:"
 EXIT_REPORT_ALERT_TITLE = "Publisher reported an exit; the ledger still holds the lot"
+# The recorded exit reports, per bot-held idea, written in the same transaction as the post's signal
+# (so a failure or a crash after it never loses one): the per-cycle check opens, refreshes and
+# resolves the alert from this state alone. Absent until the first report with the switch on.
+EXIT_REPORTS_KEY = "exit_reports_of_held_lots"
+# One journal row per recorded report (never per cycle, never for a duplicate delivery).
+EXIT_REPORT_RECORDED = "EXIT_REPORT_RECORDED"
 RESYNCING = "RESYNCING"
 # The alert kind each open execution exception raises (anything else: EXECUTION_EXCEPTION).
 EXCEPTION_ALERT_KIND = {
@@ -526,7 +533,10 @@ class RuntimeService:
             self._reconcile(report)
             settlement.lift_verified_blocks(self.coordinator)
             self._check_roll_windows(now)
-            self._check_exit_reports(self.clock())
+            try:
+                self._check_exit_reports(self.clock())
+            except Exception as exc:  # noqa: BLE001 - recorded; the next cycle tries again from stored state
+                self.store.event(self.clock(), "EXIT_REPORT_CHECK_FAILED", error=_safe_error(exc))
         report.halted = self._check_halt(self.clock()) or report.halted
         self._settle_working_rows(self.clock())
         self._journal_shadow_fills()
@@ -999,15 +1009,18 @@ class RuntimeService:
             "duplicate": int(result.duplicate),
             "hydrated": int(result.hydrated),
         }
+        report_kv, report_events = (
+            self._exit_report_records(post, interpreted, decided_at)
+            if self.config.interpreter.follow_confirmed_positions else (None, None))
         self.store.record_signal(
             signal=signal,
             actions=rows,
             exceptions=exceptions,
             context=self.interpreter.context,
             at=decided_at,
+            kv=report_kv,
+            events=report_events,
         )
-        if self.config.interpreter.follow_confirmed_positions and not result.duplicate:
-            self._exit_reports(post, interpreted, decided_at)
         if self.shadow:
             # What each decision was made on: the label, reason and per-side ages of every quote
             # read for this post, in order (public codes and numbers only).
@@ -1112,64 +1125,87 @@ class RuntimeService:
             return
         self.alerter.sweep("REVIEW_LOG:", set(), at)
 
-    def _confirmed_positions(self) -> dict[str, ConfirmedIdea]:
+    def _confirmed_positions(self, ledger=None) -> dict[str, ConfirmedIdea]:
         """[interpreter] follow_confirmed_positions: the execution ledger as the interpreter may see it
-        (read-only; the quantity moves only on broker fills)."""
+        (read-only; the quantity moves only on broker fills). ``ledger``: a snapshot already read."""
         return {p.idea_id: ConfirmedIdea(side=p.position_side, quantity=p.quantity, status=p.status,
                                          single_contract=_single_contract_lot(p.contract, p.mapping_terms))
-                for p in self.coordinator.ledger()}
+                for p in (self.coordinator.ledger() if ledger is None else ledger)}
 
-    def _exit_reports(self, post: SourcePost, interpreted, now: datetime) -> None:
-        """[interpreter] follow_confirmed_positions. A past-tense exit report of an idea the publisher
-        stated closed, read while the ledger still holds that idea's shares (after this post was
-        decided), opens one EXIT_REPORTED_POSITION_STILL_HELD alert per lot. The report itself sent
-        nothing (the interpreter kept it RETROSPECTIVE). Every report is journaled; a report while the
-        lot's alert is open and notified does not notify again (no re-alert either: the alert stays
-        open, visible, until the ledger no longer holds the lot, see _check_exit_reports)."""
-        ledger = {p.idea_id: p for p in self.coordinator.ledger()}
-        lots = self.interpreter.reported_held_lots(post, interpreted, self._confirmed_positions())
+    def _exit_report_records(self, post: SourcePost, interpreted, now: datetime):
+        """[interpreter] follow_confirmed_positions. The exit reports this post makes of bot-held lots
+        of ideas the publisher stated closed (after the post was decided and observed), as the new
+        value of EXIT_REPORTS_KEY and one EXIT_REPORT_RECORDED row per report not yet recorded. Both
+        are written with the signal, in its transaction; nothing is notified here. A post handled
+        again (a retry after a failure, a duplicate delivery) records nothing twice, and one that
+        failed before its signal was stored is recorded on its retry. A report whose clause names a
+        contract month other than the lot's (a month- or strike-selected family) is not about that
+        lot and is not recorded for it. Returns (None, None) when there is nothing new."""
+        ledger = self.coordinator.ledger()             # one snapshot for both uses
+        positions = {p.idea_id: p for p in ledger}
+        held = self._confirmed_positions(ledger)
+        lots = self.interpreter.reported_held_lots(post, interpreted, held)
         if not lots:
-            return
-        open_alerts = {a["key"]: a for a in self.store.alerts(open_only=True)}
+            return None, None
+        clauses = {c.action_id: c.clause for c in interpreted.classifications}
+        state = self.store.get(EXIT_REPORTS_KEY) or {}
+        events = []
         for action_id, idea_id in lots:
-            p = ledger[idea_id]
-            key = f"{EXIT_REPORT_ALERT_PREFIX}{idea_id}"
-            repeat = bool(open_alerts.get(key, {}).get("notified"))
-            stop_working = p.protection == "CONFIRMED" and p.stop_ref is not None
-            self.store.event(now, N.EXIT_REPORTED_POSITION_STILL_HELD, idea_id=idea_id,
-                             source_id=post.source_id, revision=post.revision, action_id=action_id,
-                             quantity=p.quantity, stop_confirmed=stop_working, repeat=repeat)
-            if repeat:
+            p = positions[idea_id]
+            if not held[idea_id].single_contract and _names_another_month(clauses.get(action_id), p.contract):
                 continue
-            stop = (f"confirmed stop working: {p.stop_ref} at {p.stop_price}" if stop_working
-                    else f"no confirmed stop (protection {p.protection or 'UNKNOWN'})")
-            self.alerter.raise_(
-                key, N.EXIT_REPORTED_POSITION_STILL_HELD, EXIT_REPORT_ALERT_TITLE,
-                f"idea {idea_id} {p.symbol}{f' {p.contract_key}' if p.contract_key else ''} "
-                f"{p.position_side.value}: the publisher "
-                f"reported an exit (source {post.source_id} r{post.revision} {action_id}) of an idea "
-                f"it stated closed; the ledger holds {p.quantity}; {stop}; no order was sent and the "
-                "stop and target are unchanged. The publisher's next current close, reduction or stop "
-                "change still acts on this lot through the gateway; otherwise decide on it at the "
-                "broker by hand",
-                now,
-            )
+            report = f"{post.source_id}:{post.revision}:{action_id}"
+            rec = state.setdefault(idea_id, {"reports": [], "first_at": now.isoformat()})
+            if report in rec["reports"]:
+                continue
+            rec["reports"].append(report)
+            events.append((EXIT_REPORT_RECORDED, {
+                "idea_id": idea_id, "source_id": post.source_id, "revision": post.revision,
+                "action_id": action_id, "quantity": p.quantity}))
+        if not events:
+            return None, None
+        return {EXIT_REPORTS_KEY: state}, events
 
     def _check_exit_reports(self, now: datetime) -> None:
-        """Every cycle: an EXIT_REPORTED_POSITION_STILL_HELD alert stays open while the ledger holds
-        its lot (one that no channel accepted yet is delivered again) and resolves once it does
-        not. Runs with the switch off too, so an alert opened before a rollback still resolves; with
-        no such alert it changes nothing."""
-        quantity = {p.idea_id: p.quantity for p in self.coordinator.ledger()}
+        """Every cycle, the one place that opens, refreshes and resolves EXIT_REPORTED_POSITION_STILL_HELD,
+        from stored state only (EXIT_REPORTS_KEY and the alerts table):
+        * a recorded report whose lot the ledger still holds opens the alert once (switch on); an
+          alert not yet accepted by a channel is delivered again; an alert already notified is never
+          notified again (no re-alert), but its text is rebuilt from the ledger as it is now and
+          stored without a notification when it changed;
+        * once the ledger no longer holds the lot, the record is dropped and the alert resolves.
+        With the switch off no alert is opened; one left open from before is still refreshed and
+        resolved. With nothing recorded and no such alert open it reads two rows and writes nothing."""
+        state = self.store.get(EXIT_REPORTS_KEY) or {}
+        opened = {a["key"]: a for a in self.store.open_alerts_under(EXIT_REPORT_ALERT_PREFIX)}
+        if not state and not opened:
+            return
+        ledger = self.coordinator.ledger()
+        positions = {p.idea_id: p for p in ledger}
+        held = self._confirmed_positions(ledger)
+        follow = self.config.interpreter.follow_confirmed_positions
         keep: set[str] = set()
-        for a in self.store.alerts(open_only=True):
-            key = a["key"]
-            if not key.startswith(EXIT_REPORT_ALERT_PREFIX):
+        ideas = sorted(set(state) | {k[len(EXIT_REPORT_ALERT_PREFIX):] for k in opened})
+        changed = False
+        for idea_id in ideas:
+            key = f"{EXIT_REPORT_ALERT_PREFIX}{idea_id}"
+            p = positions.get(idea_id)
+            if p is None or p.quantity <= 0:
+                changed = state.pop(idea_id, None) is not None or changed
                 continue
-            if quantity.get(key[len(EXIT_REPORT_ALERT_PREFIX):], 0) > 0:
-                keep.add(key)
-                if not a["notified"]:
-                    self.alerter.raise_(key, a["kind"], EXIT_REPORT_ALERT_TITLE, a["detail"], now)
+            alert = opened.get(key)
+            if alert is None and not follow:
+                continue                                 # the switch is off: nothing new opens
+            keep.add(key)
+            detail = exit_report_detail(p, state.get(idea_id),
+                                        self.interpreter.lot_reach(idea_id, held, now))
+            if alert is None or alert["last_notified_at"] is None:
+                self.alerter.raise_(key, N.EXIT_REPORTED_POSITION_STILL_HELD, EXIT_REPORT_ALERT_TITLE,
+                                    detail, now)
+            elif alert["detail"] != detail:
+                self.store.open_alert(key, N.EXIT_REPORTED_POSITION_STILL_HELD, detail, now)
+        if changed:
+            self.store.put(EXIT_REPORTS_KEY, state, now)
         self.alerter.sweep(EXIT_REPORT_ALERT_PREFIX, keep, now)
 
     def _held_contracts(self) -> dict[str, ContractRef]:
@@ -1649,6 +1685,64 @@ class RuntimeService:
         h.next_attempt_at = None
         h.last_success_at = now.isoformat()
         self.alerter.sweep(f"FAILURE:{component}", set(), now)
+
+
+def exit_report_detail(p, record: dict | None, reach: tuple[str, object]) -> str:
+    """The text of EXIT_REPORTED_POSITION_STILL_HELD, true for the ledger as it is now: identifiers,
+    codes and numbers only, never post text. ``record``: the recorded reports of the idea;
+    ``reach``: TklInterpreter.lot_reach for it."""
+    reports = (record or {}).get("reports", [])
+    if reports:
+        source_id, revision, action_id = reports[0].rsplit(":", 2)
+        told = (f"the publisher reported an exit of this idea, whose close it had stated, "
+                f"{len(reports)} time(s) (first: source {source_id} r{revision} {action_id}); "
+                "no order was sent for any report")
+    else:
+        told = "the publisher reported an exit of this idea, whose close it had stated; no order was sent"
+    if p.protection == "CONFIRMED" and p.stop_ref is not None:
+        level = f" (level on {p.reference_key})" if p.reference_key else ""
+        stop = f"confirmed stop working: {p.stop_ref} at {p.stop_price}{level}"
+    else:
+        stop = f"no confirmed stop (protection {p.protection or 'UNKNOWN'})"
+    where = f"{p.symbol} {p.position_side.value}"
+    state, extra = reach
+    if state == "REACHES":
+        next_ = (f"a current close, reduction or stop change of the publisher on {where} acts on "
+                 "this lot through the gateway's usual checks")
+    elif state == "MULTIPLE":
+        next_ = (f"{extra} lots of stated-closed ideas are held on {where}: the publisher's exits "
+                 "and stop changes there are held (MULTIPLE_CONFIRMED_POSITIONS_OF_STATED_CLOSED_IDEAS) "
+                 "until a person resolves the lots")
+    elif state == "OTHER_IDEA":
+        mine = f"its own open idea {extra}" if isinstance(extra, str) else f"{extra} open ideas"
+        next_ = (f"the publisher's book has {mine} on {where}: its exits and stop changes refer to "
+                 "that, not to this lot")
+    else:
+        next_ = ("the switch follow_confirmed_positions is off: the publisher's exits and stop changes "
+                 "do not act on this lot")
+    contract = f" {p.contract_key}" if p.contract_key else ""
+    return (f"idea {p.idea_id} {p.symbol}{contract} {p.position_side.value}: {told}. The ledger "
+            f"holds {p.quantity} now; {stop}. {next_[0].upper()}{next_[1:]}; otherwise decide on it at the "
+            "broker by hand")
+
+
+def _names_another_month(clause: str | None, contract: str | None) -> bool:
+    """A report clause that names a contract month the lot's contract is not in (month and year,
+    month alone, a month code, an expiry date), or a month-like token that cannot be read: such a
+    report is not attributed to the lot. False when the clause names no month."""
+    terms = extract_terms(clause)
+    if not terms.names_a_month and not terms.expiries:
+        return False
+    try:
+        expiry = (ContractRef.model_validate_json(contract).expiry or "") if contract else ""
+    except ValueError:
+        expiry = ""
+    if len(expiry) < 6 or terms.unrecognised_months:
+        return True
+    year, month = expiry[:4], int(expiry[4:6])
+    named = set(terms.months) | {f"{d.year}{d.month:02d}" for d in terms.expiries}
+    return (any(m != expiry[:6] for m in named) or any(n != month for n in terms.bare_months)
+            or any(n != month or not year.endswith(digits) for _, _, n, digits in terms.month_codes))
 
 
 def _single_contract_lot(contract: str | None, mapping_terms: str | None) -> bool:
