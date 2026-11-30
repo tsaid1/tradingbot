@@ -144,9 +144,23 @@ book has its own open idea there, which it refers to; or, with the key off, noth
 changed text is stored without a notification. It resolves in the first cycle in which the ledger no
 longer holds the lot (a later close the gateway executed, the stop filled), and the record is dropped; a
 later discrepancy (another lot) opens it again and notifies. With two or more such lots, each gets its
-alert. A report in a month- or strike-selected family whose clause names a contract month other than
-the lot's (or a month-like token that cannot be read) is not attributed to the lot: it reconciles as
-any report does and records nothing for it; a report naming the lot's month, or no month, is.
+alert. In a month- or strike-selected family a report is kept from the lot only when every month its
+clause names is a readable contract month other than the lot's ("Aug 2026", "the Aug contract", a month
+code): it reconciles as any report does and records nothing for it. In every other case it counts for
+the lot: no month or only the lot's own month; and, with a caveat in the alert text ("name a contract
+month not matched to this lot's"), several months including the lot's own, a month with a two-digit
+number that may be a day ("Jun 30"), a full date, or a month word that is not read ("July"). A report on
+a stock or fund is never kept from its lot for naming a month. The alert names the publisher's code for
+the asset.
+
+*If the check itself fails.* The per-cycle check never stops the cycle. While it keeps failing, one
+alert `EXIT_REPORT_CHECK_FAILED` (key `EXIT_REPORT_CHECK:FAILED`) is open, says how many recorded reports
+wait, and follows the usual re-alert schedule; the first failure and the recovery are journaled, not
+every cycle, and the alert resolves at the first cycle in which the check works again. Recording happens
+while the post is handled, before its signal is stored: a fault that repeats on one post holds back the
+later posts, as any pipeline fault does (`PIPELINE_FAILURE`). The stored reports keep one id per report
+(about 14 bytes) while the lot is held and are dropped when it is flat; there is no cap, because a cap
+would also drop the ids that keep a retried post from being counted twice.
 
 The same alert opens when a report itself closes an OPEN idea in the publisher's book (a stop-triggered
 report or a recap of an idea the bot holds: both reconcile only, as on `main`) and the ledger still holds
@@ -212,7 +226,10 @@ sentence as an ordinary open lot (after a held close that was itself a misreadin
 bot away from the publisher, who is still long).
 
 **Rollback.** An `EXIT_REPORTED_POSITION_STILL_HELD` alert left open when the key is turned off
-says so in its text and still resolves when the ledger no longer holds its lot; no new one opens. Remove the key from the config file FIRST: a build without it (`aa7a902` or older)
+says so in its text and still resolves when the ledger no longer holds its lot; no new one opens. A
+rollback to a build without this alert (`8dbc3c7` or older) leaves an open alert open for good, even
+after the lot is flat, and leaves the stored reports in the runtime store (that build loads them without
+error); only a build with the alert resolves it, at its first cycle. Remove the key from the config file FIRST: a build without it (`aa7a902` or older)
 refuses an unknown key and does not start. State built with the key on loads on the older build (the
 stored interpreter context has the same shape); there, a reopening the rule had held is an open idea the
 bot never took, so its stop changes and closes are held (`REFERENCED_ACTIVE_IDEA_NOT_FOUND`) and the old
