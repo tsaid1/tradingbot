@@ -1181,24 +1181,37 @@ class RuntimeService:
         one deduplicated EXIT_REPORT_CHECK_FAILED alert is open (re-notified on the usual
         ``realert_seconds`` schedule) saying how many recorded reports wait; the first failure and
         the recovery are journaled, not every cycle; the alert resolves at the first cycle the check
-        works again."""
+        works again. A failure for one lot only (``_check_exit_reports`` returns it) is reported the
+        same way for that lot; every other lot was handled as usual in the same cycle."""
         try:
-            self._check_exit_reports(now)
+            failed = self._check_exit_reports(now)
         except Exception as exc:  # noqa: BLE001 - surfaced below; the next cycle tries again
+            failed = [(None, exc)]
+        if failed:
+            exc = failed[0][1]
+            ideas = [i for i, _ in failed if i is not None]
+            whole = len(ideas) != len(failed)            # the check failed as a whole, not per lot
             try:
                 if not self.store.open_alerts_under(EXIT_REPORT_CHECK_KEY):
-                    self.store.event(now, N.EXIT_REPORT_CHECK_FAILED, error=_safe_error(exc))
+                    self.store.event(now, N.EXIT_REPORT_CHECK_FAILED, error=_safe_error(exc),
+                                     ideas=ideas or None)
                 try:
-                    waiting = str(sum(len(r.get("reports", ())) for r in
-                                      (self.store.get(EXIT_REPORTS_KEY) or {}).values()))
+                    state = self.store.get(EXIT_REPORTS_KEY) or {}
+                    waiting = str(sum(len(r.get("reports", ())) for i, r in state.items()
+                                      if whole or i in ideas))
                 except Exception:  # noqa: BLE001 - the stored reports may be what is broken
                     waiting = "an unknown number of"
+                if whole:
+                    which = "as a whole"
+                else:
+                    which = (f"for {len(ideas)} lot(s) ({', '.join(ideas[:5])}"
+                             f"{', ...' if len(ideas) > 5 else ''}); every other lot is handled as usual")
                 self.alerter.raise_(
                     EXIT_REPORT_CHECK_KEY, N.EXIT_REPORT_CHECK_FAILED, "Exit-report check failing",
                     f"{N.EXIT_REPORT_CHECK_FAILED} ({type(exc).__name__}): the per-cycle check of "
-                    f"recorded exit reports fails; {waiting} recorded report(s) wait, and no "
-                    f"{N.EXIT_REPORTED_POSITION_STILL_HELD} alert can open or be updated until it "
-                    "works again. Orders and protection are not affected", now)
+                    f"recorded exit reports fails {which}; {waiting} recorded report(s) wait, and no "
+                    f"{N.EXIT_REPORTED_POSITION_STILL_HELD} alert can open or be updated for them "
+                    "until it works again. Orders and protection are not affected", now)
             except Exception:  # noqa: BLE001, S110 - the runtime store itself is failing: other alerts say so
                 pass
             return
@@ -1206,7 +1219,7 @@ class RuntimeService:
             self.alerter.sweep(EXIT_REPORT_CHECK_KEY, set(), now)
             self.store.event(now, "EXIT_REPORT_CHECK_RECOVERED")
 
-    def _check_exit_reports(self, now: datetime) -> None:
+    def _check_exit_reports(self, now: datetime) -> list[tuple[str, Exception]]:
         """Every cycle, the one place that opens, refreshes and resolves EXIT_REPORTED_POSITION_STILL_HELD,
         from stored state only (EXIT_REPORTS_KEY and the alerts table):
         * a recorded report whose lot the ledger still holds opens the alert once (switch on); an
@@ -1227,28 +1240,34 @@ class RuntimeService:
         keep: set[str] = set()
         ideas = sorted(set(state) | {k[len(EXIT_REPORT_ALERT_PREFIX):] for k in opened})
         changed = False
+        failed: list[tuple[str, Exception]] = []
         for idea_id in ideas:
             key = f"{EXIT_REPORT_ALERT_PREFIX}{idea_id}"
-            p = positions.get(idea_id)
-            if p is None or p.quantity <= 0:
-                changed = state.pop(idea_id, None) is not None or changed
-                continue
-            alert = opened.get(key)
-            if alert is None and not follow:
-                continue                                 # the switch is off: nothing new opens
-            keep.add(key)
-            idea = self.interpreter.context.ideas.get(idea_id)
-            detail = exit_report_detail(p, state.get(idea_id),
-                                        self.interpreter.lot_reach(idea_id, held, now),
-                                        asset=idea.asset if idea is not None else None)
-            if alert is None or alert["last_notified_at"] is None:
-                self.alerter.raise_(key, N.EXIT_REPORTED_POSITION_STILL_HELD, EXIT_REPORT_ALERT_TITLE,
-                                    detail, now)
-            elif alert["detail"] != detail:
-                self.store.open_alert(key, N.EXIT_REPORTED_POSITION_STILL_HELD, detail, now)
+            try:
+                p = positions.get(idea_id)
+                if p is None or p.quantity <= 0:
+                    changed = state.pop(idea_id, None) is not None or changed
+                    continue
+                alert = opened.get(key)
+                if alert is None and not follow:
+                    continue                             # the switch is off: nothing new opens
+                keep.add(key)
+                idea = self.interpreter.context.ideas.get(idea_id)
+                detail = exit_report_detail(p, state.get(idea_id),
+                                            self.interpreter.lot_reach(idea_id, held, now),
+                                            asset=idea.asset if idea is not None else None)
+                if alert is None or alert["last_notified_at"] is None:
+                    self.alerter.raise_(key, N.EXIT_REPORTED_POSITION_STILL_HELD, EXIT_REPORT_ALERT_TITLE,
+                                        detail, now)
+                elif alert["detail"] != detail:
+                    self.store.open_alert(key, N.EXIT_REPORTED_POSITION_STILL_HELD, detail, now)
+            except Exception as exc:  # noqa: BLE001 - this lot only; reported by _run_exit_report_check
+                keep.add(key)                            # never resolve what could not be evaluated
+                failed.append((idea_id, exc))
         if changed:
             self.store.put(EXIT_REPORTS_KEY, state, now)
         self.alerter.sweep(EXIT_REPORT_ALERT_PREFIX, keep, now)
+        return failed
 
     def _held_contracts(self) -> dict[str, ContractRef]:
         """Each open follower idea's contract: a follow-up acts on its own idea's contract."""
@@ -1740,7 +1759,10 @@ def exit_report_detail(p, record: dict | None, reach: tuple[str, object], asset:
         unmatched = len((record or {}).get("unmatched", []))
         caveat = (f"; {unmatched} of them name a contract month not matched to this lot's (more than one "
                   "month, a date, or a month that could not be read)") if unmatched else ""
-        told = (f"the publisher reported an exit of this idea, whose close it had stated, "
+        # Only when every report names a month not matched to the lot's is it uncertain that any of
+        # them concerns this idea; then the text says so instead of stating it.
+        subject = "an exit that may concern this idea" if unmatched == len(reports) else "an exit of this idea"
+        told = (f"the publisher reported {subject}, whose close it had stated, "
                 f"{len(reports)} time(s) (first: source {source_id} r{revision} {action_id}){caveat}; "
                 "no order was sent for any report")
     else:
