@@ -1256,7 +1256,9 @@ def test_r5_g1_a_failure_alert_that_cannot_be_raised_never_holds_back_another(tm
 
 JUNE_OPEN = "We are now long $QOIL Jun 2026 at 70.17. Stop 68.93. Target 74.07."
 IDEA_NOTE = "1 of them referred to another idea of the publisher (9002:a1)"
-SHARED_NOTE = "1 of them were also recorded for another lot the bot holds on this asset and side"
+SHARED_NOTE = "1 of them were also recorded for another lot held then on this asset and side"
+AFTER_NOTE = ("1 of them came after the publisher stated the close of another idea on this asset and side, "
+              "later than this one's (9002:a1)")
 
 
 @pytest.mark.parametrize("report", [
@@ -1320,7 +1322,10 @@ def test_r6_s1_stock_one_clause_recorded_for_two_lots_is_uncertain_for_each(tmp_
                    if a["key"].startswith("EXIT_REPORTED_HELD:")}
         assert sorted(details) == [KEY, f"EXIT_REPORTED_HELD:{LOT2}"]
         for detail in details.values():
-            assert "an exit that may concern this idea" in detail and SHARED_NOTE in detail
+            assert "an exit that may concern this idea" in detail
+        # one reason per report: the first lot's idea was closed before the second's (round 7, S3)
+        assert AFTER_NOTE in details[KEY] and SHARED_NOTE not in details[KEY]
+        assert SHARED_NOTE in details[f"EXIT_REPORTED_HELD:{LOT2}"]
     finally:
         run.close()
 
@@ -1373,8 +1378,8 @@ def test_r6_s1_one_clause_recorded_for_lots_in_two_months(tmp_path, report, plai
         for idea_id, detail in details.items():
             assert ("an exit of this idea" in detail) is (idea_id in plain)
             assert ("an exit that may concern this idea" in detail) is (idea_id not in plain)
-        if not plain:
-            assert all(SHARED_NOTE in d for d in details.values())
+        if not plain:                      # July's idea was closed before June's: the June close came after
+            assert AFTER_NOTE in details[HELD] and SHARED_NOTE in details[LOT2]
         else:
             assert "1 of them name only contract months other than this lot's" in details[LOT2]
             assert "of them" not in details[HELD]
@@ -1391,6 +1396,11 @@ def test_r6_s1_unit_reasons_and_their_order():
     assert "reported an exit of this idea, whose close it had stated, 5 time(s)" in text      # one is certain
     assert (f"; {IDEA_NOTE}; 1 of them name only contract months other than this lot's; "
             f"{UNMATCHED_NOTE.format(n=1)}; {SHARED_NOTE}; no order was sent") in text
+    record["reports"].append("9008:1:a1")
+    record["unmatched"].append("9008:1:a1")
+    record["after"] = {"9008:1:a1": "9002:a1"}
+    text = exit_report_detail(_lot(contract=JUL), record, ("REACHES", None))
+    assert f"; {IDEA_NOTE}; {AFTER_NOTE}; 1 of them name only" in text and UNMATCHED_NOTE.format(n=1) in text
     record["unmatched"].append("9007:1:a1")
     record["shared"].append("9007:1:a1")
     text = exit_report_detail(_lot(contract=JUL), record, ("REACHES", None))
@@ -1414,7 +1424,118 @@ def test_r6_s1_unit_reasons_and_their_order():
     # not months: a half, a price in 32nds
     ("$QOIL: We closed 1/2 of our long at 71.27.", "NONE"),
     ("$QOIL: We closed our long at 71 3/32.", "NONE"),
+    # round 7 (N10): 16ths are not months; other two-digit fractions and 200000-209999 read as
+    # month-shaped (conservative: the wording becomes conditional)
+    ("$QOIL: We closed our long at 71 5/16.", "NONE"),
+    ("$QOIL: We closed our long at 71 11/16.", "NONE"),
+    ("$QOIL: We closed our long at 71 7/64.", "NONE"),
+    ("$QOIL: We closed 1/10 of our long at 71.27.", "UNMATCHED"),
+    ("$QOIL: We closed our long at 200150.", "UNMATCHED"),
 ])
 def test_r6_month_forms(clause, expected):
     from tradingbot.runtime.service import _report_month
     assert _report_month(clause, JUL) == expected
+
+
+# ----------------------------------------------------------------------------- review round 7
+
+@pytest.mark.parametrize("report", [
+    "Yesterday we closed our $QOIL long at 70.53.",               # a recap, no month
+    "$QOIL: We closed our long at 70.53.",                        # a fresh past-tense announcement
+])
+def test_r7_s3_a_report_after_the_close_of_another_idea_is_worded_as_uncertain(report):
+    """S3: the publisher's June idea is closed by a current close first (held: its contract), then the
+    report comes. It refers to no idea (none is open), but it most plausibly concerns the June idea,
+    closed after the July idea; the July lot's alert says it may concern this idea and names June."""
+    on = run_sequence([{"text": QOIL_CLOSE, "halt": True}, JUNE_OPEN, QOIL_CLOSE, report], follow=True,
+                      context="long_qoil", alerts=True)
+    assert any(e.startswith("9002:a1 LONG closed") for e in on[3]["publisher"])       # June closed at step 3
+    assert on[4]["reading"] == ["RETROSPECTIVE/CLOSE"] and _statuses(on[4]) == [("CLOSE", "RECONCILE")]
+    assert on[4]["orders"] == [] and on[4]["open_orders"] == on[3]["open_orders"] and on[4]["stop_changes"] == []
+    assert _open(on[4], KIND) == [f"{KEY} {KIND} n=1"] and len(on[4]["report_events"]) == 1
+    [message] = on[4]["notified_text"]
+    for text in (message, on[4]["alert_details"][KEY]):
+        assert "an exit that may concern this idea" in text and "an exit of this idea" not in text
+        assert AFTER_NOTE in text
+
+
+def test_r7_s3_stock_a_recap_after_the_refused_close_of_the_reopened_idea():
+    """The stock variant. The publisher's book: 9000:a1 closed (step 1, the bot's close halted), 9002:a1
+    reopened (step 2, held by the reopening rule) and closed by a current close (step 3; its trade action
+    went to the lot 9000:a1 and the gateway refused it for the spread). The recap at step 4 most
+    plausibly reports 9002:a1's close, the publisher's last one, so the plain "an exit of this idea" would
+    not be true for 9000:a1: the text says it may concern it and names 9002:a1. A current exit there
+    still acts on this lot."""
+    on = run_sequence([HALTED_CLOSE, REOPEN, {"text": CLOSE, "bid": "87.50", "ask": "90.00"}, RECAP],
+                      follow=True, alerts=True)
+    assert on[3]["reading"] == ["CLOSE/CLOSE P:9002:a1"] and on[3]["targets"] == [f"CLOSE->{HELD}"]
+    assert _statuses(on[3]) == [("CLOSE", "BLOCK")] and on[3]["orders"] == []
+    assert on[4]["reading"] == ["RETROSPECTIVE/CLOSE"] and on[4]["orders"] == []
+    assert on[4]["open_orders"] == on[3]["open_orders"]
+    detail = on[4]["alert_details"][KEY]
+    assert "an exit that may concern this idea" in detail and AFTER_NOTE in detail
+    assert "acts on this lot through the gateway's usual checks" in detail
+
+
+def test_r7_s3_a_report_after_only_the_lots_own_close_stays_plain():
+    """The control: no other idea was closed after the lot's idea; the report is of this idea."""
+    for posts, context in (([HALTED_CLOSE, RECAP], "long"),
+                           ([{"text": QOIL_CLOSE, "halt": True}, "Yesterday we closed our $QOIL long at 70.53."],
+                            "long_qoil")):
+        on = run_sequence(posts, follow=True, context=context, alerts=True)
+        detail = on[2]["alert_details"][KEY]
+        assert "the publisher reported an exit of this idea" in detail and "of them" not in detail
+
+
+def test_r7_n7_a_retry_after_a_failure_keeps_the_report_uncertain(tmp_path):
+    """N7 (not fixed: the book is not reloaded after a failed post). The stop-triggered report of the
+    June idea fails once after the interpreter advanced its book; on the retry the clause refers to no
+    idea any more, and the report is recorded once, still worded as uncertain: it came after June's
+    close (stated by the failed post itself)."""
+    from confirmed_position_harness import OFFSET, RecordingNotifier, SequenceRun
+    texts = [OPENERS["long_qoil"], QOIL_CLOSE, JUNE_OPEN, "We were stopped out of our $QOIL long at 68.93."]
+    run = SequenceRun(tmp_path, texts, follow=True, qoil=True, notifier=RecordingNotifier())
+    try:
+        for i in range(len(texts)):
+            if i == 3:
+                _once(run.service.interpreter, "reported_held_lots")
+            if i == 1:
+                run.config.paths.halt_file.write_text("invented halt\n", encoding="utf-8")
+            run.run_until(OFFSET * i + OFFSET / 2)
+            if i == 1:
+                run.config.paths.halt_file.unlink()
+        run.run_until(400)
+        assert [e["event"] for e in run.store.events() if e["event"] == "POST_PROCESSING_FAILED"]
+        assert len(_rows(run)) == 1 and _exit_alerts(run) == [(KEY, True, 1)]
+        [detail] = [a["detail"] for a in run.store.alerts(open_only=True) if a["key"] == KEY]
+        assert "an exit that may concern this idea" in detail and AFTER_NOTE in detail
+    finally:
+        run.close()
+
+
+def test_r7_s3_unit_the_idea_closed_since_is_the_latest_strictly_later_one_on_the_same_asset_and_side():
+    from types import SimpleNamespace
+
+    from tradingbot.runtime.service import RuntimeService
+    from tradingbot.tkl_interpreter import IdeaView, PointInTimeContext
+
+    def idea(idea_id, closed_min, asset="QOIL", side=PositionSide.LONG):
+        return IdeaView(idea_id=idea_id, source_id=idea_id.split(":")[0], asset=asset, side=side,
+                        opened_at=T0, closed_at=None if closed_min is None else T0 + timedelta(minutes=closed_min))
+    ideas = [idea("7000:a1", 10),                                   # the lot's idea, closed at +10
+             idea("7001:a1", 5),                                     # closed before it
+             idea("7002:a1", 10),                                    # closed at the same time
+             idea("7003:a1", 20), idea("7004:a1", 30),               # closed since: the latest is 7004
+             idea("7005:a1", 50),                                    # closed after the report
+             idea("7006:a1", 40, side=PositionSide.SHORT),           # the other side
+             idea("7007:a1", 40, asset="QGAS"),                      # another asset
+             idea("7008:a1", None)]                                  # still open
+    fake = SimpleNamespace(interpreter=SimpleNamespace(context=PointInTimeContext(
+        ideas={i.idea_id: i for i in ideas})))
+    at = T0 + timedelta(minutes=45)
+    assert RuntimeService._closed_after(fake, "7000:a1", at) == "7004:a1"
+    assert RuntimeService._closed_after(fake, "7000:a1", T0 + timedelta(minutes=25)) == "7003:a1"
+    assert RuntimeService._closed_after(fake, "7000:a1", T0 + timedelta(minutes=15)) is None
+    assert RuntimeService._closed_after(fake, "7004:a1", at) is None             # nothing closed since
+    assert RuntimeService._closed_after(fake, "7008:a1", at) is None             # not closed
+    assert RuntimeService._closed_after(fake, "9999:a1", at) is None             # not in the book
