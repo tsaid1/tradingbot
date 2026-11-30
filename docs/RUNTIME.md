@@ -150,13 +150,18 @@ code): it reconciles as any report does and records nothing for it. In every oth
 the lot: no month or only the lot's own month; and, with a caveat in the alert text ("name a contract
 month not matched to this lot's"), several months including the lot's own, a month with a two-digit
 number that may be a day ("Jun 30"), a full date, or a month word that is not read ("July"). A report on
-a stock or fund is never kept from its lot for naming a month. The alert names the publisher's code for
-the asset.
+a stock or fund is never kept from its lot for naming a month. When every report of a lot carries that
+caveat, the alert does not state that the publisher reported an exit of this idea: it says the report
+"may concern this idea", followed by the caveat. The alert names the publisher's code for the asset.
 
-*If the check itself fails.* The per-cycle check never stops the cycle. While it keeps failing, one
-alert `EXIT_REPORT_CHECK_FAILED` (key `EXIT_REPORT_CHECK:FAILED`) is open, says how many recorded reports
-wait, and follows the usual re-alert schedule; the first failure and the recovery are journaled, not
-every cycle, and the alert resolves at the first cycle in which the check works again. Recording happens
+*If the check itself fails.* The per-cycle check never stops the cycle. A failure while building,
+refreshing or resolving one lot's alert is contained to that lot: every other lot's alert opens,
+refreshes and resolves as usual in the same cycle, and the failing lot's alert is neither opened nor
+resolved while it fails. While anything fails, one alert `EXIT_REPORT_CHECK_FAILED` (key
+`EXIT_REPORT_CHECK:FAILED`) is open, names the failing lots (or says the check fails as a whole), says
+how many of their recorded reports wait, and follows the usual re-alert schedule; the first failure and
+the recovery are journaled, not every cycle, and the alert resolves at the first cycle in which the
+check works again, when the waiting lot's alert opens once. Recording happens
 while the post is handled, before its signal is stored: a fault that repeats on one post holds back the
 later posts, as any pipeline fault does (`PIPELINE_FAILURE`). The stored reports keep one id per report
 (about 14 bytes) while the lot is held and are dropped when it is flat; there is no cap, because a cap
