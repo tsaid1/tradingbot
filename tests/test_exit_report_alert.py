@@ -991,14 +991,15 @@ def test_r5_g1_a_whole_failure_keeps_the_failing_lots_alerts_open(tmp_path, monk
         assert list(_failing(run)) == [f"EXIT_REPORT_CHECK:FAILED:{LOT2}"]     # lot 2 still fails
         assert _check_rows(run) == [("EXIT_REPORT_CHECK_FAILED", {"error": "RuntimeError", "idea_id": LOT2}),
                                     ("EXIT_REPORT_CHECK_FAILED", {"error": "OSError", "scope": "WHOLE"}),
-                                    ("EXIT_REPORT_CHECK_RECOVERED", {})]
+                                    ("EXIT_REPORT_CHECK_RECOVERED", {"scope": "WHOLE"})]
     finally:
         run.close()
 
 
 def test_r5_g6_a_failing_resolution_step_is_named_as_such(tmp_path):
-    """G6: a failure of the shared resolution step is not a failure "as a whole": every held lot was
-    handled; the alert of the lot that went flat stays open until resolving works again."""
+    """G6 and round-6 S2: a failure of the shared resolution step has its own alert, not "as a whole":
+    every held lot was handled. The step resolves first and stores the shortened reports after, so
+    while it fails the flat lot's recorded reports are kept (as the text says) and its alert stays open."""
     run = _two_lots_reported(tmp_path)
     try:
         real, box = run.store.resolve_alerts, {"on": True}
@@ -1012,16 +1013,80 @@ def test_r5_g6_a_failing_resolution_step_is_named_as_such(tmp_path):
             c.execute("UPDATE exec_positions SET quantity=0, status='CLOSED' WHERE idea_id=?", (LOT2,))
         run.run_until(400)
         failing = _failing(run)
-        assert list(failing) == ["EXIT_REPORT_CHECK:FAILED"]
-        assert "fails in its shared resolution step" in failing["EXIT_REPORT_CHECK:FAILED"]
-        assert "as a whole" not in failing["EXIT_REPORT_CHECK:FAILED"]
+        assert list(failing) == ["EXIT_REPORT_CHECK:RESOLVING"]
+        text = failing["EXIT_REPORT_CHECK:RESOLVING"]
+        assert "fails in its shared resolution step" in text and "as a whole" not in text
+        assert "the recorded reports are kept" in text
+        assert sorted(run.store.get("exit_reports_of_held_lots")) == [HELD, LOT2]      # kept, as it says
         assert sorted(_exit_alerts(run)) == [(KEY, True, 1), (f"EXIT_REPORTED_HELD:{LOT2}", True, 1)]
         box["on"] = False
         run.run_until(410)
         assert sorted(_exit_alerts(run)) == [(KEY, True, 1), (f"EXIT_REPORTED_HELD:{LOT2}", False, 1)]
+        assert sorted(run.store.get("exit_reports_of_held_lots")) == [HELD]            # dropped once it works
         assert _failing(run) == {}
         assert _check_rows(run) == [("EXIT_REPORT_CHECK_FAILED", {"error": "RuntimeError", "scope": "RESOLVING"}),
-                                    ("EXIT_REPORT_CHECK_RECOVERED", {})]
+                                    ("EXIT_REPORT_CHECK_RECOVERED", {"scope": "RESOLVING"})]
+    finally:
+        run.close()
+
+
+def test_r6_s2_a_failing_write_after_resolving_keeps_the_reports_and_says_so(tmp_path):
+    """Round-6 S2, the other half of the step: resolving works, storing the shortened reports fails.
+    The flat lot's alert is resolved and its recorded reports are kept until the write works."""
+    run = _two_lots_reported(tmp_path)
+    try:
+        real, box = run.store.put, {"on": True}
+
+        def put(key, value, at, **k):
+            if box["on"] and key == "exit_reports_of_held_lots":
+                raise RuntimeError("invented: the write fails")
+            return real(key, value, at, **k)
+        run.store.put = put
+        with run.service.coordinator.store.tx() as c:              # lot 2 goes flat
+            c.execute("UPDATE exec_positions SET quantity=0, status='CLOSED' WHERE idea_id=?", (LOT2,))
+        run.run_until(400)
+        failing = _failing(run)
+        assert list(failing) == ["EXIT_REPORT_CHECK:RESOLVING"]
+        assert "the recorded reports are kept" in failing["EXIT_REPORT_CHECK:RESOLVING"]
+        assert sorted(run.store.get("exit_reports_of_held_lots")) == [HELD, LOT2]
+        assert sorted(_exit_alerts(run)) == [(KEY, True, 1), (f"EXIT_REPORTED_HELD:{LOT2}", False, 1)]
+        box["on"] = False
+        run.run_until(410)
+        assert sorted(run.store.get("exit_reports_of_held_lots")) == [HELD] and _failing(run) == {}
+    finally:
+        run.close()
+
+
+def test_r6_n2_a_whole_failure_after_a_resolving_failure_is_told_and_journaled(tmp_path):
+    """Round-6 N2: the check failing as a whole and its resolution step failing are two alerts, so a
+    change from one to the other is notified and journaled, and each recovery names its scope."""
+    run = _two_lots_reported(tmp_path)
+    try:
+        real_resolve, real_check, box = run.store.resolve_alerts, run.service._check_exit_reports, {"on": "R"}
+
+        def resolve(at, *, keep, prefix):
+            if box["on"] == "R" and prefix == "EXIT_REPORTED_HELD:":
+                raise RuntimeError("invented: resolving fails")
+            return real_resolve(at, keep=keep, prefix=prefix)
+
+        def check(now):
+            if box["on"] == "W":
+                raise OSError("invented: the ledger cannot be read")
+            return real_check(now)
+        run.store.resolve_alerts, run.service._check_exit_reports = resolve, check
+        mark = len(run.notifier.sent)
+        run.run_until(300)
+        box["on"] = "W"
+        run.run_until(320)
+        assert sorted(_failing(run)) == ["EXIT_REPORT_CHECK:FAILED", "EXIT_REPORT_CHECK:RESOLVING"]
+        assert len(_check_sent(run, mark)) == 2
+        box["on"] = None
+        run.run_until(330)
+        assert _failing(run) == {}
+        assert _check_rows(run) == [("EXIT_REPORT_CHECK_FAILED", {"error": "RuntimeError", "scope": "RESOLVING"}),
+                                    ("EXIT_REPORT_CHECK_FAILED", {"error": "OSError", "scope": "WHOLE"}),
+                                    ("EXIT_REPORT_CHECK_RECOVERED", {"scope": "WHOLE"}),
+                                    ("EXIT_REPORT_CHECK_RECOVERED", {"scope": "RESOLVING"})]
     finally:
         run.close()
 
@@ -1060,6 +1125,7 @@ def test_r5_unit_failure_texts():
     assert "(OSError)" in whole and "fails as a whole; 8 recorded report(s) wait" in whole
     resolving = exit_report_check_text("RESOLVING", None, RuntimeError(), waiting)
     assert "fails in its shared resolution step" in resolving and "as a whole" not in resolving
+    assert "the recorded reports are kept and its EXIT_REPORTED_POSITION_STILL_HELD alert may stay open" in resolving
     assert all("Orders and protection are not affected" in t for t in (lot, whole, resolving))
 
 
@@ -1184,3 +1250,157 @@ def test_r5_g1_a_failure_alert_that_cannot_be_raised_never_holds_back_another(tm
         monkeypatch.setattr(svcmod, "exit_report_detail", real)
     finally:
         run.close()
+
+
+# ----------------------------------------------------------------------------- review round 6
+
+JUNE_OPEN = "We are now long $QOIL Jun 2026 at 70.17. Stop 68.93. Target 74.07."
+IDEA_NOTE = "1 of them referred to another idea of the publisher (9002:a1)"
+SHARED_NOTE = "1 of them were also recorded for another lot the bot holds on this asset and side"
+
+
+@pytest.mark.parametrize("report", [
+    "We were stopped out of our $QOIL long at 68.93.",            # a stop-triggered report, no month
+    "Yesterday we closed our $QOIL long at 70.53.",               # a recap, no month
+    "We were stopped out of our $QOIL Jun 2026 long at 68.93.",   # naming the other idea's month
+])
+def test_r6_s1_a_report_of_another_publisher_idea_is_worded_as_uncertain(report):
+    """S1: the report closed the publisher's June idea (the bot never took it); the July lot of the
+    stated-closed idea still gets its alert, but the text never says the report was of this idea."""
+    on = run_sequence([{"text": QOIL_CLOSE, "halt": True}, JUNE_OPEN, report], follow=True, context="long_qoil",
+                      alerts=True)
+    assert on[3]["reading"] == ["RETROSPECTIVE/CLOSE P:9002:a1"]
+    assert _statuses(on[3]) == [("CLOSE", "RECONCILE")] and on[3]["orders"] == []
+    assert on[3]["open_orders"] == on[2]["open_orders"] and on[3]["stop_changes"] == []
+    assert any(e.startswith("9002:a1 LONG closed") for e in on[3]["publisher"])
+    assert _open(on[3]) == [f"{KEY} {KIND} n=1"] and len(on[3]["report_events"]) == 1
+    [message] = on[3]["notified_text"]
+    for text in (message, on[3]["alert_details"][KEY]):
+        assert "an exit that may concern this idea" in text and "an exit of this idea" not in text
+        assert IDEA_NOTE in text
+
+
+def test_r6_s1_a_report_of_the_lots_own_open_idea_stays_plain():
+    """The clause referred to the lot's own idea (a stop-triggered report of an open idea the bot holds):
+    that is this idea, and the text says so."""
+    on = run_sequence([STOPPED, {"text": "$TLT: Market note only.", "market": "86.50"}], follow=True, alerts=True)
+    assert on[1]["reading"] == [f"RETROSPECTIVE/CLOSE P:{HELD}"]
+    detail = on[1]["alert_details"][KEY]
+    assert "the publisher reported an exit of this idea" in detail and "may concern" not in detail
+
+
+def test_r6_s1_stock_a_report_of_the_reopened_idea_is_worded_as_uncertain():
+    """For a stock too (the choice of round 6): the report closed the publisher's reopened idea, which is
+    not this lot's idea, although a current exit of it acts on this lot (the reopening rule)."""
+    on = run_sequence([HALTED_CLOSE, REOPEN, ANNOUNCED], follow=True, alerts=True)
+    assert on[3]["reading"] == ["RETROSPECTIVE/CLOSE P:9002:a1"] and on[3]["orders"] == []
+    detail = on[3]["alert_details"][KEY]
+    assert "an exit that may concern this idea" in detail and IDEA_NOTE in detail
+    assert "acts on this lot through the gateway's usual checks" in detail
+
+
+def test_r6_s1_stock_one_clause_recorded_for_two_lots_is_uncertain_for_each(tmp_path):
+    run = _two_lots_reported(tmp_path)
+    try:
+        details = {a["key"]: a["detail"] for a in run.store.alerts(open_only=True)
+                   if a["key"].startswith("EXIT_REPORTED_HELD:")}
+        assert sorted(details) == [KEY, f"EXIT_REPORTED_HELD:{LOT2}"]
+        for detail in details.values():
+            assert "an exit that may concern this idea" in detail and SHARED_NOTE in detail
+    finally:
+        run.close()
+
+
+def _two_month_lots(tmp_path, report):
+    """The July lot (the opener) and a June lot, both of ideas the publisher stated closed. The mock
+    cannot fill the June opening (its roll window), so the June lot is a copy of the July ledger row on
+    the June contract, written before the report; the broker does not hold it (its reconciliation,
+    roll and protection alerts are expected and not looked at)."""
+    from confirmed_position_harness import OFFSET, RecordingNotifier, SequenceRun
+
+    from tradingbot.runtime import mock_multi_asset as mma
+    jun = next(c for c in mma.CONTRACTS if c.symbol == "QOF" and (c.expiry or "").startswith("202606"))
+    texts = [OPENERS["long_qoil"], QOIL_CLOSE, JUNE_OPEN, QOIL_CLOSE, report]
+    run = SequenceRun(tmp_path, texts, follow=True, qoil=True, notifier=RecordingNotifier())
+    orders = None
+    for i in range(len(texts)):
+        if i == 4:
+            with run.service.coordinator.store.tx() as c:
+                cols = [r[1] for r in c.execute("PRAGMA table_info(exec_positions)")]
+                row = dict(zip(cols, c.execute("SELECT * FROM exec_positions WHERE idea_id=?", (HELD,)).fetchone(),
+                               strict=True))
+                row.update(idea_id=LOT2, contract=jun.model_dump_json(), stop_ref=None, target_ref=None,
+                           contract_key=(row["contract_key"] or "").replace("20260708", jun.expiry))
+                c.execute(f"INSERT INTO exec_positions ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                          [row[k] for k in cols])
+            orders = sorted(o.broker_order_id for o in run.broker.all_orders())
+        if i in (1, 3):
+            run.config.paths.halt_file.write_text("invented halt\n", encoding="utf-8")
+        run.run_until(OFFSET * i + OFFSET / 2)
+        if i in (1, 3):
+            run.config.paths.halt_file.unlink()
+    assert sorted(o.broker_order_id for o in run.broker.all_orders()) == orders      # no order from the report
+    return run
+
+
+@pytest.mark.parametrize("report, plain", [
+    ("$QOIL: We closed our long at 71.39.", set()),                   # names neither lot: uncertain for both
+    ("$QOIL: We closed our Jul 2026 long at 71.39.", {HELD}),         # names the July lot's month only
+])
+def test_r6_s1_one_clause_recorded_for_lots_in_two_months(tmp_path, report, plain):
+    """S1, the reviewer's second variant: one report recorded for stated-closed lots held in two months."""
+    run = _two_month_lots(tmp_path, report)
+    try:
+        assert sorted(e["detail"]["idea_id"] for e in run.store.events() if e["event"] == "EXIT_REPORT_RECORDED") \
+            == [HELD, LOT2]
+        details = {a["key"][len("EXIT_REPORTED_HELD:"):]: a["detail"] for a in run.store.alerts(open_only=True)
+                   if a["key"].startswith("EXIT_REPORTED_HELD:")}
+        assert sorted(details) == [HELD, LOT2]
+        for idea_id, detail in details.items():
+            assert ("an exit of this idea" in detail) is (idea_id in plain)
+            assert ("an exit that may concern this idea" in detail) is (idea_id not in plain)
+        if not plain:
+            assert all(SHARED_NOTE in d for d in details.values())
+        else:
+            assert "1 of them name only contract months other than this lot's" in details[LOT2]
+            assert "of them" not in details[HELD]
+    finally:
+        run.close()
+
+
+def test_r6_s1_unit_reasons_and_their_order():
+    from tradingbot.runtime.service import exit_report_detail
+    record = {"reports": ["9003:1:a1", "9004:1:a1", "9005:1:a1", "9006:1:a1", "9007:1:a1"],
+              "unmatched": ["9003:1:a1", "9004:1:a1", "9005:1:a1", "9006:1:a1"],
+              "idea": {"9003:1:a1": "9002:a1"}, "other": ["9004:1:a1"], "shared": ["9005:1:a1"]}
+    text = exit_report_detail(_lot(contract=JUL), record, ("REACHES", None))
+    assert "reported an exit of this idea, whose close it had stated, 5 time(s)" in text      # one is certain
+    assert (f"; {IDEA_NOTE}; 1 of them name only contract months other than this lot's; "
+            f"{UNMATCHED_NOTE.format(n=1)}; {SHARED_NOTE}; no order was sent") in text
+    record["unmatched"].append("9007:1:a1")
+    record["shared"].append("9007:1:a1")
+    text = exit_report_detail(_lot(contract=JUL), record, ("REACHES", None))
+    assert "reported an exit that may concern this idea" in text and "2 of them were also recorded" in text
+
+
+@pytest.mark.parametrize("clause, expected", [
+    # Run C of round 6
+    ("$QOIL: We closed our 20260819 long at 71.27.", "UNMATCHED"),            # a compact date
+    ("$QOIL: We closed our Dec-26 long at 71.27.", "UNMATCHED"),
+    ("$QOIL: We closed our 08/26 long at 71.27.", "UNMATCHED"),               # a month and a two-digit year
+    ("$QOIL: We closed our 07/26 long at 71.27.", "UNMATCHED"),               # never OTHER for the lot's own
+    ("$QOIL: We closed our Jul 2026 and 20260819 longs at 71.27.", "UNMATCHED"),
+    ("$QOIL: We closed our long on Jul 4 2026 at 71.27.", "UNMATCHED"),
+    # seen in the round-4 probe p16, pinned now (N6)
+    ("$QOIL: We closed our Aug 2026/Sep 2026 spread at 71.27.", "OTHER"),
+    ("$QOIL: We closed our QOFQ6/QOFU6 spread at 71.27.", "OTHER"),
+    ("$QOIL: We closed our Aug/Sep spread at 71.27.", "UNMATCHED"),
+    ("$QOIL: We closed our Jul 2026/Aug 2026 spread at 71.27.", "UNMATCHED"),
+    ("$QOIL: We closed our 07/2026 and 08/2026 longs at 71.27.", "UNMATCHED"),
+    # not months: a half, a price in 32nds
+    ("$QOIL: We closed 1/2 of our long at 71.27.", "NONE"),
+    ("$QOIL: We closed our long at 71 3/32.", "NONE"),
+])
+def test_r6_month_forms(clause, expected):
+    from tradingbot.runtime.service import _report_month
+    assert _report_month(clause, JUL) == expected
