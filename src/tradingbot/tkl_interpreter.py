@@ -169,16 +169,17 @@ SERIES_ALT = "|".join(re.escape(name) for name, _ in SERIES)
 TICKER_RE = re.compile(r"\$([A-Z]{1,5})\b")
 BARE_ETF_RE = re.compile(r"(?<![\w$])(" + "|".join(sorted(KNOWN_ETFS)) + r")(?!\w)")
 ASSET_TOKEN = rf"(?:\$?(?-i:[A-Z]{{1,5}})\b|{SERIES_ALT})"
-# A dollar sign before a one-word series name of six letters or more ("$NATGAS", "$natgas", "$Silver")
-# names that series, exactly as the bare name does. TICKER_RE reads at most five capitals (a US ticker
-# has at most five letters), so every shorter dollar-sign token ("$GOLD", "$DOW", "$OIL", "$SPX") keeps
-# its reading as a ticker that may name a company or fund. The name must be the whole token: no word
-# character or dollar sign before the dollar sign, no word character after the name ("$NATGASX",
-# "$NATGAS2" and "x$NATGAS" name nothing). Only the market reading uses it (_series_named): the price
-# guard in _prices and the verb phrases (ASSET_TOKEN) are unchanged, so numbers and verbs read as before.
-CASHTAG_SERIES_MIN = 6
+# A dollar sign before "natgas", in any case ("$NATGAS", "$natgas", "$NatGas"), names natural gas exactly
+# as the bare name does. Natural gas only, the defect the owner queued: the eligible names are this
+# explicit list, never derived from SERIES, so a series added later is not enabled by it, and every other
+# series after a dollar sign ("$SILVER", "$BITCOIN", "$NASDAQ", ...) keeps main's reading (no market).
+# Every eligible name is longer than the five capitals TICKER_RE reads, so no dollar-sign ticker changes.
+# The name must be the whole token: no word character or dollar sign before the dollar sign, no word
+# character after the name ("$NATGASX", "$NATGAS2" and "x$NATGAS" name nothing). Only the market reading
+# uses it (_series_named): the price guard in _prices and the verb phrases (ASSET_TOKEN) are unchanged.
+CASHTAG_SERIES_NAMES = frozenset({"natgas"})
 CASHTAG_SERIES_RES = [re.compile(r"(?<![\w$])\$" + re.escape(name) + r"(?!\w)", re.IGNORECASE)
-                      if name.isalpha() and len(name) >= CASHTAG_SERIES_MIN else None for name, _ in SERIES]
+                      if name in CASHTAG_SERIES_NAMES else None for name, _ in SERIES]
 
 FRACTIONS: list[tuple[re.Pattern[str], str]] = [
     (_r(r"\b(?:one[- ]|a )?half\b"), "0.5"),
@@ -1212,7 +1213,7 @@ def _named_assets(text: str) -> tuple[str, ...]:
 
 def _series_named(text: str) -> list[str]:
     """The source series a clause names, each code once and in SERIES order: by a bare name (SERIES_RES)
-    or by a dollar sign before a one-word name of six letters or more (CASHTAG_SERIES_RES)."""
+    or by a dollar sign before an eligible name (CASHTAG_SERIES_NAMES, CASHTAG_SERIES_RES)."""
     codes: list[str] = []
     for (rx, code), cashtag in zip(SERIES_RES, CASHTAG_SERIES_RES):
         if code not in codes and (rx.search(text) is not None
