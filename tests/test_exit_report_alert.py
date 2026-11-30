@@ -181,8 +181,15 @@ def test_owner_i_report_with_a_valid_quote_sends_zero_orders_and_leaves_stop_and
 def test_owner_i_the_alert_text_carries_identifiers_codes_and_numbers_only():
     on = run_sequence([HALTED_CLOSE, ANNOUNCED], follow=True, alerts=True)
     [event] = on[-1]["report_events"]
-    assert event == {"idea_id": HELD, "source_id": "9002", "revision": 1, "action_id": "a1",
-                     "quantity": 2, "stop_confirmed": True, "repeat": False}
+    assert event == {"idea_id": HELD, "source_id": "9002", "revision": 1, "action_id": "a1", "quantity": 2}
+    [message] = on[-1]["notified_text"]
+    ref = next(o.split()[0] for o in on[-1]["open_orders"] if " STP " in o)
+    assert message.startswith(f"idea {HELD} TLT STK:TLT:")
+    assert (f"1 time(s) (first: source 9002 r1 a1); no order was sent for any report. The ledger holds 2 "
+            f"now; confirmed stop working: {ref} at 86.00. A current close, reduction or stop change of the "
+            "publisher on TLT LONG acts on this lot through the gateway's usual checks; otherwise decide on it at "
+            "the broker by hand") in message
+    assert "$" not in message and "closed our" not in message            # no post text
 
 
 def test_owner_ii_repeated_reports_notify_once_resolve_when_flat_and_raise_again():
@@ -193,7 +200,7 @@ def test_owner_ii_repeated_reports_notify_once_resolve_when_flat_and_raise_again
     reports = on[2:2 + k]
     assert sum(_kinds(s) for s in reports) == 1                     # one notification for k reports
     assert all(_open(s) == [f"{KEY} {KIND} n=1"] for s in reports)
-    assert [e["repeat"] for e in reports[-1]["report_events"]] == [False, True, True]   # a row per report
+    assert [e["source_id"] for e in reports[-1]["report_events"]] == ["9002", "9003", "9004"]   # a row per report
     assert all(s["orders"] == [] for s in reports)
     closed = on[2 + k]
     assert closed["orders"] == ["SELL 2 LMT @87.62 RO"] and closed["position"] == []
@@ -225,8 +232,9 @@ def test_owner_ii_no_re_alert_while_open_by_cycle_or_by_a_later_report(tmp_path)
         alerts = [a for a in run.store.alerts(open_only=True) if a["key"].startswith(EXIT_REPORT_ALERT_PREFIX)]
         assert [(a["key"], a["notified"]) for a in alerts] == [(KEY, 1)]
         assert [k for k, _, _ in run.notifier.sent].count(KIND) == 1
-        rows = [e["detail"]["repeat"] for e in run.store.events() if e["event"] == KIND]
-        assert rows == [False, True, True]
+        rows = [e["detail"]["source_id"] for e in run.store.events() if e["event"] == "EXIT_REPORT_RECORDED"]
+        assert rows == ["9002", "9003", "9004"]                    # one row per report, none per cycle
+        assert "3 time(s)" in alerts[0]["detail"]
     finally:
         run.close()
 
@@ -334,3 +342,295 @@ def test_an_addition_after_a_report_is_still_never_routed_to_the_lot():
 def test_switch_off_no_alert_and_no_journal_row(follow):
     on = run_sequence([HALTED_CLOSE, ANNOUNCED, STOPPED, RECAP], follow=follow, alerts=True)
     assert all(_open(s) == [] and s["report_events"] == [] for s in on)
+
+
+# ----------------------------------------------------------------------------- review round 2
+
+def _drive(tmp_path, texts, *, halts=(1,), hooks=None, follow=True, notifier=None):
+    """Run the opener plus ``texts`` (post i at offset 60*i) on a fresh service; ``hooks[i](run)``
+    runs just before post i is processed. Returns the open run (the caller closes it)."""
+    from confirmed_position_harness import OFFSET, RecordingNotifier, SequenceRun
+    run = SequenceRun(tmp_path, [OPENERS["long"], *texts], follow=follow, notifier=notifier or RecordingNotifier())
+    for i in range(len(texts) + 1):
+        if hooks and i in hooks:
+            hooks[i](run)
+        if i in halts:
+            run.config.paths.halt_file.write_text("invented halt\n", encoding="utf-8")
+        run.run_until(OFFSET * i + OFFSET / 2)
+        if i in halts:
+            run.config.paths.halt_file.unlink()
+    return run
+
+
+def _rows(run):
+    return [e["detail"] for e in run.store.events() if e["event"] == "EXIT_REPORT_RECORDED"]
+
+
+def _exit_alerts(run):
+    return [(a["key"], a["resolved_at"] is None, a["notified"]) for a in run.store.alerts()
+            if a["key"].startswith("EXIT_REPORTED_HELD:")]
+
+
+def _sent(run):
+    return [k for k, _, _ in run.notifier.sent].count(KIND)
+
+
+def _once(target, name):
+    """Replace ``target.name`` by a wrapper that raises on its first call only."""
+    real, state = getattr(target, name), {"n": 0}
+
+    def wrapper(*a, **k):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise RuntimeError("invented one-shot failure")
+        return real(*a, **k)
+    setattr(target, name, wrapper)
+
+
+def _once_after(target, name):
+    """The first call goes through, then raises (a failure right after it took effect)."""
+    real, state = getattr(target, name), {"n": 0}
+
+    def wrapper(*a, **k):
+        out = real(*a, **k)
+        state["n"] += 1
+        if state["n"] == 1:
+            raise RuntimeError("invented failure after the call")
+        return out
+    setattr(target, name, wrapper)
+
+
+@pytest.mark.parametrize("where", ["reading_the_lots", "after_the_signal_was_stored", "opening_the_alert"])
+def test_f1_a_one_shot_failure_never_loses_the_alert(tmp_path, where):
+    def inject(run):
+        if where == "reading_the_lots":
+            _once(run.service.interpreter, "reported_held_lots")
+        elif where == "after_the_signal_was_stored":
+            _once_after(run.service.store, "record_signal")
+        else:
+            _once(run.service.alerter, "raise_")
+    run = _drive(tmp_path, [CLOSE, ANNOUNCED], hooks={2: inject})
+    try:
+        failed = [e for e in run.store.events()
+                  if e["event"] in ("POST_PROCESSING_FAILED", "EXIT_REPORT_CHECK_FAILED")]
+        assert failed                                              # the failure did happen
+        run.run_until(600)
+        assert [r["source_id"] for r in _rows(run)] == ["9002"]    # one row, never a second
+        assert _exit_alerts(run) == [(KEY, True, 1)] and _sent(run) == 1
+        assert [p.quantity for p in run.service.coordinator.ledger()] == [2]
+    finally:
+        run.close()
+
+
+def test_f1_a_crash_after_the_signal_then_a_restart_still_alerts_once(tmp_path):
+    run = _drive(tmp_path, [CLOSE, ANNOUNCED], hooks={2: lambda r: _once_after(r.service.store, "record_signal")})
+    try:
+        assert _exit_alerts(run) == [(KEY, True, 1)]
+        # a crash at the same point, before any cycle could open the alert: a new service on the files
+        run.store.resolve_alerts(run.clock.now(), keep=set(), prefix="EXIT_REPORTED_HELD:")
+        with run.store.tx() as c:
+            c.execute("DELETE FROM alerts WHERE key LIKE 'EXIT_REPORTED_HELD:%'")
+        run.restart()
+        run.run_until(700)
+        assert _exit_alerts(run) == [(KEY, True, 1)] and len(_rows(run)) == 1
+    finally:
+        run.close()
+
+
+def test_f1_s1_a_duplicate_delivery_writes_no_row_and_notifies_nothing(tmp_path):
+    run = _drive(tmp_path, [CLOSE, ANNOUNCED])
+    try:
+        before = (_rows(run), _exit_alerts(run), list(run.notifier.sent))
+        run.service._handle(run.posts[2])                         # the same post handled again
+        run.run_until(300)
+        assert (_rows(run), _exit_alerts(run), list(run.notifier.sent)) == before
+    finally:
+        run.close()
+
+
+def test_f2_the_alert_text_follows_the_ledger_and_its_refresh_never_notifies(tmp_path):
+    run = _drive(tmp_path, [CLOSE, ANNOUNCED, RAISE, "$TLT: Selling half here."])
+    try:
+        [alert] = [a for a in run.store.alerts(open_only=True) if a["key"] == KEY]
+        [lot] = run.service.coordinator.ledger()
+        assert lot.quantity == 1 and lot.stop_price == "87.00"
+        assert f"The ledger holds 1 now; confirmed stop working: {lot.stop_ref} at 87.00." in alert["detail"]
+        assert "holds 2" not in alert["detail"] and "86.00" not in alert["detail"]
+        assert alert["notified"] == 1 and _sent(run) == 1
+    finally:
+        run.close()
+
+
+def test_f3_text_with_two_lots_says_their_exits_are_held():
+    posts = [HALTED_CLOSE, REOPEN, HALTED_CLOSE, {"text": ANNOUNCED, "restart": True, "follow": True}, CLOSE]
+    run = run_sequence(posts, follow=None, alerts=True)
+    assert _reasons(run[5]) == [["SOURCE_AMBIGUITIES", MULTI]]
+    for detail in run[5]["alert_details"].values():
+        assert "2 lots of stated-closed ideas are held on TLT LONG" in detail and MULTI in detail
+        assert "acts on this lot" not in detail
+
+
+def test_f3_text_when_the_publisher_opens_another_month_says_it_refers_to_that_idea():
+    posts = [{"text": QOIL_CLOSE, "halt": True}, "$QOIL: We closed our long at 71.37.",
+             "We are now long $QOIL Jun 2026 at 70.12. Stop 68.90. Target 74.00.", QOIL_CLOSE]
+    on = run_sequence(posts, follow=True, context="long_qoil", alerts=True)
+    assert "acts on this lot" in on[2]["alert_details"][KEY]
+    detail = on[3]["alert_details"][KEY]
+    assert "The publisher's book has its own open idea 9003:a1 on QOF LONG" in detail
+    assert "acts on this lot" not in detail
+    assert on[4]["orders"] == [] and _open(on[4])                 # the close went to the June idea
+
+
+def test_f3_text_after_a_rollback_says_nothing_acts_on_the_lot_and_still_resolves():
+    posts = [HALTED_CLOSE, ANNOUNCED, {"text": "$TLT: Rough session for bonds.", "restart": True, "follow": False},
+             {"text": "$TLT: Rough session for bonds.", "market": "85.50"}]
+    run = run_sequence(posts, follow=True, alerts=True)
+    detail = run[3]["alert_details"][KEY]
+    assert ("The switch follow_confirmed_positions is off: the publisher's exits and stop changes do not act "
+            "on this lot") in detail
+    assert _kinds(run[3]) == 0                                     # refreshed, not notified
+    assert run[4]["position"] == [] and _open(run[4]) == []       # the stop filled: resolved with the switch off
+
+
+def test_f3_switch_off_never_opens_one(tmp_path):
+    run = _drive(tmp_path, [CLOSE, ANNOUNCED], follow=False)
+    try:
+        assert _exit_alerts(run) == [] and _rows(run) == [] and run.store.get("exit_reports_of_held_lots") is None
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize("report, alerted", [
+    ("$QOIL: We closed our Jun 2026 long at 71.37.", False),   # another month: not this lot
+    ("$QOIL: We closed our Aug 2026 long at 71.37.", False),
+    ("$QOIL: We closed our Jul 2026 long at 71.37.", True),    # the lot's own month
+    ("$QOIL: We closed our long at 71.37.", True),             # no month named
+])
+def test_f4_a_report_naming_another_month_is_not_pinned_on_the_lot(report, alerted):
+    on = run_sequence([{"text": QOIL_CLOSE, "halt": True}, report], follow=True, context="long_qoil", alerts=True)
+    assert on[2]["orders"] == [] and _statuses(on[2]) == [("CLOSE", "RECONCILE")]
+    assert bool(_open(on[2])) is alerted and bool(on[2]["report_events"]) is alerted
+
+
+def test_f4_names_another_month_unit():
+    from tradingbot.runtime.service import _names_another_month
+    jul = '{"symbol": "QOF", "asset_class": "FUTURE", "sec_type": "FUT", "expiry": "20260708"}'
+    assert _names_another_month("$QOIL: We closed our Jun 2026 long at 71.37.", jul) is True
+    assert _names_another_month("$QOIL: We closed our Jul 2026 long at 71.37.", jul) is False
+    assert _names_another_month("$QOIL: We closed our long at 71.37.", jul) is False
+    assert _names_another_month("$QOIL: We closed our Jul 2026 long at 71.37.", None) is True   # unknown month
+
+
+@pytest.mark.parametrize("text", ["$TLT: We have raised our stop to $87.15.", "We bought $TLT at $88.15."])
+def test_f5_r6_a_past_tense_statement_that_is_not_an_exit_is_not_a_report(text):
+    interp, _ = _interp(_context(), LONG2)
+    post = _sp(text, 10)
+    out = interp.interpret(post)
+    assert out.classifications[0].message_class == MessageClass.RETROSPECTIVE
+    assert out.classifications[0].underlying not in (Action.CLOSE, Action.REDUCE)
+    assert interp.reported_held_lots(post, out, LONG2) == []
+
+
+def test_f5_r8_an_opposite_side_report_names_no_lot():
+    interp, _ = _interp(_context(), LONG2)
+    post = _sp("$TLT: Most of the short was covered at $84.20.", 10)
+    out = interp.interpret(post)
+    assert out.classifications[0].side == PositionSide.SHORT
+    assert interp.reported_held_lots(post, out, LONG2) == []
+
+
+def test_f5_r2_the_ai_backend_reading_is_never_a_report():
+    interp, _ = _interp(_context(), LONG2)
+    post = _sp(ANNOUNCED, 10)
+    out = interp.interpret(post).model_copy(update={"backend": "ai"})
+    assert interp.reported_held_lots(post, out, LONG2) == []
+
+
+def test_f5_r7_a_lot_reported_twice_in_one_post_is_named_once():
+    text = f"{ANNOUNCED} {RECAP}"
+    interp, _ = _interp(_context(), LONG2)
+    post = _sp(text, 10)
+    out = interp.interpret(post)
+    assert [c.message_class for c in out.classifications] == [MessageClass.RETROSPECTIVE] * 2
+    assert interp.reported_held_lots(post, out, LONG2) == [("a1", "o:a1")]
+    on = run_sequence([HALTED_CLOSE, text], follow=True, alerts=True)
+    assert len(on[2]["report_events"]) == 1 and "1 time(s)" in on[2]["alert_details"][KEY]
+
+
+def test_f5_s3_an_alert_no_channel_accepted_is_delivered_again_exactly_once(tmp_path):
+    from confirmed_position_harness import RecordingNotifier
+    rec, refused = RecordingNotifier(), {"n": 0}
+    real = rec.notify
+
+    def flaky(kind, title, message):
+        if kind == KIND and refused["n"] < 3:
+            refused["n"] += 1
+            return False
+        return real(kind, title, message)
+    rec.notify = flaky
+    run = _drive(tmp_path, [CLOSE, ANNOUNCED], notifier=rec)
+    try:
+        run.run_until(300)
+        assert refused["n"] == 3 and _sent(run) == 1 and _exit_alerts(run) == [(KEY, True, 1)]
+    finally:
+        run.close()
+
+
+def test_f5_s14_the_cycle_check_reads_only_its_own_alerts(tmp_path):
+    run = _drive(tmp_path, [CLOSE, ANNOUNCED])
+    try:
+        now = run.clock.now()
+        run.store.open_alert("INVENTED:other", "INVENTED_KIND", "invented other alert", now)
+        assert [a["key"] for a in run.store.open_alerts_under("EXIT_REPORTED_HELD:")] == [KEY]
+        run.run_until(300)
+        assert [m for k, t, m in run.notifier.sent if "invented other alert" in m] == []
+        assert [a["notified"] for a in run.store.alerts(open_only=True) if a["key"] == "INVENTED:other"] == [0]
+    finally:
+        run.close()
+
+
+def _lot(**kw):
+    from tradingbot.execution.store import LedgerPosition
+    from tradingbot.models import AssetClass
+    base = dict(idea_id="9000:a1", symbol="TLT", asset_class=AssetClass.ETF, position_side=PositionSide.LONG,
+                quantity=2, stop_price="86.00", stop_ref="R.STP", status="OPEN", protection="CONFIRMED",
+                updated_at=T0)
+    return LedgerPosition(**{**base, **kw})
+
+
+@pytest.mark.parametrize("kw, expected", [
+    ({}, "confirmed stop working: R.STP at 86.00"),
+    ({"protection": "UNKNOWN"}, "no confirmed stop (protection UNKNOWN)"),
+    ({"protection": "UNPROTECTED"}, "no confirmed stop (protection UNPROTECTED)"),
+    ({"protection": None}, "no confirmed stop (protection UNKNOWN)"),
+    ({"stop_ref": None}, "no confirmed stop (protection CONFIRMED)"),
+])
+def test_f5_s6_confirmed_stop_is_claimed_only_when_confirmed(kw, expected):
+    from tradingbot.runtime.service import exit_report_detail
+    text = exit_report_detail(_lot(**kw), {"reports": ["9002:1:a1"]}, ("REACHES", None))
+    assert expected in text
+    assert ("confirmed stop working" in text) is (expected.startswith("confirmed"))
+
+
+@pytest.mark.parametrize("reach, phrase", [
+    (("REACHES", None), "acts on this lot through the gateway's usual checks"),
+    (("MULTIPLE", 3), "3 lots of stated-closed ideas are held on TLT LONG"),
+    (("OTHER_IDEA", "x:a1"), "has its own open idea x:a1 on TLT LONG"),
+    (("OTHER_IDEA", 2), "has 2 open ideas on TLT LONG"),
+    (("OFF", None), "follow_confirmed_positions is off"),
+])
+def test_f3_each_state_has_its_own_sentence(reach, phrase):
+    from tradingbot.runtime.service import exit_report_detail
+    text = exit_report_detail(_lot(), {"reports": ["9002:1:a1", "9003:1:a1"]}, reach)
+    assert phrase in text and "2 time(s) (first: source 9002 r1 a1)" in text
+    assert ("acts on this lot" in text) is (reach[0] == "REACHES")
+
+
+def test_lot_reach_states():
+    interp, _ = _interp(_context(), LONG2)
+    at = T0 + timedelta(minutes=10)
+    assert interp.lot_reach("o:a1", LONG2, at) == ("REACHES", None)
+    interp, _ = _interp(_reopened_context(), LONG2)
+    assert interp.lot_reach("o:a1", LONG2, at) == ("REACHES", None)               # R4
+    assert _interp(_reopened_context(), FUT_LOT)[0].lot_reach("o:a1", FUT_LOT, at) == ("OTHER_IDEA", "x:a1")
+    assert TklInterpreter(context=_context()).lot_reach("o:a1", LONG2, at) == ("OFF", None)

@@ -24,8 +24,9 @@ same state files before the post; with ``follow`` also present, the new one runs
 
 ``alerts=True`` (opt-in, so the recorded identity fixtures keep their shape) adds per post: ``open_orders``
 (every open broker order with its ref and price), ``alerts`` (the open alerts: key, kind, times notified),
-``notified`` (the kinds notified while the post was processed) and ``report_events`` (the
-EXIT_REPORTED_POSITION_STILL_HELD journal rows written so far).
+``notified`` (the kinds notified while the post was processed), ``notified_text`` (the messages of
+EXIT_REPORTED_POSITION_STILL_HELD notified then), ``alert_details`` (the stored text of each open
+EXIT_REPORTED_HELD alert) and ``report_events`` (the EXIT_REPORT_RECORDED journal rows so far).
 """
 
 from __future__ import annotations
@@ -223,8 +224,10 @@ def _alert_view(run: SequenceRun, notifier: RecordingNotifier, before: int) -> d
                               for o in run.broker.open_orders()),
         "alerts": [f"{a['key']} {a['kind']} n={a['notified'] or 0}" for a in run.store.alerts(open_only=True)],
         "notified": [k for k, _, _ in notifier.sent[before:]],
-        "report_events": [e["detail"] for e in run.store.events()
-                          if e["event"] == "EXIT_REPORTED_POSITION_STILL_HELD"],
+        "notified_text": [m for k, _, m in notifier.sent[before:] if k == "EXIT_REPORTED_POSITION_STILL_HELD"],
+        "alert_details": {a["key"]: a["detail"] for a in run.store.alerts(open_only=True)
+                          if a["key"].startswith("EXIT_REPORTED_HELD:")},
+        "report_events": [e["detail"] for e in run.store.events() if e["event"] == "EXIT_REPORT_RECORDED"],
     }
 
 
