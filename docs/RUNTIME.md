@@ -144,24 +144,39 @@ book has its own open idea there, which it refers to; or, with the key off, noth
 changed text is stored without a notification. It resolves in the first cycle in which the ledger no
 longer holds the lot (a later close the gateway executed, the stop filled), and the record is dropped; a
 later discrepancy (another lot) opens it again and notifies. With two or more such lots, each gets its
-alert. In a month- or strike-selected family a report is kept from the lot only when every month its
-clause names is a readable contract month other than the lot's ("Aug 2026", "the Aug contract", a month
-code): it reconciles as any report does and records nothing for it. In every other case it counts for
-the lot: no month or only the lot's own month; and, with a caveat in the alert text ("name a contract
-month not matched to this lot's"), several months including the lot's own, a month with a two-digit
-number that may be a day ("Jun 30"), a full date, or a month word that is not read ("July"). A report on
-a stock or fund is never kept from its lot for naming a month. When every report of a lot carries that
-caveat, the alert does not state that the publisher reported an exit of this idea: it says the report
-"may concern this idea", followed by the caveat. The alert names the publisher's code for the asset.
+alert. In a month- or strike-selected family no report is kept from the lot for the month it names:
+every report is recorded for it, and the alert text says how sure the match is. A report that names no
+month, or only the lot's own month in a contract-month form ("Jul 2026", "the Jul contract", a month
+code, "2026-07"), counts plainly. Any other report counts with a caveat in the alert text: one that
+names only readable contract months other than the lot's ("Aug 2026", "the Aug contract", "QOFQ6") ("name
+only contract months other than this lot's"), and one whose month cannot be matched to the lot's ("name a
+contract month not matched to this lot's"): several months including the lot's own; a month with a
+two-digit number that may be a day ("Jun 30"); a day before a month and year ("30 Jun 2026"); a month
+directly after a word about when something happened ("opened in Jun 2026", "since March 2026",
+"mid-Jun 2026"; a closed, generic list, so other wording about time is read as a contract month); a full
+date; a month word that is not read ("July"); or a number shaped like a month that is not read
+("2026-08/2026-09", "202608/202609", "30/06/2026"; a number with a decimal point, such as a price, is
+never one). When the ledger records no contract month for the lot, every report that names a month
+carries a caveat saying so. A report on a lot whose family has a single contract (a stock or fund whose
+contract is recorded) is never read for a month. When every report of a lot carries a caveat, the alert
+does not state that the publisher reported an exit of this idea: it says the report "may concern this
+idea", followed by the caveat; a later report that counts plainly makes it state it (the text is
+refreshed without a new notification). The alert names the publisher's code for the asset.
 
-*If the check itself fails.* The per-cycle check never stops the cycle. A failure while building,
-refreshing or resolving one lot's alert is contained to that lot: every other lot's alert opens,
-refreshes and resolves as usual in the same cycle, and the failing lot's alert is neither opened nor
-resolved while it fails. While anything fails, one alert `EXIT_REPORT_CHECK_FAILED` (key
-`EXIT_REPORT_CHECK:FAILED`) is open, names the failing lots (or says the check fails as a whole), says
-how many of their recorded reports wait, and follows the usual re-alert schedule; the first failure and
-the recovery are journaled, not every cycle, and the alert resolves at the first cycle in which the
-check works again, when the waiting lot's alert opens once. Recording happens
+*If the check itself fails.* The per-cycle check never stops the cycle. A failure while deciding about,
+building or refreshing one lot's alert is contained to that lot: every other lot's alert opens,
+refreshes and resolves as usual in the same cycle, and the failing lot's alert is neither opened,
+refreshed nor resolved while the check fails for it (once the ledger no longer holds a lot no text is
+built for it, so its alert resolves even when its text could not be built before). Each failure has its
+own alert `EXIT_REPORT_CHECK_FAILED`, open while it lasts and re-notified on the usual `realert_seconds`
+schedule. One per failing lot (key `EXIT_REPORT_CHECK:FAILED:<idea id>`) names the lot, the error type
+and how many of its recorded reports wait, so a lot that starts failing while another already fails is
+notified at once. One more (key `EXIT_REPORT_CHECK:FAILED`) is open when the check fails as a whole (no
+lot is evaluated, and the failing lots' alerts stay open through it; it says how many reports wait in
+all) or only in its shared resolution step (resolving the alerts of lots the ledger no longer holds and
+dropping their stored reports: such an alert stays open until it works; every held lot was handled).
+Each failure is journaled when its alert opens and when it resolves, never per cycle; it resolves at the
+first cycle in which that failure is gone, when the waiting lot's alert opens once. Recording happens
 while the post is handled, before its signal is stored: a fault that repeats on one post holds back the
 later posts, as any pipeline fault does (`PIPELINE_FAILURE`). The stored reports keep one id per report
 (about 14 bytes) while the lot is held and are dropped when it is flat; there is no cap, because a cap
@@ -232,7 +247,8 @@ bot away from the publisher, who is still long).
 
 **Rollback.** An `EXIT_REPORTED_POSITION_STILL_HELD` alert left open when the key is turned off
 says so in its text and still resolves when the ledger no longer holds its lot; no new one opens. A
-rollback to a build without this alert (`8dbc3c7` or older) leaves an open alert open for good, even
+rollback to a build without this alert (`8dbc3c7` or older) leaves an open alert of either kind
+(`EXIT_REPORTED_POSITION_STILL_HELD`, `EXIT_REPORT_CHECK_FAILED`) open for good, even
 after the lot is flat, and leaves the stored reports in the runtime store (that build loads them without
 error); only a build with the alert resolves it, at its first cycle. Remove the key from the config file FIRST: a build without it (`aa7a902` or older)
 refuses an unknown key and does not start. State built with the key on loads on the older build (the
