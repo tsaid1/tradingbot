@@ -9,14 +9,15 @@ price levels far outside any real range."""
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
+from runtime_harness import MAPPING, Runtime
+from runtime_harness import post as runtime_post
 
 from tradingbot import tkl_interpreter as TI
 from tradingbot.event_models import PriceBasis, Timing
 from tradingbot.models import Action, AssetClass, MockPolicy, PositionSide
-from tradingbot.runtime.mapping import MappingPolicy
+from tradingbot.runtime.mapping import UNSUPPORTED_INSTRUMENT_MAPPING, MappingPolicy
 from tradingbot.source_events import Provenance, SourcePost
 from tradingbot.tkl_interpreter import (
     POSSIBLY_NOT_OWN_ACTION,
@@ -27,9 +28,7 @@ from tradingbot.tkl_interpreter import (
 )
 from tradingbot.validator import gate_action
 
-REPO = Path(__file__).resolve().parents[1]
-SHIPPED_MAPPING = REPO / "config" / "instrument_mapping.toml"
-T0 = datetime(2026, 11, 5, 14, 30, tzinfo=UTC)
+T0 =datetime(2026, 11, 5, 14, 30, tzinfo=UTC)
 LEVELS = "at 61.25. Stop 58.75. Target 66.50."
 NATGAS_LEVELS = [(PriceRole.ENTRY, "61.25"), (PriceRole.STOP, "58.75"), (PriceRole.TARGET, "66.50")]
 OPEN_NATGAS = "We are now long $NATGAS at 61.25. Stop 58.75."
@@ -87,9 +86,27 @@ def test_only_natural_gas_may_follow_a_dollar_sign():
 def test_the_shipped_mapping_has_no_natural_gas_entry():
     # docs/SPRINT_1_2A_TKL_INTERPRETER.md cites this test: an action the rule reads as NATGAS has no
     # mapping entry to become an order through, so it holds as any unmapped family does.
-    policy = MappingPolicy.from_toml(SHIPPED_MAPPING)
-    assert [f for f in policy.entries if f.removesuffix(".OPT") == "NATGAS"] == []
+    # TRIP-WIRE: a natural gas vehicle may be added to the mapping only after these are revisited, since
+    # each is safe today only because NATGAS cannot order: market reports read as exits that close the
+    # idea; the other-symbol clause ("$COPPER ... $NATGAS", held but recorded in the book as a natural gas
+    # idea); and the verb phrases left as commentary ("Buying $NATGAS at ...", "Cutting our $NATGAS long").
+    policy = MappingPolicy.from_toml(MAPPING)   # config/instrument_mapping.toml, the shipped file
+    # The policy keys each entry by the source asset it maps (the interpreter's code), whatever its name.
+    assert [e.source_asset for e in policy.entries.values() if e.source_asset.removesuffix(".OPT") == "NATGAS"] == []
     assert "NATGAS" not in policy.executable_assets
+
+
+@pytest.mark.parametrize("text", [OPEN_NATGAS, OPEN_BARE], ids=["dollar sign", "bare name"])
+def test_a_natural_gas_opening_through_the_runtime_is_held_as_unmapped(tmp_path, text):
+    # The runtime path with the shipped mapping (interpreter, mapping policy, gateway; simulated broker):
+    # "$NATGAS" now reaches the mapping as NATGAS and holds exactly as the bare name does on main, with
+    # the runtime's hold for an unmapped family. Nothing reaches the broker.
+    rt = Runtime(tmp_path, [runtime_post("1", 0, text)], mapping_file=MAPPING)
+    rt.step()
+    [a] = rt.actions()
+    assert (a["asset"], a["status"], a["mapping_status"], a["order_ref"]) == ("NATGAS", "HOLD", "UNSUPPORTED", None)
+    assert a["reasons"] == ["SOURCE_AMBIGUITIES", UNSUPPORTED_INSTRUMENT_MAPPING, "MAPPING_SOURCE_ASSET_NOT_MAPPED"]
+    assert rt.broker.submit_calls == 0 and rt.service.coordinator.store.intents() == []
 
 
 # ----------------------------------------------------------------------------- the eight probe posts
@@ -222,35 +239,39 @@ def test_unrelated_or_longer_symbols_name_no_market(token):
     assert held(a) == ["NOT_EXPLICITLY_AUTHORITATIVE"]
 
 
-@pytest.mark.parametrize("opening, change", [
+@pytest.mark.parametrize("opening, change, stop", [
     pytest.param("We are now long $RUSSELL at 91,250. Stop 88,750.", "Raising the stop on $RUSSELL 2000 to 89,500.",
-                 id="russell 2000"),
+                 "2000", id="russell 2000"),
     pytest.param("We are now long $NASDAQ at 912,500. Stop 887,500.", "New stop on $NASDAQ 100: 900,000.",
-                 id="nasdaq 100"),
+                 "100", id="nasdaq 100"),
 ])
-def test_an_index_name_with_its_number_after_a_dollar_sign_reads_as_on_main(opening, change):
-    # No market is read, so the index number in the name cannot become the stop of an idea.
+def test_an_index_name_with_its_number_after_a_dollar_sign_reads_as_on_main(opening, change, stop):
+    # No market is read, so the index number is never attached to an RTY or NDX idea. As on main, the
+    # unresolved stop change still carries it as its stop, and the gateway holds that change.
     it = TklInterpreter()
     first = it.ingest(post("p1", opening))
     got = it.ingest(post("p2", change, minutes=1))
     assert [c.asset for c in first.classifications + got.classifications] == [None, None]
     (c, a), = trading(got)
     assert (c.message_class, c.idea_reference, c.ambiguities) == (MessageClass.MODIFY, None, ["ASSET_UNRESOLVED"])
-    assert held(a) == ["NOT_EXPLICITLY_AUTHORITATIVE"]
+    assert a.stop_price == stop and held(a) == ["NOT_EXPLICITLY_AUTHORITATIVE"]
     assert book(it) == []
 
 
-@pytest.mark.parametrize("text", [
-    pytest.param("Buying $NATGAS at 61.25. Stop 58.75.", id="buying"),
-    pytest.param("Long $NATGAS at 61.25. Stop 58.75.", id="headline"),
-    pytest.param("Moving our $NATGAS stop to 59.50.", id="moving our stop"),
-    pytest.param("Cutting our $NATGAS long.", id="cutting our long"),
+@pytest.mark.parametrize("opening, text", [
+    pytest.param(OPEN_NATGAS, "Buying $NATGAS at 61.25. Stop 58.75.", id="buying"),
+    pytest.param(OPEN_NATGAS, "Long $NATGAS at 61.25. Stop 58.75.", id="headline"),
+    pytest.param(OPEN_NATGAS, "Moving our $NATGAS stop to 59.50.", id="moving our stop"),
+    pytest.param(OPEN_NATGAS, "Cutting our $NATGAS long.", id="cutting our long"),
+    pytest.param(OPEN_BARE, "Moving our natgas stop to 59.50.", id="moving our stop, bare name control"),
 ])
-def test_verb_phrases_that_hold_a_market_are_unchanged(text):
-    # The fix reads the market only. A verb phrase with the market inside it (ASSET_TOKEN, and the ticker
-    # slot of the stop-change verb) still accepts a ticker of one to five capitals or a bare name only, so
-    # these stay commentary as on main, even with the idea open. Widening them is a separate change.
-    _, got = after_opening(text)
+def test_verb_phrases_that_hold_a_market_are_unchanged(opening, text):
+    # The fix reads the market only. A verb phrase with the market inside it still takes what it took on
+    # main: ASSET_TOKEN ("buying X", "long X at", "cutting our X long") a ticker of one to five capitals or
+    # a bare name, and the slot of the stop-change verb ("moving our X stop") a ticker of one to five
+    # capitals only, so the bare name is commentary there too. These stay commentary, even with the idea
+    # open. Widening them is a separate change.
+    _, got = after_opening(text, opening=opening)
     assert trading(got) == []
     assert {c.asset for c in got.classifications} == {"NATGAS"}
 
@@ -312,6 +333,39 @@ def test_natural_gas_by_dollar_sign_and_another_series_by_name_are_ambiguous_as_
     tagged, _ = only_action("We are now long $NATGAS and gold at 18,250. Stop 17,750.")
     bare, _ = only_action("We are now long natgas and gold at 18,250. Stop 17,750.")
     assert (tagged.asset, tagged.ambiguities) == (bare.asset, bare.ambiguities) == ("NATGAS", ["MULTIPLE_SERIES_IN_CLAUSE"])
+
+
+@pytest.mark.parametrize("text", [
+    pytest.param("We are now long $COPPER at 912.50 as $NATGAS fades.", id="copper opening, natural gas mentioned"),
+    pytest.param("We are now long $NATGAS at 61.25 as $SILVER fades.", id="silver"),
+    pytest.param("We are now long $NATGAS and $SILVER at 18,250. Stop 17,750.", id="silver, joined by and"),
+    pytest.param("We are now long $NATGAS at 61.25 as $ABCDEF fades.", id="unrelated symbol"),
+    pytest.param("We are now long $NATGAS at 61.25 as $gold fades.", id="lower-case short word"),
+    pytest.param("We are now long $NATGAS at 61.25 as $tlt fades.", id="lower-case ticker"),
+    pytest.param("We are now long $NATGAS at 61.25 as $NATGAS2 fades.", id="longer symbol"),
+])
+def test_natural_gas_by_dollar_sign_beside_another_unread_dollar_sign_word_is_held(text):
+    # The clause may name a second market that no rule reads, so the natural gas reading carries
+    # MULTIPLE_SERIES_IN_CLAUSE and the gateway holds it. The book still records the opening, under NATGAS.
+    it = TklInterpreter()
+    got = it.ingest(post("p1", text))
+    (c, a), = trading(got)
+    assert (c.message_class, c.asset, c.ambiguities) == (MessageClass.OPEN, "NATGAS", ["MULTIPLE_SERIES_IN_CLAUSE"])
+    assert held(a) == ["SOURCE_AMBIGUITIES", "MULTIPLE_SERIES_IN_CLAUSE"]
+    assert book(it) == [("NATGAS", PositionSide.LONG, True)]
+
+
+@pytest.mark.parametrize("text, market, ambiguities", [
+    pytest.param("We are now long $NATGAS at $61.25. Stop $58.75.", "NATGAS", [], id="dollar prices are not words"),
+    pytest.param("We are now long natgas at 61.25 as $SILVER fades.", "NATGAS", [], id="bare name control, as on main"),
+    pytest.param("We are now long $NATGAS (natural gas) at 61.25 as $COPPER fades.", "NATGAS", [],
+                 id="bare name in the clause too, as on main"),
+    pytest.param("We are now long $NATGAS at 61.25 (like $UNG) as $COPPER fades.", "UNG", ["MIXED_SERIES_AND_TICKER"],
+                 id="fund in the clause, unchanged"),
+])
+def test_the_other_dollar_sign_word_rule_leaves_these_readings(text, market, ambiguities):
+    c, _ = only_action(text)
+    assert (c.asset, c.ambiguities) == (market, ambiguities)
 
 
 def test_the_markets_a_clause_names_include_natural_gas_by_dollar_sign():
@@ -506,11 +560,26 @@ def test_known_wrong_market_readings_kept_from_main(token, ticker):
 
 @pytest.mark.parametrize("text, market", [
     pytest.param("We are now long $SILVER and gold at 18,250. Stop 17,750.", "GOLD", id="silver unread beside gold"),
-    pytest.param("We are now long $NATGAS and $SILVER at 18,250. Stop 17,750.", "NATGAS",
-                 id="silver unread beside natural gas"),
+    pytest.param("We are now long natgas and $SILVER at 18,250. Stop 17,750.", "NATGAS",
+                 id="silver unread beside the bare natural gas name"),
 ])
-def test_a_dollar_sign_series_left_unread_is_invisible_beside_another_market(text, market):
-    # Known wrong reading kept from main: "$SILVER" names no market, so the clause seems to name one market
-    # only and gets no ambiguity ("natgas and $SILVER" reads the same way on main).
+def test_a_dollar_sign_series_left_unread_is_invisible_beside_a_bare_market_name(text, market):
+    # Known wrong reading kept from main: "$SILVER" names no market, so a clause whose other market is a
+    # bare name seems to name one market only and gets no ambiguity. (Beside "$NATGAS" it is held: see
+    # test_natural_gas_by_dollar_sign_beside_another_unread_dollar_sign_word_is_held.)
     c, _ = only_action(text)
     assert (c.asset, c.ambiguities) == (market, [])
+
+
+@pytest.mark.parametrize("later, stop", [
+    pytest.param("$TLT is fine. Raising the stop on $RUSSELL 2000 to 505.", "2000", id="index number becomes the stop"),
+    pytest.param("$TLT is fine. $SILVER: raising the stop to 9,125.50.", "9125.50", id="silver stop goes to the ticker"),
+])
+def test_a_market_less_stop_change_naming_an_unread_market_takes_the_carried_ticker(later, stop):
+    # Known limit kept from main (the six other names are not read): the clause names no market the
+    # interpreter reads, so it takes the market carried from the earlier clause and the stop goes to that
+    # idea. "$RUSSELL 2000" is never attached to an RTY idea, but its number becomes the ticker's stop.
+    _, got = after_opening(later, opening="We are now long $TLT at 512.50. Stop 497.50.")
+    (c, a), = trading(got)
+    assert (c.message_class, c.asset, c.idea_reference, c.ambiguities) == (MessageClass.MODIFY, "TLT", "p1:a1", [])
+    assert a.stop_price == stop

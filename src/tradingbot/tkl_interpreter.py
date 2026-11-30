@@ -180,6 +180,10 @@ ASSET_TOKEN = rf"(?:\$?(?-i:[A-Z]{{1,5}})\b|{SERIES_ALT})"
 CASHTAG_SERIES_NAMES = frozenset({"natgas"})
 CASHTAG_SERIES_RES = [re.compile(r"(?<![\w$])\$" + re.escape(name) + r"(?!\w)", re.IGNORECASE)
                       if name in CASHTAG_SERIES_NAMES else None for name, _ in SERIES]
+# A dollar sign before a word that starts with a letter (the whole run of word characters), and the
+# words of that form TICKER_RE reads (one to five capitals). Used only by _unread_dollar_word.
+_DOLLAR_WORD_RE = re.compile(r"\$([A-Za-z]\w*)")
+_TICKER_WORD_RE = re.compile(r"[A-Z]{1,5}")
 
 FRACTIONS: list[tuple[re.Pattern[str], str]] = [
     (_r(r"\b(?:one[- ]|a )?half\b"), "0.5"),
@@ -1211,15 +1215,27 @@ def _named_assets(text: str) -> tuple[str, ...]:
     return tuple(tickers + _series_named(text))
 
 
-def _series_named(text: str) -> list[str]:
+def _series_named(text: str, *, dollar_sign: bool = True) -> list[str]:
     """The source series a clause names, each code once and in SERIES order: by a bare name (SERIES_RES)
-    or by a dollar sign before an eligible name (CASHTAG_SERIES_NAMES, CASHTAG_SERIES_RES)."""
+    or, unless ``dollar_sign`` is False, by a dollar sign before an eligible name (CASHTAG_SERIES_NAMES,
+    CASHTAG_SERIES_RES)."""
     codes: list[str] = []
     for (rx, code), cashtag in zip(SERIES_RES, CASHTAG_SERIES_RES):
         if code not in codes and (rx.search(text) is not None
-                                  or (cashtag is not None and cashtag.search(text) is not None)):
+                                  or (dollar_sign and cashtag is not None and cashtag.search(text) is not None)):
             codes.append(code)
     return codes
+
+
+def _unread_dollar_word(text: str) -> bool:
+    """The clause holds a dollar sign before a word that no rule reads as a market: not a ticker of one to
+    five capitals (TICKER_RE) and not an eligible series name ("$COPPER", "$SILVER", "$ABCDEF", "$gold",
+    "$tlt"). A dollar sign before digits ("$61.25") is a price, not a word."""
+    for m in _DOLLAR_WORD_RE.finditer(text):
+        word = m.group(1)
+        if _TICKER_WORD_RE.fullmatch(word) is None and word.lower() not in CASHTAG_SERIES_NAMES:
+            return True
+    return False
 
 
 def _asset(text: str) -> tuple[str | None, str | None, str | None]:
@@ -1235,6 +1251,12 @@ def _asset(text: str) -> tuple[str | None, str | None, str | None]:
     if tickers:
         return tickers[0], tickers[0], None
     if len(series) > 1:
+        return series[0], None, "MULTIPLE_SERIES_IN_CLAUSE"
+    if series and _unread_dollar_word(text) and series[0] not in _series_named(text, dollar_sign=False):
+        # The series was read only through "$NATGAS", and the clause holds another dollar-sign word that
+        # names a market no rule reads ("long $COPPER at ... as $NATGAS fades"): it may name a second
+        # market, so the reading is ambiguous and the gateway holds it. Posts without "$NATGAS" never
+        # reach this branch (their series all come from bare names), so their reading is unchanged.
         return series[0], None, "MULTIPLE_SERIES_IN_CLAUSE"
     if series:
         return series[0], None, None
