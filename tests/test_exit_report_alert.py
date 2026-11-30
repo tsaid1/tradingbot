@@ -1111,6 +1111,9 @@ def test_r5_wording_follows_every_report_of_the_lot(reports, first_may, final_ma
     ("$QOIL: We closed our long on 29/06/2026 at 71.21.", "UNMATCHED"),
     ("$QOIL: We closed our long on 06/29/2026 at 71.21.", "UNMATCHED"),
     ("$QOIL: We closed our long on 2026-06-31 at 71.21.", "UNMATCHED"),           # no such day
+    # ... also beside the lot's own month, which alone would read OWN (round-5 mutant R19)
+    ("$QOIL: We closed our Jul 2026 long and the 2026-08/2026-09 spread at 71.27.", "UNMATCHED"),
+    ("$QOIL: We closed our Jul 2026 long on 2026/07/03 at 71.21.", "UNMATCHED"),
     # contract-month forms keep their reading
     ("$QOIL: We closed our Jul 2026 long at 71.29.", "OWN"),
     ("$QOIL: We closed our long in the Jul contract at 71.29.", "OWN"),
