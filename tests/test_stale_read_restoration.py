@@ -415,6 +415,9 @@ def test_a_genuinely_live_revived_exit_that_fills_never_reverses(tmp_path, resta
     again()
     assert held(h) == 0 and h.coord.ledger()[0].quantity == 0
     assert set(kinds(h)) <= {"PROTECTIVE_TARGET_NOT_REPLACED"}
+    [ended] = [e for e in h.coord.store.journal(out.order_ref) if e.event == EXIT_ENDED_AGAIN]
+    assert ended.detail["evidence"] == "filled" and ended.detail["state"] == "FILLED"
+    assert count(h, EXIT_REVIVED_CANCEL_REQUESTED) == 0  # its own fill ends it: no cancel
     h.coord.close()
 
 
@@ -659,10 +662,12 @@ def test_an_unconfirmed_cancel_places_nothing_and_is_asked_again_later(tmp_path,
         confirm_reads(h)
         assert count(h, EXIT_REVIVED_CANCEL_REQUESTED) == 1
         assert h.coord.intent(out.order_ref).state == IntentState.WORKING
+        assert EXIT_CANCEL_UNCONFIRMED in kinds(h)
         h.broker.fill(out.order_ref)
         h.broker.set_quote(SYMBOL, *FALLEN)
         step(h)
         assert held(h) == 0
+        assert EXIT_CANCEL_UNCONFIRMED not in kinds(h)  # resolved by the order's own fill
         h.coord.close()
         return
     h.restart()  # the attempt count and the record survive a restart
@@ -1102,3 +1107,4 @@ def test_with_settle_seconds_zero_reads_still_count_at_most_one_per_second(tmp_p
     assert len(h.coord._ended_reads[out.order_ref]) == 1
     assert count(h, EXIT_REVIVED_CANCEL_REQUESTED) == 0 and not stops(h)
     h.coord.close()
+
