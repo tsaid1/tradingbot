@@ -1153,3 +1153,31 @@ def test_r5_g5_the_caveat_says_when_the_lots_own_month_is_not_recorded():
     assert "not matched" not in unknown and "a date" not in unknown
     known = exit_report_detail(_lot(contract=JUL), record, ("REACHES", None))
     assert UNMATCHED_NOTE.format(n=1) in known and "records no contract month" not in known
+
+
+def test_r5_g1_a_failure_alert_that_cannot_be_raised_never_holds_back_another(tmp_path, monkeypatch):
+    """Mutant R9: when raising one lot's failure alert itself fails, the other lot's failure alert is
+    still opened and notified, and the cycle goes on."""
+    import tradingbot.runtime.service as svcmod
+    real = svcmod.exit_report_detail
+
+    def detail(p, *a, **k):
+        raise ValueError("invented fault for every lot")
+    run = _two_lots_reported(tmp_path)
+    try:
+        monkeypatch.setattr(svcmod, "exit_report_detail", detail)
+        raise_ = run.service.alerter.raise_
+
+        def refusing(key, *a, **k):
+            if key == f"EXIT_REPORT_CHECK:FAILED:{LOT2}":
+                raise RuntimeError("invented: this alert cannot be written")
+            return raise_(key, *a, **k)
+        run.service.alerter.raise_ = refusing
+        run.run_until(330)                                         # several cycles, none raises
+        assert list(_failing(run)) == [f"EXIT_REPORT_CHECK:FAILED:{HELD}"]
+        assert len(_check_sent(run)) == 1 and f"for lot {HELD};" in _check_sent(run)[0]
+        # journaled once its alert is open: never a row per cycle for the one that cannot be written
+        assert _check_rows(run) == [("EXIT_REPORT_CHECK_FAILED", {"error": "ValueError", "idea_id": HELD})]
+        monkeypatch.setattr(svcmod, "exit_report_detail", real)
+    finally:
+        run.close()

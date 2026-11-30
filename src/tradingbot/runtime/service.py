@@ -1213,11 +1213,11 @@ class RuntimeService:
         waiting = self._waiting_reports() if now_failing else None
         for key, (idea_id, exc, scope) in now_failing.items():
             try:                                         # each failure alert on its own
-                if key not in opened:
-                    self.store.event(now, N.EXIT_REPORT_CHECK_FAILED, error=_safe_error(exc),
-                                     **({"idea_id": idea_id} if idea_id else {"scope": scope}))
                 self.alerter.raise_(key, N.EXIT_REPORT_CHECK_FAILED, "Exit-report check failing",
                                     exit_report_check_text(scope, idea_id, exc, waiting), now)
+                if key not in opened:                    # journaled once its alert is open
+                    self.store.event(now, N.EXIT_REPORT_CHECK_FAILED, error=_safe_error(exc),
+                                     **({"idea_id": idea_id} if idea_id else {"scope": scope}))
             except Exception:  # noqa: BLE001, S112 - the runtime store itself is failing
                 continue
         keep = set(now_failing) | (opened if whole is not None else set())
