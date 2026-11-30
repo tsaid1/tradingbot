@@ -28,7 +28,7 @@ from tradingbot.tkl_interpreter import (
 )
 from tradingbot.validator import gate_action
 
-T0 =datetime(2026, 11, 5, 14, 30, tzinfo=UTC)
+T0 = datetime(2026, 11, 5, 14, 30, tzinfo=UTC)
 LEVELS = "at 61.25. Stop 58.75. Target 66.50."
 NATGAS_LEVELS = [(PriceRole.ENTRY, "61.25"), (PriceRole.STOP, "58.75"), (PriceRole.TARGET, "66.50")]
 OPEN_NATGAS = "We are now long $NATGAS at 61.25. Stop 58.75."
@@ -86,10 +86,15 @@ def test_only_natural_gas_may_follow_a_dollar_sign():
 def test_the_shipped_mapping_has_no_natural_gas_entry():
     # docs/SPRINT_1_2A_TKL_INTERPRETER.md cites this test: an action the rule reads as NATGAS has no
     # mapping entry to become an order through, so it holds as any unmapped family does.
-    # TRIP-WIRE: a natural gas vehicle may be added to the mapping only after these are revisited, since
-    # each is safe today only because NATGAS cannot order: market reports read as exits that close the
-    # idea; the other-symbol clause ("$COPPER ... $NATGAS", held but recorded in the book as a natural gas
-    # idea); and the verb phrases left as commentary ("Buying $NATGAS at ...", "Cutting our $NATGAS long").
+    # TRIP-WIRE: a natural gas vehicle may be added to the mapping only after these are revisited:
+    # - market reports read as exits that close the idea;
+    # - carried markets: a $NATGAS mention, held or not, carried to a later market-less instruction
+    #   ("$COPPER and $NATGAS diverging. We are now long at ...", "$TLT is fine. $NATGAS looks heavy.
+    #   Raising the stop to ..."), which would order natural gas on another market's instruction;
+    # - the other-symbol clause ("$COPPER ... $NATGAS" in one clause): held by its ambiguity whatever the
+    #   mapping says, but its opening is recorded in the book as a natural gas idea;
+    # - the verb phrases left as commentary ("Buying $NATGAS at ...", "Cutting our $NATGAS long").
+    # The market reports and the carried markets are held today only because NATGAS cannot order.
     policy = MappingPolicy.from_toml(MAPPING)   # config/instrument_mapping.toml, the shipped file
     # The policy keys each entry by the source asset it maps (the interpreter's code), whatever its name.
     assert [e.source_asset for e in policy.entries.values() if e.source_asset.removesuffix(".OPT") == "NATGAS"] == []
@@ -366,6 +371,23 @@ def test_natural_gas_by_dollar_sign_beside_another_unread_dollar_sign_word_is_he
 def test_the_other_dollar_sign_word_rule_leaves_these_readings(text, market, ambiguities):
     c, _ = only_action(text)
     assert (c.asset, c.ambiguities) == (market, ambiguities)
+
+
+@pytest.mark.parametrize("text", [
+    pytest.param("$COPPER and $NATGAS diverging. We are now long at 912.50.", id="both named in commentary"),
+    pytest.param("$COPPER\nWe are now long at 912.50 as $NATGAS fades.", id="copper on its own line"),
+])
+def test_the_other_symbol_hold_does_not_reach_another_clause(text):
+    # Known limit (review S-1, run R-F): the hold is on the clause that holds both dollar-sign words. A
+    # natural gas reading carried to a later market-less clause, or read in a clause without the other
+    # word, opens NATGAS with no ambiguity and records it in the book; main reads no market. Held today
+    # only because NATGAS has no orderable instrument (see the trip-wire in the mapping test).
+    it = TklInterpreter()
+    got = it.ingest(post("p1", text))
+    (c, a), = trading(got)
+    assert (c.message_class, c.asset, c.ambiguities) == (MessageClass.OPEN, "NATGAS", [])
+    assert held(a) == ["ORDERABLE_INSTRUMENT_MISSING"]
+    assert book(it) == [("NATGAS", PositionSide.LONG, True)]
 
 
 def test_the_markets_a_clause_names_include_natural_gas_by_dollar_sign():
