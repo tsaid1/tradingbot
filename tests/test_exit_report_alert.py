@@ -519,7 +519,7 @@ def test_f3_text_when_the_publisher_opens_another_month_says_it_refers_to_that_i
     on = run_sequence(posts, follow=True, context="long_qoil", alerts=True)
     assert "acts on this lot" in on[2]["alert_details"][KEY]
     detail = on[3]["alert_details"][KEY]
-    assert "The publisher's book has its own open idea 9003:a1 on QOF LONG" in detail
+    assert "The publisher's book has its own open idea 9003:a1 on QOIL LONG" in detail   # the publisher's code
     assert "acts on this lot" not in detail
     assert on[4]["orders"] == [] and _open(on[4])                 # the close went to the June idea
 
@@ -555,13 +555,98 @@ def test_f4_a_report_naming_another_month_is_not_pinned_on_the_lot(report, alert
     assert bool(_open(on[2])) is alerted and bool(on[2]["report_events"]) is alerted
 
 
-def test_f4_names_another_month_unit():
-    from tradingbot.runtime.service import _names_another_month
-    jul = '{"symbol": "QOF", "asset_class": "FUTURE", "sec_type": "FUT", "expiry": "20260708"}'
-    assert _names_another_month("$QOIL: We closed our Jun 2026 long at 71.37.", jul) is True
-    assert _names_another_month("$QOIL: We closed our Jul 2026 long at 71.37.", jul) is False
-    assert _names_another_month("$QOIL: We closed our long at 71.37.", jul) is False
-    assert _names_another_month("$QOIL: We closed our Jul 2026 long at 71.37.", None) is True   # unknown month
+JUL = '{"symbol": "QOF", "asset_class": "FUTURE", "sec_type": "FUT", "expiry": "20260708"}'
+
+
+@pytest.mark.parametrize("clause, expected", [
+    ("$QOIL: We closed our long at 71.37.", "NONE"),
+    ("$QOIL: We closed our Jul 2026 long at 71.37.", "OWN"),
+    ("$QOIL: We closed our QOFN6 long at 71.37.", "OWN"),
+    ("$QOIL: We closed our Jun 2026 long at 71.37.", "OTHER"),
+    ("$QOIL: We closed our Aug contract long at 71.37.", "OTHER"),
+    ("$QOIL: We closed our July long at 71.37.", "UNMATCHED"),              # the word is not read
+    ("$QOIL: We closed our Jun long at 71.37.", "UNMATCHED"),
+    ("$QOIL: We closed our Jul 2026 and Aug 2026 longs at 71.37.", "UNMATCHED"),   # two, one its own
+    ("On Jun 30 we closed our $QOIL long at 71.37.", "UNMATCHED"),           # a day, not a contract year
+])
+def test_f4_report_month_unit(clause, expected):
+    from tradingbot.runtime.service import _report_month
+    assert _report_month(clause, JUL) == expected
+    assert _report_month("$QOIL: We closed our Jul 2026 long at 71.37.", None) == "UNMATCHED"   # month unknown
+
+
+@pytest.mark.parametrize("report", [
+    "$QOIL: We closed our July long at 71.37.",
+    "$QOIL: We closed our Jun long at 71.37.",
+    "$QOIL: We closed our Jul 2026 and Aug 2026 longs at 71.37.",
+    "On Jun 30 we closed our $QOIL long at 71.37.",
+])
+def test_f4_c2_an_unmatched_month_is_kept_for_the_lot_and_says_so(report):
+    on = run_sequence([{"text": QOIL_CLOSE, "halt": True}, report], follow=True, context="long_qoil", alerts=True)
+    assert on[2]["orders"] == [] and _open(on[2]) == [f"{KEY} {KIND} n=1"] and len(on[2]["report_events"]) == 1
+    assert ("1 of them name a contract month not matched to this lot's (more than one month, a date, or a "
+            "month that could not be read)") in on[2]["alert_details"][KEY]
+
+
+def test_f4_c2_a_report_of_the_lots_own_month_carries_no_caveat():
+    on = run_sequence([{"text": QOIL_CLOSE, "halt": True}, "$QOIL: We closed our Jul 2026 long at 71.37."],
+                      follow=True, context="long_qoil", alerts=True)
+    assert "not matched" not in on[2]["alert_details"][KEY]
+
+
+def test_f4_n1_a_stock_report_that_mentions_a_month_is_never_dropped():
+    on = run_sequence([HALTED_CLOSE, "$TLT: We closed our Jun 2026 long at $88.50."], follow=True, alerts=True)
+    assert on[2]["orders"] == [] and _open(on[2]) == [f"{KEY} {KIND} n=1"]
+    assert "not matched" not in on[2]["alert_details"][KEY]
+
+
+def test_n17_stored_reports_are_dropped_when_the_lot_goes_flat(tmp_path):
+    run = _drive(tmp_path, [CLOSE, ANNOUNCED, ANNOUNCED, CLOSE])
+    try:
+        assert run.service.coordinator.ledger()[0].quantity == 0
+        assert run.store.get("exit_reports_of_held_lots") == {} and _exit_alerts(run) == [(KEY, False, 1)]
+    finally:
+        run.close()
+
+
+def test_c1_a_check_failing_every_cycle_raises_one_alert_and_journals_first_failure_and_recovery(tmp_path):
+    from tradingbot.runtime.service import EXIT_REPORT_CHECK_KEY
+    holder = {}
+
+    def break_check(run):
+        real = run.service._check_exit_reports
+        holder["real"] = real
+
+        def broken(now):
+            raise RuntimeError("invented persistent fault")
+        run.service._check_exit_reports = broken
+    run = _drive(tmp_path, [CLOSE, ANNOUNCED], hooks={2: break_check})
+    try:
+        run.run_until(700)                                         # about 110 failing cycles
+        events = [e["event"] for e in run.store.events() if e["event"].startswith("EXIT_REPORT_CHECK")]
+        assert events == ["EXIT_REPORT_CHECK_FAILED"]              # the first failure only
+        [alert] = run.store.open_alerts_under(EXIT_REPORT_CHECK_KEY)
+        assert alert["kind"] == "EXIT_REPORT_CHECK_FAILED" and "1 recorded report(s) wait" in alert["detail"]
+        assert [k for k, _, _ in run.notifier.sent].count("EXIT_REPORT_CHECK_FAILED") == 1
+        assert _exit_alerts(run) == []                             # the report is waiting, not lost
+        run.service._check_exit_reports = holder["real"]           # the fault goes away
+        run.run_until(760)
+        events = [e["event"] for e in run.store.events() if e["event"].startswith("EXIT_REPORT_CHECK")]
+        assert events == ["EXIT_REPORT_CHECK_FAILED", "EXIT_REPORT_CHECK_RECOVERED"]
+        assert run.store.open_alerts_under(EXIT_REPORT_CHECK_KEY) == []
+        assert _exit_alerts(run) == [(KEY, True, 1)] and _sent(run) == 1
+    finally:
+        run.close()
+
+
+def test_c1_a_working_check_writes_nothing_for_the_failure_alert(tmp_path):
+    run = _drive(tmp_path, [CLOSE, ANNOUNCED])
+    try:
+        run.run_until(300)
+        assert [e for e in run.store.events() if e["event"].startswith("EXIT_REPORT_CHECK")] == []
+        assert [a for a in run.store.alerts() if a["key"].startswith("EXIT_REPORT_CHECK")] == []
+    finally:
+        run.close()
 
 
 @pytest.mark.parametrize("text", ["$TLT: We have raised our stop to $87.15.", "We bought $TLT at $88.15."])
