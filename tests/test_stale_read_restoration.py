@@ -28,6 +28,7 @@ import pytest
 from execution_harness import SYMBOL, Harness, action, open_action
 
 from tradingbot.execution import coordinator as C
+from tradingbot.execution import operator_catalog as cat
 from tradingbot.execution.broker import AckLost, BrokerError, OrderSide, OrderStatus, OrderType
 from tradingbot.execution.coordinator import (
     EXIT_CANCEL_UNCONFIRMED,
@@ -1066,15 +1067,7 @@ def test_a_skip_reason_is_marked_in_memory_only_once_its_row_is_written(tmp_path
     h.coord.close()
 
 
-def test_a_failed_sync_breaks_the_run_of_reads(tmp_path):
-    h = harness(tmp_path)
-    opened(h)
-    out = close(h, "REJECT")
-    flip(h, out.order_ref, "Submitted")
-    step(h)
-    flip(h, out.order_ref, "Rejected")
-    step(h)
-    step(h)
+def _fail_next_sync(h: Harness) -> None:
     b = h.broker
     real = b.executions
 
@@ -1084,13 +1077,148 @@ def test_a_failed_sync_breaks_the_run_of_reads(tmp_path):
     b.executions = broken
     h.clock.advance(5)
     assert h.coord.sync() is False
-    step(h)  # read 1 of a new run
-    assert not stops(h) and count(h, EXIT_REVIVED_CANCEL_REQUESTED) == 0
+
+
+def test_c3_a_failed_sync_neither_counts_nor_restarts_the_reads(tmp_path):
+    """Review C3: a failed sync is evidence of neither; the count goes on after it. Before, one
+    failed sync in every three cycles kept the stop away for good."""
+    h = harness(tmp_path)
+    opened(h)
+    out = close(h, "REJECT")
+    flip(h, out.order_ref, "Submitted")
     step(h)
-    step(h)
-    assert [s.remaining for s in stops(h)] == [2]
+    flip(h, out.order_ref, "Rejected")
+    for _ in range(4):  # read, failed, read, failed, ...: the failed ones are skipped
+        step(h)
+        if len(h.coord._ended_reads.get(out.order_ref, [])) < READS:
+            _fail_next_sync(h)
+        assert count(h, EXIT_REVIVED_CANCEL_REQUESTED) <= 1
+    assert count(h, EXIT_REVIVED_CANCEL_REQUESTED) == 1
+    assert [s.remaining for s in stops(h)] == [2] and UNPROTECTED_POSITION not in kinds(h)
+    marks_equal_journal(h)
     h.coord.close()
 
+
+def test_c3_failed_syncs_interleaved_with_hidden_reads_never_put_a_stop_beside_a_live_exit(
+        tmp_path):
+    """The live case with failed syncs between the hidden reads: the cancel really ends the
+    hidden close before any stop comes back; stop and exit never exceed what is held."""
+    h = harness(tmp_path)
+    opened(h)
+    out = close(h, "REJECT")
+    flip(h, out.order_ref, "Submitted")
+    step(h)
+    v = Views(h, out.order_ref)
+    v.persist = "ended"
+    for k in range(6):
+        step(h)
+        assert beyond_position(h) <= 0
+        _fail_next_sync(h)
+        assert beyond_position(h) <= 0
+        live = any(o.order_ref == out.order_ref
+                   for o in h.broker.__class__.open_orders(h.broker))
+        assert live == (k < READS - 1)
+    assert [s.remaining for s in stops(h)] == [2] and held(h) == 2
+    h.coord.close()
+
+
+def test_c1_an_unconfirmed_cancel_clears_when_the_close_fills_and_the_idea_is_flat(tmp_path):
+    """Review C1 (c07): the cancel requests fail up to the bound, then the hidden close fills: the
+    fill ends the exit, EXIT_CANCEL_UNCONFIRMED resolves, nothing stays open for a flat idea."""
+    h = harness(tmp_path)
+    opened(h)
+    out = close(h, "REJECT")
+    flip(h, out.order_ref, "Submitted")
+    step(h)
+    v = Views(h, out.order_ref)
+    v.persist = "ended"
+    for _ in range(REVIVED_EXIT_CANCEL_ATTEMPTS):
+        h.broker.script_next_cancel("REJECT")
+        for _ in range(READS):
+            step(h)
+    assert count(h, EXIT_REVIVED_CANCEL_REQUESTED) == REVIVED_EXIT_CANCEL_ATTEMPTS
+    assert EXIT_CANCEL_UNCONFIRMED in kinds(h)
+    assert cat.action_for(EXIT_CANCEL_UNCONFIRMED)[1].startswith(
+        "check the exit order at the broker")
+    h.broker.fill(out.order_ref)
+    step(h)
+    assert held(h) == 0 and h.coord.ledger()[0].quantity == 0
+    assert h.coord.intent(out.order_ref).state == IntentState.FILLED
+    assert set(kinds(h)) <= {"PROTECTIVE_TARGET_NOT_REPLACED"}
+    step(h)
+    assert EXIT_CANCEL_UNCONFIRMED not in kinds(h)
+    marks_equal_journal(h)
+    h.coord.close()
+
+
+def test_c1_an_unconfirmed_cancel_clears_when_the_idea_is_flat_and_the_order_not_listed(
+        tmp_path):
+    """The idea is flattened by the publisher's new close while the revived close's cancel is
+    unconfirmed and the old order is not listed: the record resolves (the bot has nothing left
+    to watch for that idea)."""
+    h = harness(tmp_path)
+    opened(h)
+    out = close(h, "REJECT")
+    flip(h, out.order_ref, "Submitted")
+    step(h)
+    v = Views(h, out.order_ref)
+    v.persist = "ended"
+    h.broker.script_next_cancel("REJECT")
+    confirm_reads(h)
+    assert EXIT_CANCEL_UNCONFIRMED in kinds(h)
+    assert h.execute("c9", action("close9", Action.CLOSE, idea="p1:open1")).state == \
+        IntentState.FILLED
+    step(h)
+    assert held(h) == 0 and EXIT_CANCEL_UNCONFIRMED not in kinds(h)
+    h.coord.close()
+
+
+def test_c2_a_fill_after_the_old_row_ends_the_revived_exit_without_a_cancel(tmp_path):
+    """Review C2 (a12, c01, c04): two hidden reads move the intent to REJECTED on the old row;
+    then the live close fills. Its executions end it at once (FILLED); no cancel is sent for an
+    order the bot can see filled, and no record opens or stays open for the flat idea."""
+    h = harness(tmp_path)
+    opened(h)
+    out = close(h, "REJECT")
+    flip(h, out.order_ref, "Submitted")
+    step(h)
+    v = Views(h, out.order_ref)
+    v.persist = "ended"
+    step(h)
+    step(h)
+    assert h.coord.intent(out.order_ref).state == IntentState.REJECTED
+    v.persist = None
+    h.broker.fill(out.order_ref)
+    sent = []
+    real_cancel = h.broker.cancel
+    h.broker.cancel = lambda ref: (sent.append(ref), real_cancel(ref))[1]
+    for _ in range(READS + 1):
+        step(h)
+    assert held(h) == 0 and h.coord.intent(out.order_ref).state == IntentState.FILLED
+    assert out.order_ref not in sent and count(h, EXIT_REVIVED_CANCEL_REQUESTED) == 0
+    [ended] = [e for e in h.coord.store.journal(out.order_ref) if e.event == EXIT_ENDED_AGAIN]
+    assert ended.detail["evidence"] == "filled"
+    assert set(kinds(h)) <= {"PROTECTIVE_TARGET_NOT_REPLACED"}
+    assert not stops(h)
+    marks_equal_journal(h)
+    h.coord.close()
+
+
+def test_c2_no_operator_record_after_a_cancel_that_found_the_exit_filled(tmp_path):
+    """The cancel lost the race to a fill (FILL_FIRST): it is journaled, but no record is raised
+    for the flat idea."""
+    h = harness(tmp_path)
+    opened(h)
+    out = close(h, "REJECT")
+    flip(h, out.order_ref, "Submitted")
+    step(h)
+    v = Views(h, out.order_ref)
+    v.persist = "ended"
+    h.broker.script_next_cancel("FILL_FIRST")
+    confirm_reads(h)
+    assert held(h) == 0 and count(h, EXIT_CANCELLED_TO_CONFIRM_END) == 1
+    assert not any(e.kind == EXIT_CANCELLED_TO_CONFIRM_END for e in h.coord.store.exceptions())
+    h.coord.close()
 
 def test_with_settle_seconds_zero_reads_still_count_at_most_one_per_second(tmp_path):
     """settle_seconds = 0 must not turn syncs into reads: a counted read is at least 1 s after
