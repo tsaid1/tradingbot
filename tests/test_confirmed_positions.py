@@ -115,9 +115,9 @@ def _interp(ctx, held):
 LONG2 = {"o:a1": ConfirmedIdea(side=PositionSide.LONG, quantity=2, status="OPEN", single_contract=True)}
 
 
+# A past-tense exit is a report, never routed to the lot: tests/test_exit_report_alert.py.
 @pytest.mark.parametrize("text, action", [(RAISE, Action.MODIFY), (CLOSE, Action.CLOSE),
-                                          ("$TLT: Selling half here.", Action.REDUCE),
-                                          ("$TLT: We closed our long at $88.50.", Action.CLOSE)])
+                                          ("$TLT: Selling half here.", Action.REDUCE)])
 def test_r1_exit_or_stop_change_refers_to_the_bot_held_stated_closed_idea(text, action):
     ctx = _context()
     before = _encode(ctx)
@@ -127,8 +127,7 @@ def test_r1_exit_or_stop_change_refers_to_the_bot_held_stated_closed_idea(text, 
     assert a.action == action and a.idea_reference == "o:a1" and a.ambiguities == []
     assert a.reason.endswith("/confirmed_position")
     assert c.idea_reference is None                 # the publisher's book: no open idea (P stays as read)
-    assert c.message_class in (MessageClass.MODIFY, MessageClass.CLOSE, MessageClass.REDUCE,
-                               MessageClass.EXIT_ANNOUNCEMENT)
+    assert c.message_class in (MessageClass.MODIFY, MessageClass.CLOSE, MessageClass.REDUCE)
     assert calls == [1]                              # one ledger snapshot per post
     assert _encode(ctx) == before                    # interpret never writes the context
     assert interp.interpret(_sp(text, 10)) == out    # and is repeatable
