@@ -635,9 +635,9 @@ def test_f5_s14_the_cycle_check_reads_only_its_own_alerts(tmp_path):
 def _lot(**kw):
     from tradingbot.execution.store import LedgerPosition
     from tradingbot.models import AssetClass
-    base = dict(idea_id="9000:a1", symbol="TLT", asset_class=AssetClass.ETF, position_side=PositionSide.LONG,
-                quantity=2, stop_price="86.00", stop_ref="R.STP", status="OPEN", protection="CONFIRMED",
-                updated_at=T0)
+    base = {"idea_id": "9000:a1", "symbol": "TLT", "asset_class": AssetClass.ETF,
+            "position_side": PositionSide.LONG, "quantity": 2, "stop_price": "86.00", "stop_ref": "R.STP",
+            "status": "OPEN", "protection": "CONFIRMED", "updated_at": T0}
     return LedgerPosition(**{**base, **kw})
 
 
