@@ -1297,6 +1297,20 @@ def test_r6_s1_stock_a_report_of_the_reopened_idea_is_worded_as_uncertain():
     detail = on[3]["alert_details"][KEY]
     assert "an exit that may concern this idea" in detail and IDEA_NOTE in detail
     assert "acts on this lot through the gateway's usual checks" in detail
+    assert "name a month" not in detail and "contract month" not in detail      # no month reason for a stock
+
+
+def test_r6_s1_a_report_of_one_lots_own_idea_is_plain_for_it_and_uncertain_for_the_other():
+    """Two lots held (the second stacked with the key absent); a stop-triggered report of the second
+    lot's open idea: the report is of that lot's idea (plain), and of another idea for the first lot."""
+    on = run_sequence([HALTED_CLOSE, REOPEN, {"text": STOPPED, "restart": True, "follow": True}], follow=None,
+                      alerts=True)
+    assert on[3]["reading"] == ["RETROSPECTIVE/CLOSE P:9002:a1"] and on[3]["orders"] == []
+    details = on[3]["alert_details"]
+    assert sorted(details) == [KEY, f"EXIT_REPORTED_HELD:{LOT2}"]
+    assert "the publisher reported an exit of this idea" in details[f"EXIT_REPORTED_HELD:{LOT2}"]
+    assert "of them" not in details[f"EXIT_REPORTED_HELD:{LOT2}"]
+    assert "an exit that may concern this idea" in details[KEY] and IDEA_NOTE in details[KEY]
 
 
 def test_r6_s1_stock_one_clause_recorded_for_two_lots_is_uncertain_for_each(tmp_path):
