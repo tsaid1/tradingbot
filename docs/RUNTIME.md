@@ -125,20 +125,35 @@ book has no open idea on that asset and side (the situation of the first rule: t
 one the switch-off build gives) and where its one open idea is one the bot never took (the reopening
 rule below: the report reconciles and closes that idea in the publisher's book; the bot's lot is not
 touched). Instead the operator is told, once, by the alert `EXIT_REPORTED_POSITION_STILL_HELD` (key
-`EXIT_REPORTED_HELD:<idea id>`, one per lot; docs/OPERATIONS.md): it names the idea, the asset code and
-contract, the side, the quantity the ledger holds, whether a confirmed stop works (its order ref and
-price), the post's identifiers, and what the operator can do; never post text. Every report is
-journaled (`EXIT_REPORTED_POSITION_STILL_HELD` event with `repeat`); a report while the alert is open
-does not notify again, and this alert is not re-notified on the `realert_seconds` schedule either: it
-stays open and visible. It resolves in the first cycle in which the ledger no longer holds the lot (a
-later close the gateway executed, the stop filled); a later discrepancy (another lot)
-opens it again and notifies. With two or more such lots, each gets its alert; their exits and stop
-changes stay held as described below.
+`EXIT_REPORTED_HELD:<idea id>`, one per lot; docs/OPERATIONS.md). Identifiers, codes and numbers only, never
+post text.
+
+*How it is raised.* The handling of the post only records: each report of such a lot (post id, revision,
+clause) is stored in the runtime store (`kv` entry `exit_reports_of_held_lots`) with one journal row
+`EXIT_REPORT_RECORDED`, in the same transaction as the post's signal. A failure or a crash at any point
+of the handling therefore neither loses a report nor records one twice (the retry finds it recorded; a
+post that failed before its signal was stored is recorded on its retry), and a duplicate delivery writes
+nothing. The per-cycle check is the one place that opens, refreshes and resolves the alert, from that
+stored state: it opens the alert while the ledger holds the lot (an alert no channel accepted yet is
+delivered again), never notifies it a second time (no re-alert on the `realert_seconds` schedule
+either: it stays open and visible), and rebuilds its text from the ledger as it is now: the quantity
+held, whether a confirmed stop works (its order ref and price) or not, how many reports and the first
+one's ids, and what a later current instruction of the publisher would do there (it acts on this lot;
+or, with several such lots on that asset and side, it is held as described below; or the publisher's
+book has its own open idea there, which it refers to; or, with the key off, nothing acts on the lot). A
+changed text is stored without a notification. It resolves in the first cycle in which the ledger no
+longer holds the lot (a later close the gateway executed, the stop filled), and the record is dropped; a
+later discrepancy (another lot) opens it again and notifies. With two or more such lots, each gets its
+alert. A report in a month- or strike-selected family whose clause names a contract month other than
+the lot's (or a month-like token that cannot be read) is not attributed to the lot: it reconciles as
+any report does and records nothing for it; a report naming the lot's month, or no month, is.
 
 The same alert opens when a report itself closes an OPEN idea in the publisher's book (a stop-triggered
 report or a recap of an idea the bot holds: both reconcile only, as on `main`) and the ledger still holds
 that idea's shares after the post: from then on it is a lot of a stated-closed idea. If the bot's own stop
-has filled by then, nothing is raised. A fresh past-tense announcement of an idea the publisher's book
+has filled by then, nothing is raised; if its fill reaches the ledger only in a later cycle, the alert
+opens once and resolves in that cycle (not suppressed: delaying the alert would delay it for a lot that
+is really held). A fresh past-tense announcement of an idea the publisher's book
 still has OPEN is not a report: it stays `main`'s long-standing reading, a CURRENT reduce-only close of
 that idea (`EXIT_ANNOUNCEMENT`), decided by the gateway, byte for byte as with the switch off (a refused
 one raises `EXIT_REFUSED` as before, not this alert).
@@ -197,7 +212,7 @@ sentence as an ordinary open lot (after a held close that was itself a misreadin
 bot away from the publisher, who is still long).
 
 **Rollback.** An `EXIT_REPORTED_POSITION_STILL_HELD` alert left open when the key is turned off
-still resolves when the ledger no longer holds its lot; no new one opens. Remove the key from the config file FIRST: a build without it (`aa7a902` or older)
+says so in its text and still resolves when the ledger no longer holds its lot; no new one opens. Remove the key from the config file FIRST: a build without it (`aa7a902` or older)
 refuses an unknown key and does not start. State built with the key on loads on the older build (the
 stored interpreter context has the same shape); there, a reopening the rule had held is an open idea the
 bot never took, so its stop changes and closes are held (`REFERENCED_ACTIVE_IDEA_NOT_FOUND`) and the old
