@@ -762,3 +762,127 @@ def test_lot_reach_states():
     assert interp.lot_reach("o:a1", LONG2, at) == ("REACHES", None)               # R4
     assert _interp(_reopened_context(), FUT_LOT)[0].lot_reach("o:a1", FUT_LOT, at) == ("OTHER_IDEA", "x:a1")
     assert TklInterpreter(context=_context()).lot_reach("o:a1", LONG2, at) == ("OFF", None)
+
+
+# ----------------------------------------------------------------------------- review round 4
+
+def _two_lots_reported(tmp_path, hooks=None):
+    """Two legacy lots (9000:a1, 9002:a1) built with the switch off, then a report with it on."""
+    from confirmed_position_harness import OFFSET, RecordingNotifier, SequenceRun
+    texts = [OPENERS["long"], CLOSE, REOPEN, CLOSE, ANNOUNCED]
+    run = SequenceRun(tmp_path, texts, follow=None, notifier=RecordingNotifier())
+    for i in range(len(texts)):
+        if i == 4:
+            run.restart(follow=True)
+        if hooks and i in hooks:
+            hooks[i](run)
+        if i in (1, 3):
+            run.config.paths.halt_file.write_text("invented halt\n", encoding="utf-8")
+        run.run_until(OFFSET * i + OFFSET / 2)
+        if i in (1, 3):
+            run.config.paths.halt_file.unlink()
+    return run
+
+
+def test_r4_1_one_lot_whose_text_fails_never_holds_back_the_other(tmp_path, monkeypatch):
+    import tradingbot.runtime.service as svcmod
+    real, broken = svcmod.exit_report_detail, {"on": True}
+
+    def detail(p, *a, **k):
+        if p.idea_id == "9000:a1" and broken["on"]:
+            raise RuntimeError("invented fault for one lot")
+        return real(p, *a, **k)
+    monkeypatch.setattr(svcmod, "exit_report_detail", detail)
+    run = _two_lots_reported(tmp_path)
+    try:
+        run.run_until(700)                                         # many cycles with the fault
+        assert _exit_alerts(run) == [("EXIT_REPORTED_HELD:9002:a1", True, 1)]   # the other lot opened
+        [failing] = run.store.open_alerts_under("EXIT_REPORT_CHECK:")
+        assert "1 recorded report(s) wait" in failing["detail"] and "9000:a1" in failing["detail"]
+        assert "9002:a1" not in failing["detail"]
+        rows = [e["event"] for e in run.store.events() if e["event"].startswith("EXIT_REPORT_CHECK")]
+        assert rows == ["EXIT_REPORT_CHECK_FAILED"]                # no row per cycle
+        broken["on"] = False                                       # the fault stops
+        run.run_until(760)
+        assert sorted(_exit_alerts(run)) == [(KEY, True, 1), ("EXIT_REPORTED_HELD:9002:a1", True, 1)]
+        assert run.store.open_alerts_under("EXIT_REPORT_CHECK:") == []
+        assert _sent(run) == 2
+    finally:
+        run.close()
+
+
+def test_r4_1_a_failing_lot_never_resolves_and_the_other_still_resolves(tmp_path, monkeypatch):
+    import tradingbot.runtime.service as svcmod
+    real = svcmod.exit_report_detail
+    run = _two_lots_reported(tmp_path)
+    try:
+        assert len(_exit_alerts(run)) == 2
+
+        def detail(p, *a, **k):
+            if p.idea_id == "9000:a1":
+                raise RuntimeError("invented fault for one lot")
+            return real(p, *a, **k)
+        monkeypatch.setattr(svcmod, "exit_report_detail", detail)
+        with run.service.coordinator.store.tx() as c:                # the other lot goes flat
+            c.execute("UPDATE exec_positions SET quantity=0, status='CLOSED' WHERE idea_id='9002:a1'")
+        run.run_until(400)
+        assert sorted(_exit_alerts(run)) == [(KEY, True, 1), ("EXIT_REPORTED_HELD:9002:a1", False, 1)]
+    finally:
+        run.close()
+
+
+def test_r4_2_a_report_with_an_unmatched_month_says_it_may_concern_the_idea():
+    report = "$QOIL: We closed our Jul 2026 and Aug 2026 longs at 71.37."
+    on = run_sequence([{"text": QOIL_CLOSE, "halt": True}, report], follow=True, context="long_qoil", alerts=True)
+    detail = on[2]["alert_details"][KEY]
+    assert "the publisher reported an exit that may concern this idea, whose close it had stated" in detail
+    assert "the publisher reported an exit of this idea" not in detail
+    assert "1 of them name a contract month not matched to this lot's" in detail
+    [message] = on[2]["notified_text"]
+    assert "may concern this idea" in message
+
+
+def test_r4_2_the_plain_wording_stays_for_no_month_or_the_lots_own():
+    for report in ("$QOIL: We closed our long at 71.37.", "$QOIL: We closed our Jul 2026 long at 71.37."):
+        on = run_sequence([{"text": QOIL_CLOSE, "halt": True}, report], follow=True, context="long_qoil",
+                          alerts=True)
+        detail = on[2]["alert_details"][KEY]
+        assert "the publisher reported an exit of this idea, whose close it had stated" in detail
+        assert "may concern" not in detail and "not matched" not in detail
+
+
+def test_r4_2_unit_wording_conditional_only_when_every_report_is_unmatched():
+    from tradingbot.runtime.service import exit_report_detail
+    mixed = exit_report_detail(_lot(), {"reports": ["9002:1:a1", "9003:1:a1"], "unmatched": ["9003:1:a1"]},
+                               ("REACHES", None))
+    assert "reported an exit of this idea" in mixed and "1 of them name a contract month not matched" in mixed
+    only = exit_report_detail(_lot(), {"reports": ["9003:1:a1"], "unmatched": ["9003:1:a1"]}, ("REACHES", None))
+    assert "reported an exit that may concern this idea" in only and "of this idea," not in only
+
+
+@pytest.mark.parametrize("clause, expected", [
+    # an ISO date is read as uncertain: kept for the lot, with the caveat
+    ("$QOIL: Our Aug 2026 long was closed on 2026-06-30 at 71.43.", "UNMATCHED"),
+    ("$QOIL: Our long was closed on 2026-07-08 at 71.43.", "UNMATCHED"),
+    # a month the reader cannot read is uncertain
+    ("$QOIL: Our Jun long was closed at 71.43.", "UNMATCHED"),
+    # slash-separated months: one of them the lot's own, and neither
+    ("$QOIL: We closed our Jul/Aug 2026 spread at 71.41.", "UNMATCHED"),
+    ("$QOIL: We closed our Aug/Sep 2026 spread at 71.41.", "UNMATCHED"),
+])
+def test_r4_3_month_rule_iso_dates_unreadable_and_slash_months(clause, expected):
+    from tradingbot.runtime.service import _report_month
+    assert _report_month(clause, JUL) == expected
+
+
+@pytest.mark.parametrize("report", [
+    "$QOIL: Our Aug 2026 long was closed on 2026-06-30 at 71.43.",
+    "$QOIL: Our Jun long was closed at 71.43.",
+    "$QOIL: We closed our Jul/Aug 2026 spread at 71.41.",
+    "$QOIL: We closed our Aug/Sep 2026 spread at 71.41.",
+])
+def test_r4_3_those_reports_are_kept_for_the_lot_with_the_caveat_end_to_end(report):
+    on = run_sequence([{"text": QOIL_CLOSE, "halt": True}, report], follow=True, context="long_qoil", alerts=True)
+    assert on[2]["orders"] == [] and _open(on[2]) == [f"{KEY} {KIND} n=1"]
+    detail = on[2]["alert_details"][KEY]
+    assert "may concern this idea" in detail and "not matched to this lot's" in detail
