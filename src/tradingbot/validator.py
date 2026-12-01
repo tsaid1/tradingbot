@@ -626,6 +626,24 @@ ANCHOR_MAX_STOP_DISTANCE_PCT_CEILING = Decimal(10)
 # entries. "Entry" is the explicit entry price, or the stated reference of an anchored entry.
 STOP_TOO_FAR_FROM_ENTRY = "PROTECTIVE_STOP_TOO_FAR_FROM_ENTRY"
 STOP_TOO_FAR_FROM_LIMIT = "PROTECTIVE_STOP_TOO_FAR_FROM_LIMIT"
+# WHAT-IF ONLY (owner, 1 December 2026, DECIDED 66; simulation only). The mapping loader accepts
+# the keys behind these terms only in a file marked what_if, in mock mode
+# (docs/MULTI_ASSET_MAPPING.md, "What-if only: an index reference by its last price").
+# MarketTerms.anchor_reference_price = "LAST": a REFERENCE_TRIGGER anchored entry reads its index
+# reference by the timestamped LAST price, no reference bid or ask needed. The last must be LIVE,
+# present, stamped with its own update time, no older than the family's own limit and not ahead
+# of the clock; each failure holds with its own code (detail LEG:REFERENCE).
+ANCHOR_REFERENCE_LAST = "LAST"
+ANCHOR_REFERENCE_LAST_USED = "ENTRY_ANCHOR_REFERENCE_LAST"  # on the approval
+ANCHOR_REFERENCE_LAST_NOT_LIVE = "ENTRY_ANCHOR_REFERENCE_LAST_NOT_LIVE"
+ANCHOR_REFERENCE_LAST_MISSING = "ENTRY_ANCHOR_REFERENCE_LAST_MISSING"
+ANCHOR_REFERENCE_LAST_TIME_UNKNOWN = "ENTRY_ANCHOR_REFERENCE_LAST_TIME_UNKNOWN"
+ANCHOR_REFERENCE_LAST_FUTURE = "ENTRY_ANCHOR_REFERENCE_LAST_FUTURE"
+ANCHOR_REFERENCE_LAST_STALE = "ENTRY_ANCHOR_REFERENCE_LAST_STALE"
+# MarketTerms.max_stop_distance_from = "LIVE_REFERENCE": the family stop rule of an anchored OPEN
+# measured from the live reference value the entry was decided on, not from the stated level.
+STOP_FROM_LIVE_REFERENCE = "LIVE_REFERENCE"
+STOP_DISTANCE_FROM_LIVE_REFERENCE = "STOP_DISTANCE_FROM_LIVE_REFERENCE"  # on the approval
 
 
 def stop_distance_limit(spec: str | None) -> Decimal | None:
@@ -693,6 +711,30 @@ def anchor_quote_problem(bid: Decimal | None, ask: Decimal | None, bid_at: datet
     return []
 
 
+def anchor_last_problem(last: Decimal | None, updated_at: datetime | None, quality,
+                        now: datetime, max_age: float) -> list[str]:
+    """WHAT-IF ONLY (DECIDED 66): why a reference series' LAST price cannot carry an anchored
+    entry, or []: quality LIVE (a delayed or frozen value is never eligible), the last present,
+    finite and positive, its own update time known (the series' stamp, as reference freshness
+    is always measured), no older than ``max_age`` and not more than
+    ``ANCHOR_QUOTE_FUTURE_TOLERANCE_SECONDS`` in the future."""
+    quality = getattr(quality, "value", quality)
+    if not finite_positive(max_age):
+        return [ANCHOR_RULE_INCOMPLETE]
+    if quality != "LIVE":
+        return [ANCHOR_REFERENCE_LAST_NOT_LIVE, f"QUALITY:{quality}"]
+    if last is None or not last.is_finite() or last <= 0:
+        return [ANCHOR_REFERENCE_LAST_MISSING]
+    if updated_at is None or updated_at.tzinfo is None:
+        return [ANCHOR_REFERENCE_LAST_TIME_UNKNOWN]
+    age = (now - updated_at).total_seconds()
+    if age < -ANCHOR_QUOTE_FUTURE_TOLERANCE_SECONDS:
+        return [ANCHOR_REFERENCE_LAST_FUTURE]
+    if age > max_age:
+        return [ANCHOR_REFERENCE_LAST_STALE, f"MAX_AGE:{max_age:g}"]
+    return []
+
+
 def move_limit(spec: str | None, anchor: Decimal) -> Decimal | None:
     """A move limit in the anchor's own price units: "2.5" as stated, "0.5%" of the anchor."""
     if not spec:
@@ -731,6 +773,13 @@ def _entry_anchor(a: TradeAction, q: MappedQuote, policy: MockPolicy, now: datet
             or not finite_positive(t.anchor_max_quote_age_seconds) \
             or stop_distance_limit(t.max_stop_distance) is None:
         return None, _gate("HOLD", ANCHOR_RULE_INCOMPLETE)
+    # What-if only (DECIDED 66): the loader allows both for a REFERENCE_TRIGGER family only.
+    last_rule = t.anchor_reference_price == ANCHOR_REFERENCE_LAST
+    if last_rule and (t.basis != "REFERENCE_TRIGGER"
+                      or not finite_positive(t.anchor_max_reference_last_age_seconds)):
+        return None, _gate("HOLD", ANCHOR_RULE_INCOMPLETE, "REFERENCE_PRICE")
+    if t.max_stop_distance_from == STOP_FROM_LIVE_REFERENCE and t.basis != "REFERENCE_TRIGGER":
+        return None, _gate("HOLD", ANCHOR_RULE_INCOMPLETE, "MAX_STOP_DISTANCE_FROM")
     collar = policy.max_price_deviation_pct
     for name, limit, ceiling in (("ADVERSE", adverse, ANCHOR_MAX_ADVERSE_PCT_CEILING),
                                  ("FAVOURABLE", favourable, ANCHOR_MAX_FAVOURABLE_PCT_CEILING)):
@@ -742,6 +791,9 @@ def _entry_anchor(a: TradeAction, q: MappedQuote, policy: MockPolicy, now: datet
     if t.anchor_max_quote_age_seconds > ANCHOR_MAX_QUOTE_AGE_CEILING_SECONDS:
         return None, _gate("HOLD", ANCHOR_LIMIT_ABOVE_CEILING,
                            f"QUOTE_AGE:{t.anchor_max_quote_age_seconds:g}")
+    if last_rule and t.anchor_max_reference_last_age_seconds > ANCHOR_MAX_QUOTE_AGE_CEILING_SECONDS:
+        return None, _gate("HOLD", ANCHOR_LIMIT_ABOVE_CEILING,
+                           f"REFERENCE_LAST_AGE:{t.anchor_max_reference_last_age_seconds:g}")
     if (now - published_at).total_seconds() > t.anchor_max_signal_age_seconds:
         return None, _gate("HOLD", ANCHOR_SIGNAL_TOO_OLD,
                            f"MAX_AGE:{t.anchor_max_signal_age_seconds:g}")
@@ -754,14 +806,23 @@ def _entry_anchor(a: TradeAction, q: MappedQuote, policy: MockPolicy, now: datet
             t.reference_windows, t.session_days, t.session_timezone, now):
         return None, _gate("HOLD", "REFERENCE_SERIES_NOT_UPDATING")
     if t.basis in ("BASIS_SHIFT", "REFERENCE_TRIGGER"):
+        r = q.reference
+        if last_rule:
+            # What-if only (DECIDED 66): the index's timestamped last, its own age limit; the
+            # reference freshness rules below still apply on top (the stricter wins).
+            problem = anchor_last_problem(
+                r.last if r else None, r.updated_at if r else None,
+                r.quality if r else "UNAVAILABLE", now, t.anchor_max_reference_last_age_seconds)
+            if problem:
+                return None, _gate("HOLD", *problem, "LEG:REFERENCE")
         held = _reference_leg(q, policy, now)
         if held:
             return None, held
-        r = q.reference
-        problem = anchor_quote_problem(r.bid, r.ask, r.bid_at, r.ask_at, r.quality, now,
-                                       t.anchor_max_quote_age_seconds)
-        if problem:
-            return None, _gate("HOLD", *problem, "LEG:REFERENCE")
+        if not last_rule:
+            problem = anchor_quote_problem(r.bid, r.ask, r.bid_at, r.ask_at, r.quality, now,
+                                           t.anchor_max_quote_age_seconds)
+            if problem:
+                return None, _gate("HOLD", *problem, "LEG:REFERENCE")
         # Review F4: the anchor bounds the reference price only. The execution price is bounded
         # by the live basis, within the family's cap, or the entry does not happen.
         cap, age = ((t.max_abs_basis, t.max_basis_age_seconds) if t.max_abs_basis is not None
@@ -771,7 +832,8 @@ def _entry_anchor(a: TradeAction, q: MappedQuote, policy: MockPolicy, now: datet
         _, reasons = _basis(q, now, cap, age)
         if reasons:
             return None, _gate("HOLD", *reasons)
-        live, series = _touch(q.reference, long), "REFERENCE"
+        # The stated level is compared with the last under the what-if rule, never a bid or ask.
+        live, series = (r.last if last_rule else _touch(q.reference, long)), "REFERENCE"
     else:
         live, series = (q.ask if long else q.bid), "EXECUTION"
     worse = (live - anchor) if long else (anchor - live)
@@ -892,16 +954,22 @@ def _mapped_open(a: TradeAction, q: MappedQuote, policy: MockPolicy, now: dateti
     pct = stop_distance_limit(t.max_stop_distance)
     if t.max_stop_distance and pct is None:
         return _gate("HOLD", ANCHOR_RULE_INCOMPLETE, "MAX_STOP_DISTANCE")
+    # What-if only (DECIDED 66): an anchored entry's stop measured from the live reference value
+    # it was decided on (``anchored.anchor_live``, the series the stop is held in), not the
+    # stated level. An explicit entry is measured from its own price as before.
+    from_live = anchored is not None and t.max_stop_distance_from == STOP_FROM_LIVE_REFERENCE
     if pct is not None:
         # The family stop rule: the stop within the limit of the entry, in the publisher's series
         # (the explicit price, or an anchored entry's stated reference), and of the limit: here
         # for an anchored entry (its limit is known); for an explicit entry the execution core
         # checks the limit it computes and sends.
-        far = stop_distance_problem(stop, ref, pct, STOP_TOO_FAR_FROM_ENTRY)
+        far = [] if from_live else stop_distance_problem(stop, ref, pct, STOP_TOO_FAR_FROM_ENTRY)
         if not far and anchored:
             point = (anchored.entry_limit if plan.protection_series == "EXECUTION"
                      else anchored.anchor_live)
             far = stop_distance_problem(plan.stop, point, pct, STOP_TOO_FAR_FROM_LIMIT)
+            if far and from_live:
+                far = [*far, f"FROM:{STOP_FROM_LIVE_REFERENCE}"]
         if far:
             return _gate("HOLD", *far)
     if anchored:
@@ -916,7 +984,15 @@ def _mapped_open(a: TradeAction, q: MappedQuote, policy: MockPolicy, now: dateti
     if notional > min(t.max_notional, policy.max_notional_usd):
         return _gate("BLOCK", "NOTIONAL_LIMIT")
     return _gate_plan(plan, "PAPER_OPEN", f"MAPPING_{t.basis}",
-                      *([REFERENCE_AS_COLLAR] if anchored else []))
+                      *([REFERENCE_AS_COLLAR] if anchored else []),
+                      *(_what_if_marks(t) if anchored else []),
+                      *([STOP_DISTANCE_FROM_LIVE_REFERENCE] if from_live else []))
+
+
+def _what_if_marks(t: MarketTerms) -> list[str]:
+    """What-if only (DECIDED 66): the approval of an anchored entry decided on the reference's
+    last price says so."""
+    return [ANCHOR_REFERENCE_LAST_USED] if t.anchor_reference_price == ANCHOR_REFERENCE_LAST else []
 
 
 def _gate_plan(plan: ExecutionPlan, *reasons: str) -> GateDecision:
@@ -1009,7 +1085,8 @@ def _mapped_follow_up(a: TradeAction, q: MappedQuote, policy: MockPolicy,
                 return _gate("BLOCK", "NOTIONAL_LIMIT")
             plan = base.model_copy(update={**anchored.model_dump(include=_ANCHOR_FIELDS),
                                            "quantity": qty, "execution_reference": entry})
-            return _gate_plan(plan, "PAPER_ADD", f"MAPPING_{t.basis}", REFERENCE_AS_COLLAR)
+            return _gate_plan(plan, "PAPER_ADD", f"MAPPING_{t.basis}", REFERENCE_AS_COLLAR,
+                              *_what_if_marks(t))
         if t.basis == "DIRECT":
             entry = ref
         elif t.basis == "BASIS_SHIFT":

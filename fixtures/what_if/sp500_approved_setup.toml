@@ -1,0 +1,68 @@
+# WHAT-IF FIXTURE, SIMULATION ONLY: never point a runtime at this file, and no service can load it.
+# The top-level `what_if` key below makes the loader refuse it unless its caller passes
+# allow_what_if=True (only an offline replay on a replay-file source in mock mode does); the
+# service builder and the scripts never pass it (docs/MULTI_ASSET_MAPPING.md, "What-if only: an
+# index reference by its last price").
+#
+# The S&P 500 setup the owner approved FOR SIMULATION on 1 December 2026 (DECIDED 64), with the
+# simulation-only reference rule of DECIDED 66. It is NOT an owner approval of a mapping that a
+# service reads: the "approved" lines are what the loader requires of any entry it runs, and they
+# name the fixture, not a person.
+#
+#   reference   the S&P 500 cash index (SPX, IND, CBOE), read by its timestamped LAST price, at most
+#               5 s old by the series' update time (reference_price, max_reference_last_age_seconds;
+#               the series' stamp, not a time of the last alone)
+#   vehicle     SPY shares: 2 per signal, at most 2, at most 2,000 USD; long only
+#   entry       the anchored entry (REFERENCE_AS_COLLAR): 0.994 x R <= last <= 1.003 x R for a long
+#               (favourable 0.6 %, adverse 0.3 %, both inclusive), at most 90 s after publication,
+#               a LIMIT at SPY's own ask, SPY's bid and ask each at most 3 s old
+#   stop        required; at most 3 % from the LIVE index value the entry was decided on
+#               (max_stop_distance_from = "LIVE_REFERENCE")
+#   exits       the stop and the target are index levels, each a market sale of SPY released when
+#               the index crosses it; no backstop
+#   session     regular US hours, 09:30 to 16:00 New York, Monday to Friday: a fixed window that
+#               knows no holiday and no early close (it treats 24 and 25 December 2026 as full days)
+#   basis cap   the anchored rule requires one for a reference-series family; SPY and SPX differ by
+#               about 90 % of the index, so its VALUE is set where it never binds (the setup has
+#               none); its age and skew tests (5 s) still apply
+#
+#   explicit    HELD (explicit_entries = "HOLD"; owner, 1 December 2026, DECIDED 69): an OPEN or
+#   entries     ADD that states an explicit entry price ("long $SPX at 4980") is held at the
+#               mapping stage with MAPPING_EXPLICIT_ENTRY_HELD; nothing is approved, priced or
+#               sent, and the held instruction is recorded as every held action is. An "open now"
+#               instruction that states only a reference level still follows the anchored entry.
+#               Without this key the product would send an explicit entry AT ONCE as a SPY limit
+#               at the ask, with none of the terms above (docs/MULTI_ASSET_MAPPING.md, "An explicit
+#               entry price under the fixture: held")
+version = 2
+what_if = "FIXTURE of the approved S&P 500 setup (DECIDED 64 and 66): simulation only, never for a service"
+
+[[mapping]]
+family = "SPX"
+basis = "REFERENCE_TRIGGER"
+approved = true
+approved_by = "fixture-decided-64-66-simulation-only"
+approved_at = 2026-12-01T15:53:00Z
+note = "WHAT-IF FIXTURE: SPX levels read by the index's last price, SPY shares, exits released by the index. Simulation only; not an owner approval of a mapping a service reads."
+reference = { sec_type = "IND", symbol = "SPX", exchange = "CBOE", currency = "USD" }
+execution = { sec_type = "STK", asset_class = "ETF", symbol = "SPY", exchange = "SMART", currency = "USD", min_tick = "0.01" }
+sizing = { units_per_signal = 2, max_units = 2, max_notional = "2000" }
+session = { policy = "REGULAR_ONLY", timezone = "America/New_York", days = ["MON", "TUE", "WED", "THU", "FRI"], regular = ["09:30-16:00"] }
+reference_trigger = { released_order_type = "MKT", reference_hours = ["09:30-16:00"], require_backstop = false }
+long_only = true
+max_stop_distance = "3%"
+max_stop_distance_from = "LIVE_REFERENCE"
+explicit_entries = "HOLD"
+entry_rule = "REFERENCE_AS_COLLAR"
+
+[mapping.entry_anchor]
+max_adverse_move = "0.3%"
+max_favourable_move = "0.6%"
+max_signal_age_seconds = 90
+anchor_scope = "SINGLE_MARKET_POST"
+max_quote_age_seconds = 3
+reference_price = "LAST"
+max_reference_last_age_seconds = 5
+max_abs_basis = "100000"
+max_basis_age_seconds = 5
+environment = "PAPER"
