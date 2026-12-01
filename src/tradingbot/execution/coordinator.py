@@ -12,8 +12,10 @@ UNRESOLVED after a lost acknowledgement) is looked up at the broker by ``order_r
 terminal REJECTED or CANCELLED state. An entry or add that was submitted is never resent: it stays
 UNRESOLVED, is looked up on every cycle and, after the settle period, opens
 UNKNOWN_OUTCOME_ENTRY_NOT_RESENT for a human while new exposure in its instrument is blocked (review
-F5). An exit is resent only after the settle period and ``exit_no_trace_lookups`` consecutive
-no-trace lookups spread over at least that period. An intent recorded but never submitted (the
+F5). An exit is never sent again under its ref either (rule R, the default exit mode; the bounded
+mode never resends it, as before): its cancel is asked after the settle period and
+``exit_no_trace_lookups`` no-trace lookups, and once the broker's own records prove it ended,
+one replacement may go under ``replacement_ref``. An intent recorded but never submitted (the
 process died before the request) is sent once its entry checks pass again. The reasoning is
 journaled.
 """
@@ -37,6 +39,7 @@ from pydantic import Field, model_validator
 from tradingbot.event_models import ReplaySource, TradeAction
 from tradingbot.execution.broker import (
     ANCHOR_ENVIRONMENTS,
+    TERMINAL_STATUSES,
     WORKING_STATUSES,
     AckLost,
     Broker,
@@ -57,6 +60,7 @@ from tradingbot.execution.broker import (
     broker_environment,
     supports_price_conditions,
 )
+from tradingbot.execution.operator_catalog import attribute_hint, release_phrase
 from tradingbot.execution.store import (
     LEDGER_REVERSAL,
     UNRESOLVED_STATES,
@@ -194,6 +198,118 @@ EXIT_ENDED_AGAIN = "EXIT_ENDED_AGAIN"
 REVIVED_EXIT_CANCEL_ATTEMPTS = 3
 EXIT_REVIVED_CANCEL_REQUESTED = "EXIT_REVIVED_CANCEL_REQUESTED"
 EXIT_CANCELLED_TO_CONFIRM_END = "EXIT_CANCELLED_TO_CONFIRM_END"
+# Default exit mode, review S2 (the resend of an exit of unknown outcome). Before such an exit is
+# sent again under its ref, the bot asks the broker to cancel it (journal RESEND_CANCEL_REQUESTED,
+# then RESEND_CANCEL_RESULT), so a hidden original is ended before a second order can exist. It is
+# sent again only when the broker answers that no such order works and still shows no trace of
+# it; an exit that had been seen working after its end is never sent again. Not sent again (the
+# cancel not confirmed, a revived exit, or the submission budget spent):
+# UNKNOWN_OUTCOME_EXIT_NOT_RESENT, a record the operator settles, blocking new exposure in the
+# instrument; at most RESEND_CANCEL_ATTEMPTS cancels per exit (counted from the journal), then
+# EXIT_NOT_RESENT is journaled and nothing more is asked or journaled per cycle. The broker showed
+# the original after that cancel: it is adopted, never sent again, and if it ends unfilled while
+# the idea still holds a position EXIT_FOUND_BEFORE_RESEND tells the operator (blocking nothing).
+RESEND_CANCEL_ATTEMPTS = 3
+RESEND_CANCEL_REQUESTED = "RESEND_CANCEL_REQUESTED"
+RESEND_CANCEL_RESULT = "RESEND_CANCEL_RESULT"
+EXIT_NOT_RESENT = "EXIT_NOT_RESENT"
+UNKNOWN_OUTCOME_EXIT_NOT_RESENT = "UNKNOWN_OUTCOME_EXIT_NOT_RESENT"
+EXIT_FOUND_BEFORE_RESEND = "EXIT_FOUND_BEFORE_RESEND"
+# Rule R (the owner's decisions 1 and 2 of DECIDED 61, clarified by DECIDED 62; default exit mode
+# only). After a submission whose acknowledgement was lost, no second order is ever sent under the
+# same reference: "not found", elapsed time, an unchanged position and any number of no-trace
+# lookups prove nothing (the RESEND_CANCEL_RESULT "NOT_FOUND" is held back like "UNCONFIRMED").
+# Once the broker's own records prove the original ended (a terminal row for every order sent
+# under its ref, none listed working), the position is confirmed over the reconciliation window,
+# no order that is not the bot's works on the exit side and the publisher's exit still applies,
+# ONE replacement is sent under ``replacement_ref`` (EXIT_REPLACEMENT_RECORDED, written ahead with
+# the new intent in one transaction before anything is submitted). The original plus at most one
+# replacement: never a third order for one publisher exit. When the end is proven but nothing is
+# sent, EXIT_REPLACEMENT_NOT_SENT (a row and a record to acknowledge) says why: SUPERSEDED (a
+# later publisher exit of the idea was submitted: that exit decides; the owner's DECIDED 66: one
+# refused, halted or never sent does not supersede), IDEA_FLAT, OPERATOR_SATISFIED (the operator
+# completed the exit), OPERATOR_TOOK_OVER (any other applied settlement, release or attribution),
+# ALREADY_REPLACED (the ended order is itself the replacement), or the code of the check that
+# refused the replacement.
+EXIT_REPLACEMENT_RECORDED = "EXIT_REPLACEMENT_RECORDED"
+EXIT_REPLACEMENT_NOT_SENT = "EXIT_REPLACEMENT_NOT_SENT"
+EXIT_REPLACEMENT_WAITING = "EXIT_REPLACEMENT_WAITING"
+REPLACEMENT_SUFFIX = ".R1"
+SUPERSEDED, IDEA_FLAT, ALREADY_REPLACED = "SUPERSEDED", "IDEA_FLAT", "ALREADY_REPLACED"
+OPERATOR_SATISFIED, OPERATOR_TOOK_OVER = "OPERATOR_SATISFIED", "OPERATOR_TOOK_OVER"
+# The one alert for shares held without a working stop (DECIDED 62, point 3; default exit mode):
+# after every completed reconciliation cycle (``recover``), for every idea holding shares, either
+# the bot's own working stop covers the whole held quantity and no record of this class is open,
+# or exactly one is. A resting exit commits shares but is no stop cover. HELD_WITHOUT_WORKING_STOP
+# is the whole class: only ``_alert_without_stop``, at the end of the cycle, opens, updates or
+# resolves it, so one stretch without a stop is one record (and one notification), whatever
+# happens inside a cycle. UNPROTECTED_POSITION is not of this class: it is raised and resolved by
+# the protection check exactly as before rule R (blocking, its own text, no count of shares
+# without a stop). The text names three quantities (held; without a working stop; may still be
+# sold or bought by the unresolved or resting exits, this idea's and, in a contract ideas share,
+# the other ideas') and follows them (WITHOUT_STOP_TEXT_CHANGED, one row per change, no new
+# record).
+HELD_WITHOUT_WORKING_STOP = "HELD_WITHOUT_WORKING_STOP"
+WITHOUT_STOP_KINDS = (HELD_WITHOUT_WORKING_STOP,)
+WITHOUT_STOP_TEXT_CHANGED = "WITHOUT_STOP_TEXT_CHANGED"
+UNKNOWN_EXIT_TEXT_CHANGED = "UNKNOWN_EXIT_TEXT_CHANGED"
+# Rule R, review round 4 (the REDUCE case): a stop the upkeep cut because the broker held less
+# than the ledger less every exit that may still work (``_maintain_protection``) is placed again
+# once the evidence allows it (``_return_cut_stops``).
+CUT_STOP_REASON = "the broker holds nothing this order may cover"
+PROTECTIVE_STOP_RETURN_SUBMIT = "PROTECTIVE_STOP_RETURN_SUBMIT"
+
+
+def replacement_ref(order_ref: str) -> str:
+    """The deterministic reference of the one replacement of an exit (rule R, DECIDED 61)."""
+    return f"{order_ref}{REPLACEMENT_SUFFIX}"
+
+
+# Default exit mode, review S2 / D1: an order under an exit's ref listed working while the idea is
+# flat, while the exit has already filled (by another submission under the same ref), beside a
+# second order under that same ref, or (an exit sent again after no-trace lookups) beyond what the
+# broker holds would carry the exit out a second time. It is cancelled and the cancel confirmed
+# (every listed order under the ref; then each of them, by the broker's own order id, unlisted and
+# in the completed orders), at most SURPLUS_EXIT_CANCEL_ATTEMPTS times per exit. The
+# operator is told once (SURPLUS_EXIT_ORDER, a record to acknowledge); an unconfirmed cancel opens
+# EXIT_CANCEL_UNCONFIRMED, resolved on that same evidence. A FILLED exit is never revived. The
+# confirmed end is evidence for every attempt only when it ended as many orders as were submitted.
+SURPLUS_EXIT_CANCEL_ATTEMPTS = 3
+SURPLUS_EXIT_ORDER = "SURPLUS_EXIT_ORDER"
+SURPLUS_EXIT_CANCEL_REQUESTED = "SURPLUS_EXIT_CANCEL_REQUESTED"
+SURPLUS_EXIT_CANCELLED = "SURPLUS_EXIT_CANCELLED"
+SURPLUS_EXIT_NOT_CANCELLED = "SURPLUS_EXIT_NOT_CANCELLED"
+# Review round 2, S1: the surplus cancel's own record (default mode only; not the bounded mode's
+# or review S1's EXIT_CANCEL_UNCONFIRMED, which other rules resolve on other evidence). EVIDENCE
+# class, blocks new exposure in the instrument (the order may still work beside a flat contract),
+# resolved only by a confirmed cancel or once each order it named is unlisted and in the
+# completed orders.
+SURPLUS_EXIT_CANCEL_UNCONFIRMED = "SURPLUS_EXIT_CANCEL_UNCONFIRMED"
+# The owner's decision on review c20a (default mode): while an earlier exit's cancel is unconfirmed
+# (EXIT_CANCEL_UNCONFIRMED of review S1, or SURPLUS_EXIT_CANCEL_UNCONFIRMED), its last known
+# unfilled quantity counts as committed, and a later exit that together with it could exceed the
+# position is refused (EXIT_NOT_NETTED, problem UNCONFIRMED_EXIT_WOULD_OVERCOMMIT). When that
+# refusal leaves shares without a working stop, this record (EVIDENCE, blocking new exposure in the
+# instrument) tells the operator at once: the held quantity, the unresolved order and the action.
+EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT = "EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT"
+UNCONFIRMED_EXIT_WOULD_OVERCOMMIT = "UNCONFIRMED_EXIT_WOULD_OVERCOMMIT"
+# The owner's decision on the stop after a manual settlement (default mode): a settlement alone
+# never places a stop. It is placed again only when the broker's own records show the settled exit
+# can no longer execute (a terminal row for each submission, none listed working), the position is
+# confirmed over the reconciliation window, and every working order on the contract is accounted
+# for (only the uncovered quantity). Otherwise this record (EVIDENCE, blocking new exposure in the
+# instrument) leaves protection to the operator and says why.
+STOP_WITHHELD_AFTER_SETTLEMENT = "STOP_WITHHELD_AFTER_SETTLEMENT"
+# Round 3, review B2: the rule holds for EVERY settled exit (a REDUCE whose netting only resized
+# the stop as much as a CLOSE whose netting cancelled it). Until this row records that the broker's
+# own records proved its end, an exit settled NOT_AT_BROKER or CANCELLED counts as committed for
+# its last known unfilled quantity (``_maybe_live_exits``): the stop is never sized up beside it.
+SETTLED_EXIT_END_PROVEN = "SETTLED_EXIT_END_PROVEN"
+# Journaled when the withheld record's missing condition changes (its text follows it; once per
+# change, never per sync).
+STOP_WITHHELD_REASON = "STOP_WITHHELD_REASON"
+# The open records whose exit may still work although its intent has ended (default mode).
+LIVE_RECORD_KINDS = ("EXIT_CANCEL_UNCONFIRMED", "SURPLUS_EXIT_CANCEL_UNCONFIRMED")
 # Touch mode: once the netting has cleared the way (the stop's cancel confirmed, the position
 # unchanged), the exit is priced again from fresh reads for at most this long, one every
 # EXIT_REQUOTE_INTERVAL_SECONDS (at least one read); none usable: nothing is sent (EXIT_WITHOUT_QUOTE,
@@ -218,6 +334,37 @@ SETTLEMENT_DIFFERS_FROM_BROKER = "SETTLEMENT_DIFFERS_FROM_BROKER"
 QUANTITY_DIFFERS = "QUANTITY_DIFFERS"
 # The intent reasons an operator settlement that declared no (further) fill leaves behind.
 SETTLED_WITHOUT_FILL_REASONS = ("OPERATOR_SETTLED_NOT_AT_BROKER", "OPERATOR_SETTLED_CANCELLED")
+# The owner's decision 61, point 3 (default exit mode): the two operator releases
+# (execution.settlement). OPERATOR_RELEASE_ATTESTED: the owner attested an exit absent at the
+# broker for every client; it stands in for the terminal records only. ATTESTED_EXIT_RELEASED:
+# journaled once, by a normal cycle, when that exit stops counting as committed (the position
+# confirmed over the window, every exit-side order the bot's own, nothing seen under its ref).
+# ATTESTATION_VOID: anything under the ref seen at the broker after the attestation; the
+# attestation never counts again. OPERATOR_EXECUTION_ATTRIBUTED: one row per broker execution an
+# operator allocated to an idea. Both releases journal a refusal under their own name with status
+# REFUSED (the owner's decision 62): every reader takes only status APPLIED.
+# SETTLED_EXIT_WHILE_FLAT: the text of a flat idea's OPERATOR_SETTLEMENT_UNVERIFIED changed to
+# say that its settled exit may still work (journaled once per change).
+OPERATOR_RELEASE_ATTESTED = "OPERATOR_RELEASE_ATTESTED"
+ATTESTED_EXIT_RELEASED = "ATTESTED_EXIT_RELEASED"
+ATTESTATION_VOID = "ATTESTATION_VOID"
+OPERATOR_EXECUTION_ATTRIBUTED = "OPERATOR_EXECUTION_ATTRIBUTED"
+SETTLED_EXIT_WHILE_FLAT = "SETTLED_EXIT_WHILE_FLAT"
+RELEASE_EVENTS = (OPERATOR_RELEASE_ATTESTED, ATTESTED_EXIT_RELEASED, ATTESTATION_VOID)
+# The operator's applied interventions that take an exit over (DECIDED 62, point 2): the
+# settlement's rows, the attestation release and the execution attribution. Only a row whose
+# ``status`` is APPLIED counts: a refused release or attribution is journaled under the same event
+# with status REFUSED, a refused settlement is OPERATOR_ACTION_REFUSED, and an acknowledgement is
+# not one of these events. The releases' names are the constants above (one source).
+TAKEOVER_EVENTS = ("OPERATOR_SETTLEMENT", "OPERATOR_SETTLEMENT_CORRECTED",
+                   OPERATOR_RELEASE_ATTESTED, OPERATOR_EXECUTION_ATTRIBUTED)
+# The records ``_maintain_protection`` resolves once an idea is flat (an attribution that
+# flattened an idea makes the next cycle visit it; see ``_attributed_upkeep``).
+FLAT_RESOLVED_KINDS = (
+    "UNPROTECTED_POSITION", "PROTECTION_UNVERIFIED", "PROTECTIVE_TARGET_NOT_REPLACED",
+    "EXIT_SEEN_AFTER_ITS_END", "EXIT_CANCELLED_TO_CONFIRM_END", "EXIT_FOUND_BEFORE_RESEND",
+    "EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT", "STOP_WITHHELD_AFTER_SETTLEMENT",
+)
 # The broker session dropped (runtime service): new exposure everywhere is refused until the
 # session is back, a full sync has succeeded and a reconciliation shows nothing unexplained.
 BROKER_RECONNECT_PENDING = "BROKER_RECONNECT_PENDING"
@@ -236,6 +383,10 @@ INSTRUMENT_BLOCKING_KINDS = (
     OPERATOR_SETTLEMENT_UNVERIFIED,
     SETTLED_INTENT_CONTRADICTED,
     SETTLEMENT_DIFFERS_FROM_BROKER,  # only with QUANTITY_DIFFERS (see _instrument_block)
+    UNKNOWN_OUTCOME_EXIT_NOT_RESENT,  # default exit mode only (review S2)
+    SURPLUS_EXIT_CANCEL_UNCONFIRMED,  # default exit mode only (review S2, round 2 S1)
+    EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT,  # default exit mode only (owner, review c20a)
+    STOP_WITHHELD_AFTER_SETTLEMENT,  # default exit mode only (owner, stop after settlement)
 )
 # An open exception of one of these kinds (no idea) blocks every OPEN and ADD (BROKER_UNREADABLE).
 ACCOUNT_BLOCKING_KINDS = (BROKER_STATE_UNKNOWN, BROKER_RECONNECT_PENDING)
@@ -497,14 +648,40 @@ class _ExitMarks:
     (EXIT_STOP_CANCELLED) after the last of them, ``revived`` and ``ended_again`` count the times
     it was seen working after its end (EXIT_SEEN_AFTER_ITS_END) and then had that end confirmed
     (EXIT_ENDED_AGAIN: its own fill or a confirmed cancel, review S1), ``cancels`` the cancels the
-    bot asked to confirm such an end (EXIT_REVIVED_CANCEL_REQUESTED)."""
+    bot asked to confirm such an end (EXIT_REVIVED_CANCEL_REQUESTED).
+
+    Default mode, review S2: ``resend_cancels`` counts the cancels asked before a resend
+    (RESEND_CANCEL_REQUESTED); ``surplus_cancels`` the cancels asked of an order under this ref
+    listed working beside a flat idea, after the exit filled, or beside a second order under the
+    ref (SURPLUS_EXIT_CANCEL_REQUESTED), ``surplus_ids`` the broker's ids of the orders listed
+    then (their end is the evidence that resolves an unconfirmed cancel). EXIT_NOT_RESENT and
+    SURPLUS_EXIT_ORDER are kept in ``events`` (each said once). ``unsent_since_cancel``: a cancel
+    before a resend was asked and no resend followed it (NO_TRACE_AT_BROKER clears it): if the
+    exit then ends unfilled, the publisher's exit was not carried out (EXIT_FOUND_BEFORE_RESEND).
+    SURPLUS_EXIT_CANCELLED is broker evidence for every attempt only when it confirmed the end of
+    at least as many orders as the exit had submissions (its ``every_submission``).
+    ``not_resent_why``: why the exit was held back for good (EXIT_NOT_RESENT's reason: the budget
+    spent, a revived exit, or the cancel bound), so its record can be opened again with the true
+    text after a re-hidden adoption (review round 2, S2).
+
+    Round 3: ``settled`` (its last OPERATOR_SETTLEMENT declared it NOT_AT_BROKER or CANCELLED) and
+    ``proven`` (SETTLED_EXIT_END_PROVEN since: the broker's records proved its end), for the
+    owner's settlement rule (review B2); ``surplus_left`` the remaining journaled on its last
+    surplus row (SURPLUS_EXIT_ORDER, _CANCEL_REQUESTED or _NOT_CANCELLED), counted while its
+    cancel is unconfirmed even when the exit itself has filled (review S-B)."""
 
     EVENTS = ("EXIT_STOP_CANCELLED", "PROTECTIVE_STOP_REPLACE_SUBMIT", "EXIT_EXPIRY_CANCEL_REQUESTED",
               "PROTECTIVE_STOP_NOT_REPLACED", "SUBMIT", "ACK", SUBMIT_ERROR, "ADOPTED_FROM_BROKER",
               "OPERATOR_SETTLEMENT", "NO_TRACE_AT_BROKER", "EXIT_STATE_UNKNOWN",
-              EXIT_SEEN_AFTER_ITS_END, EXIT_ENDED_AGAIN, EXIT_REVIVED_CANCEL_REQUESTED)
-    __slots__ = ("cancels", "ended_again", "events", "idea", "inferred_absent", "owed", "pending",
-                 "replaced", "revived", "skipped")
+              EXIT_SEEN_AFTER_ITS_END, EXIT_ENDED_AGAIN, EXIT_REVIVED_CANCEL_REQUESTED,
+              RESEND_CANCEL_REQUESTED, EXIT_NOT_RESENT, SURPLUS_EXIT_ORDER,
+              SURPLUS_EXIT_CANCEL_REQUESTED, SURPLUS_EXIT_CANCELLED, SURPLUS_EXIT_NOT_CANCELLED,
+              SETTLED_EXIT_END_PROVEN, RESEND_CANCEL_RESULT, EXIT_REPLACEMENT_RECORDED,
+              EXIT_REPLACEMENT_NOT_SENT, ATTESTED_EXIT_RELEASED)
+    __slots__ = ("cancel_answer", "cancels", "ended_again", "events", "idea", "inferred_absent",
+                 "not_resent_why", "not_sent", "owed", "pending", "proven", "replaced",
+                 "replacement", "resend_cancels", "revived", "settled", "skipped",
+                 "surplus_cancels", "surplus_ids", "surplus_left", "unsent_since_cancel")
 
     def __init__(self, idea: str | None):
         self.idea = idea
@@ -513,7 +690,18 @@ class _ExitMarks:
         self.pending = 0
         self.inferred_absent = False
         self.replaced = self.revived = self.ended_again = self.cancels = 0
+        self.resend_cancels = self.surplus_cancels = 0
+        self.surplus_ids: tuple[str, ...] = ()
         self.owed = False
+        self.unsent_since_cancel = False
+        self.not_resent_why: str | None = None
+        self.settled = self.proven = False
+        self.surplus_left = 0
+        # Rule R: the last answer to a cancel asked before a resend (for the record's text); a
+        # replacement recorded for this exit (EXIT_REPLACEMENT_RECORDED); the decision that none
+        # is sent (EXIT_REPLACEMENT_NOT_SENT).
+        self.cancel_answer: str | None = None
+        self.replacement = self.not_sent = False
 
     def may_restore(self) -> bool:
         """The idea's stop is owed by this exit and may be placed again: once after the exit
@@ -535,8 +723,41 @@ class _ExitMarks:
             self.ended_again += 1
         elif e.event == EXIT_REVIVED_CANCEL_REQUESTED:
             self.cancels += 1
+        elif e.event == RESEND_CANCEL_REQUESTED:
+            self.resend_cancels += 1
+            self.unsent_since_cancel = True
+        elif e.event == EXIT_NOT_RESENT:
+            self.not_resent_why = e.detail.get("why")
+        elif e.event == RESEND_CANCEL_RESULT:
+            self.cancel_answer = e.detail.get("answer")
+        elif e.event == EXIT_REPLACEMENT_RECORDED:
+            self.replacement = True
+        elif e.event == EXIT_REPLACEMENT_NOT_SENT:
+            self.not_sent = True
+        elif e.event == ATTESTED_EXIT_RELEASED:
+            # The release (the owner's decision 61, point 3): once a normal cycle releases an
+            # attested exit, no attempt of it is pending any more and its stop may come back
+            # (``_restore_stop``), exactly as after an operator settlement.
+            self.pending, self.inferred_absent = 0, False
+        elif e.event == SURPLUS_EXIT_CANCEL_REQUESTED:
+            self.surplus_cancels += 1
+            self.surplus_ids = tuple(e.detail.get("broker_order_ids") or ())
+            self.surplus_left = int(e.detail.get("remaining") or 0)
+        elif e.event == SURPLUS_EXIT_NOT_CANCELLED:
+            self.surplus_ids = tuple(e.detail.get("broker_order_ids") or ())
+            self.surplus_left = int(e.detail.get("remaining") or 0)
+        elif e.event == SURPLUS_EXIT_ORDER:
+            self.surplus_left = int(e.detail.get("remaining") or 0)
+        elif e.event == SETTLED_EXIT_END_PROVEN:
+            self.proven = True
+        elif e.event == SURPLUS_EXIT_CANCELLED:
+            if e.detail.get("every_submission"):
+                # As many orders under the ref as the exit had submissions were confirmed ended
+                # (unlisted, each in the completed orders by its broker id): broker evidence for
+                # every attempt, as an adoption is (review S2).
+                self.pending, self.inferred_absent = 0, False
         elif e.event == "PROTECTIVE_STOP_NOT_REPLACED":
-            self.skipped.add(e.detail.get("reason"))
+            self.skipped.add(e.detail.get("key") or e.detail.get("reason"))
         elif e.event == "SUBMIT":
             self.pending += 1
         elif e.event in ("ACK", SUBMIT_ERROR):
@@ -545,10 +766,13 @@ class _ExitMarks:
             self.pending = 0
         elif e.event == "OPERATOR_SETTLEMENT":
             self.pending, self.inferred_absent = 0, False
+            self.settled = e.detail.get("outcome") in ("NOT_AT_BROKER", "CANCELLED")
+            self.proven = False
         elif e.event == "NO_TRACE_AT_BROKER":
             if self.pending:
                 self.inferred_absent = True
             self.pending = 0
+            self.unsent_since_cancel = False
         elif e.event == "EXIT_STATE_UNKNOWN":
             self.pending = max(self.pending, 1)
         self.events.add(e.event)
@@ -583,6 +807,34 @@ class ExecutionCoordinator:
         # a restart restarts it; a failed sync neither counts nor restarts it, review C3).
         self._revived_refs: set[str] = set()
         self._ended_reads: dict[str, list[datetime]] = {}
+        # The owner's settlement rule (default mode): per contract, the consecutive successful
+        # position reads of one same value, as (time, net), whatever the ledger says (in memory:
+        # a different value, a failed read or a restart starts it again).
+        self._held_runs: dict[str, list[tuple[datetime, int]]] = {}
+        # Review S2 (default mode): the exit refs whose last surplus cancel is not confirmed yet
+        # (derived from the marks, so rebuilt after a start).
+        self._surplus_unconfirmed: set[str] = set()
+        # Round 3, review B2 (default mode): the refs settled NOT_AT_BROKER or CANCELLED whose end
+        # the broker has not proven yet (derived from the marks); the withheld record's current
+        # text per ref (so it is rewritten only when its condition changes); and, during a sync's
+        # protection phase, the open unconfirmed-cancel records read once for every idea.
+        self._settled_open: set[str] = set()
+        self._withheld_text: dict[str, str] = {}
+        self._live_records: list[tuple[str, str | None, str | None]] | None = None
+        # Rule R (default mode, in memory): the replacements the last sync proved due, as (the
+        # ended exit's ref, quantity), sent by ``recover`` after that sync; the exits whose
+        # replacement question is closed for good (filled, or decided); per idea, what the bot's
+        # own working stop covered at the last protection check (None: not checked since, e.g.
+        # the broker was unreadable); the stops the upkeep cut for want of broker cover (stop ref
+        # -> idea), read incrementally from the journal.
+        self._due_replacements: list[tuple[str, int]] = []
+        self._replacement_closed: set[str] = set()
+        self._stop_cover: dict[str, int] = {}
+        # Acceptance N-1 (default mode, the alert's text only): per idea, what its protective
+        # orders listed at the last protection check may still sell (a bracket once).
+        self._protective_cover: dict[str, int] = {}
+        self._cut_stops: dict[str, str] = {}
+        self._cut_seq = 0
         # Risk gates (tradingbot.risk): each mapped family's risk terms, and the owner's per-unit
         # initial margin by execution symbol, set by the runtime from the mapping. Read only
         # under a [risk] table (``policy.risk``).
@@ -748,6 +1000,12 @@ class ExecutionCoordinator:
         if not self.sync():
             # Never swallowed (review F1): the caller must not act on a ledger it cannot verify.
             raise BrokerUnreadable("broker state could not be read; recovery incomplete")
+        if self.config.exit_validity_seconds is None:
+            # Rule R (default mode): the replacements this cycle's last sync proved due, then the
+            # one alert for held shares without a working stop, so that it holds after every
+            # completed reconciliation cycle.
+            self._send_due_replacements()
+            self._alert_without_stop()
         return out
 
     def sync(self, *, _rerun: bool = True, record_only: bool = False) -> bool:
@@ -757,6 +1015,7 @@ class ExecutionCoordinator:
         contradictions) but send, amend and cancel nothing; protective upkeep and housekeeping
         cancels are left to the next normal sync (an operator settlement uses this)."""
         now = self.clock()
+        self._due_replacements = []  # proven again by this sync, or not at all
         try:
             fills = self.broker.executions()
             open_orders = self.broker.open_orders()
@@ -765,7 +1024,7 @@ class ExecutionCoordinator:
             completed = self.broker.completed_orders(
                 since=now - timedelta(seconds=self.config.lookup_horizon_seconds)
             )
-            self.broker.positions()
+            positions_read = self.broker.positions()
         except BrokerError as exc:
             # Review C3: a failed sync neither counts as a read of a revived exit nor restarts
             # the count (it is evidence of neither); only a read that lists it working does.
@@ -773,6 +1032,9 @@ class ExecutionCoordinator:
             return False
         if self.store.resolve_exceptions(now, BROKER_STATE_UNKNOWN, idea_id=None):
             self.store.log(now, "BROKER_STATE_RESTORED", rule="full broker sync succeeded")
+        for key in list(self._held_runs):  # this read joins each watched contract's run
+            self._note_held(key, sum(p.quantity for p in positions_read
+                                     if p.contract.contract_key == key), now)
         ours = {o.order_ref: o for o in self.store.orders()}
         touched: set[str] = set()
         for f in fills:
@@ -815,6 +1077,9 @@ class ExecutionCoordinator:
             asked = True
         if _rerun and self._cancel_revived_exits(now):
             asked = True
+        if _rerun and self._cancel_surplus_exits(open_orders, completed, ours, now,
+                                                  positions_read):
+            asked = True
         if _rerun and self.halted() and self._cancel_entries_for_halt(open_orders):
             asked = True
         if asked and _rerun:
@@ -825,12 +1090,21 @@ class ExecutionCoordinator:
         # After the fills and order states above: an exit that ended without flattening its idea
         # gives the idea its stop back (bounded mode: also an exit ended on its expiry cancel is
         # stamped), before protection is checked below. Both exit modes.
-        self._settle_ended_exits()
-        positions = {p.idea_id: p for p in self.store.positions()}
-        for idea_id in sorted(
-            touched | {i for i, p in positions.items() if p.status in ("OPEN", "PENDING")}
-        ):
-            self._maintain_protection(idea_id)
+        if self.config.exit_validity_seconds is None:
+            self._live_records = self.store.open_exception_refs(LIVE_RECORD_KINDS)
+        try:
+            self._settle_ended_exits(open_orders, completed, positions_read)
+            if self.config.exit_validity_seconds is None:
+                self._return_cut_stops(open_orders, completed, positions_read)
+            positions = {p.idea_id: p for p in self.store.positions()}
+            for idea_id in sorted(
+                touched | {i for i, p in positions.items() if p.status in ("OPEN", "PENDING")}
+            ):
+                self._maintain_protection(idea_id)
+            if self.config.exit_validity_seconds is None:
+                self._evaluate_replacements(open_orders, completed, positions_read)
+        finally:
+            self._live_records = None
         return True
 
     def _cancel_stopped_out_entries(self, open_orders: list[BrokerOrder]) -> bool:
@@ -964,7 +1238,9 @@ class ExecutionCoordinator:
                 self.store.log(self.clock(), EXIT_CANCEL_UNCONFIRMED, order_ref=ref, idea_id=idea)
         return asked
 
-    def _settle_ended_exits(self) -> None:
+    def _settle_ended_exits(self, open_orders: list[BrokerOrder] | None = None,
+                            completed: list[BrokerOrder] | None = None,
+                            positions_read: list | None = None) -> None:
         """Both exit modes, every sync, after the fills and order states are applied.
 
         1. Bounded mode only (no exit is cancelled for its expiry otherwise): every exit whose
@@ -979,13 +1255,14 @@ class ExecutionCoordinator:
            ``_revived_exits_ended`` and ``_cancel_revived_exits``).
            Nothing is placed while any exit of the idea is working, recorded, unresolved or of
            unknown outcome (``_restore_stop`` and the open-exception check here). In the default
-           mode an exit of unknown outcome stays UNRESOLVED until it is adopted or resent, so it
-           counts as live throughout (``committed_exit_quantity``)."""
+           mode an exit of unknown outcome stays UNRESOLVED until it is adopted, resent or
+           settled, so it counts as live throughout (``committed_exit_quantity``)."""
         terminal = frozenset({IntentState.CANCELLED, IntentState.FILLED, IntentState.REJECTED,
                               IntentState.REFUSED, IntentState.HALTED})
         now = self.clock()
         unknown = {e.idea_id for e in self.store.exceptions(open_only=True)
-                   if e.kind in (EXIT_CANCEL_UNCONFIRMED, EXIT_OUTCOME_UNKNOWN)}
+                   if e.kind in (EXIT_CANCEL_UNCONFIRMED, EXIT_OUTCOME_UNKNOWN,
+                                 SURPLUS_EXIT_CANCEL_UNCONFIRMED)}
         # Review SHOULD FIX 2: only the exits that can still owe something are read. Step 1 needs
         # the exits whose expiry cancel was asked (bounded mode only); step 2 the marked exits that
         # have not had their stop placed again, of an idea that holds a position (or whose
@@ -995,8 +1272,13 @@ class ExecutionCoordinator:
         holding = {p.idea_id for p in self.store.positions() if p.quantity > 0}
         holding |= {e.idea_id for e in self.store.exceptions(open_only=True)
                     if e.kind == EXIT_FILLS_NOT_APPLIED}
+        if self._settled_open and open_orders is not None \
+                and self.config.exit_validity_seconds is None:
+            self._prove_settled_exits(open_orders, completed or [], positions_read or [], marks)
+            marks = self._refresh_exit_marks()
+        # A settled exit whose end is not proven yet places nothing (the owner's settlement rule).
         refs = {r for r, m in marks.items() if "EXIT_EXPIRY_CANCEL_REQUESTED" in m.events
-                or (m.may_restore() and m.idea in holding)}
+                or (m.may_restore() and m.idea in holding)} - self._settled_open
         for intent in self.store.intents_for(refs):
             if intent.state not in terminal or intent.action not in (Action.REDUCE, Action.CLOSE):
                 continue
@@ -1008,7 +1290,8 @@ class ExecutionCoordinator:
                     self.store.log(now, "EXIT_CANCEL_SETTLED", order_ref=intent.order_ref,
                                    idea_id=intent.idea_id, state=intent.state.value)
                     unknown = {e.idea_id for e in self.store.exceptions(open_only=True)
-                               if e.kind in (EXIT_CANCEL_UNCONFIRMED, EXIT_OUTCOME_UNKNOWN)}
+                               if e.kind in (EXIT_CANCEL_UNCONFIRMED, EXIT_OUTCOME_UNKNOWN,
+                                             SURPLUS_EXIT_CANCEL_UNCONFIRMED)}
                 if intent.state == IntentState.CANCELLED \
                         and EXIT_UNFILLED_CANCELLED not in intent.reasons:
                     self.store.set_state(intent.order_ref, intent.state, now,
@@ -1018,7 +1301,8 @@ class ExecutionCoordinator:
                                    filled=self.store.filled_quantity(intent.order_ref))
             if intent.state == IntentState.FILLED:
                 continue  # review B1 (a): never a stop again after an exit reported FILLED
-            if marks[intent.order_ref].may_restore() and intent.idea_id not in unknown:
+            m = marks[intent.order_ref]
+            if m.may_restore() and intent.idea_id not in unknown:
                 self._restore_stop(intent)
 
     def _ended_exits_seen_working(self, open_orders: list[BrokerOrder], now: datetime) -> set[str]:
@@ -1046,6 +1330,12 @@ class ExecutionCoordinator:
                     or intent.state in UNRESOLVED_STATES | {IntentState.WORKING} \
                     or any(r in SETTLED_WITHOUT_FILL_REASONS for r in intent.reasons):
                 continue  # an operator-settled one: _settlement_contradictions decides it
+            if self._surplus_reason(intent, [seen[intent.order_ref]]) is not None:
+                # Review S2 / D1: never revived when it has filled (by another submission under
+                # its ref) or its idea is flat, whatever the listed order has left: such an order
+                # is cancelled instead (``_cancel_surplus_exits``; one with nothing left cannot
+                # fill and is only not revived).
+                continue
             o, m = seen[intent.order_ref], marks[intent.order_ref]
             reasons = intent.reasons if EXIT_SEEN_AFTER_ITS_END in intent.reasons \
                 else [*intent.reasons, EXIT_SEEN_AFTER_ITS_END]
@@ -1173,7 +1463,11 @@ class ExecutionCoordinator:
                       "asked the broker to cancel it, and the cancel was not confirmed (the "
                       "request failed or was not acknowledged, the order was still listed, or "
                       "the broker could not be read). It may still be working or may have "
-                      "filled. Nothing is placed for this idea meanwhile; the bot asks again "
+                      "filled. Meanwhile its unfilled quantity counts as working: no stop is "
+                      "placed or sized up beside it, and a later publisher close that together "
+                      "with it could exceed the position is refused (the owner's rule: the "
+                      "publisher's exit may be missed rather than open a position on the other "
+                      "side). The bot asks again "
                       f"after the broker has again shown it ended on "
                       f"{self.config.exit_no_trace_lookups} reads over "
                       f"{self.config.settle_seconds:g} s, at most {REVIVED_EXIT_CANCEL_ATTEMPTS} "
@@ -1279,6 +1573,286 @@ class ExecutionCoordinator:
                 "for this idea, no stop works for it. Check the exit order at the broker; protect "
                 "or exit by hand. Resolves when the idea is flat.")
 
+    def _surplus_reason(self, intent: Intent, listed: list[BrokerOrder]) -> str | None:
+        """Default mode, review S2 / D1: why the orders ``listed`` working under this exit's ref
+        would carry it out a second time, or None. Every such order is cancelled
+        (``_cancel_surplus_exits``) and an exit in that state is never revived. Orders are
+        counted by the broker's own id (review round 2, N4: one order listed twice is one)."""
+        distinct = len({o.broker_order_id for o in listed})
+        if distinct > 1:
+            return (f"{distinct} orders are listed working under this one ref (a second "
+                    "submission beside an original the broker had not shown)")
+        filled = self.store.filled_quantity(intent.order_ref)
+        if intent.state == IntentState.FILLED or filled >= intent.quantity > 0:
+            return (f"the exit has already filled ({filled} of {intent.quantity}), by another "
+                    "submission under the same ref")
+        pos = self.store.position(intent.idea_id)
+        if pos is not None and pos.quantity <= 0 and pos.status != "PENDING":
+            return "its idea is flat in the ledger"
+        return None
+
+    def _cancel_surplus_exits(self, open_orders: list[BrokerOrder], completed: list[BrokerOrder],
+                              ours: dict[str, OrderRow], now: datetime,
+                              positions: list | None = None) -> bool:
+        """Default exit mode, review S2 / D1: an order listed working under an exit's ref while
+        its idea is flat, after the exit has filled, beside a second order under that ref, or
+        (a resent exit) beyond what the broker holds on corroborated reads is cancelled, every
+        listed order under the ref, and the cancel confirmed (each of those orders, by the
+        broker's own id, no longer listed and in the completed orders). The operator is told
+        once (SURPLUS_EXIT_ORDER); an unconfirmed cancel opens SURPLUS_EXIT_CANCEL_UNCONFIRMED
+        (its own kind, review round 2 S1), resolved only by a confirmed cancel or, at a later
+        read, once each order it named is unlisted and in the completed orders. At most
+        SURPLUS_EXIT_CANCEL_ATTEMPTS cancels per exit; then nothing more is asked or journaled.
+        An operator-settled exit is treated the same (its contradiction is also recorded by
+        ``_settlement_contradictions``). Returns True when a cancel was asked (the caller
+        re-reads). Costs nothing unless an exit's order is listed working or such a cancel is
+        outstanding."""
+        if self.config.exit_validity_seconds is not None:
+            return False
+        listed: dict[str, dict[str, BrokerOrder]] = {}
+        for o in open_orders:
+            row = ours.get(o.order_ref)
+            if row is not None and row.role == Role.EXIT and o.remaining > 0:
+                # One entry per broker id (review round 2, N4); nothing left: it cannot fill.
+                listed.setdefault(o.order_ref, {})[o.broker_order_id] = o
+        marks = self._refresh_exit_marks()
+        asked = False
+        waiting = self._surplus_unconfirmed - set(listed)
+        for intent in self.store.intents_for(waiting):
+            # An earlier cancel was not confirmed and the ref is unlisted now: resolved once
+            # every order then listed is in the completed orders (by the broker's own id).
+            ref = intent.order_ref
+            ids = set(marks[ref].surplus_ids)
+            if not self._orders_ended(ids, open_orders, completed):
+                continue
+            ended = {o.broker_order_id: o.status.value for o in completed
+                     if o.broker_order_id in ids}
+            self.store.resolve_exceptions(now, SURPLUS_EXIT_CANCEL_UNCONFIRMED,
+                                          idea_id=intent.idea_id, order_ref=ref)
+            self.store.log(now, SURPLUS_EXIT_CANCELLED, order_ref=ref, idea_id=intent.idea_id,
+                           evidence="no longer listed working; ended at the broker as "
+                           + ", ".join(f"#{k} {v}" for k, v in sorted(ended.items())),
+                           ended=ended, broker_order_ids=sorted(ids),
+                           every_submission=len(ids) >= intent.attempts)
+        if not listed:
+            return False
+        for intent in self.store.intents_for(set(listed)):
+            ref, idea = intent.order_ref, intent.idea_id
+            orders = list(listed[ref].values())
+            if intent.action not in (Action.REDUCE, Action.CLOSE):
+                continue
+            # An operator-settled exit is not skipped: its order listed beside a flat idea is
+            # cancelled like any other (the settlement-contradiction rule records the
+            # contradiction as well; cancelling it only removes risk).
+            m = marks.setdefault(ref, _ExitMarks(idea))
+            why = self._surplus_reason(intent, orders) or self._resend_beyond_held(
+                intent, orders, m, positions)
+            if why is None:
+                continue
+            left = sum(o.remaining for o in orders)
+            ids = sorted(listed[ref])
+            if SURPLUS_EXIT_ORDER not in m.events:
+                # Raised first, then journaled (review round 2, N3): a crash between the two
+                # raises nothing twice and journals it at the next sighting.
+                self.store.raise_exception(
+                    now, SURPLUS_EXIT_ORDER,
+                    f"{intent.action.value} {intent.quantity} ({ref}): the broker listed "
+                    f"{len(orders)} order(s) under this exit's ref working ({left} left) although "
+                    f"{why}. Such an order would carry this exit out a second time, beyond what "
+                    "it was for: out of what the idea still holds, out of another idea's shares "
+                    "in the contract, or as a position on the other side. So the bot cancels "
+                    "every order listed under this ref and confirms the cancel (at most "
+                    f"{SURPLUS_EXIT_CANCEL_ATTEMPTS} times). While "
+                    "SURPLUS_EXIT_CANCEL_UNCONFIRMED is open for this ref the cancel is not "
+                    "confirmed: check the broker and cancel it by hand. If LEDGER_REVERSAL is "
+                    "open for this idea, it filled first. "
+                    + ("" if intent.state == IntentState.FILLED
+                       or self.store.filled_quantity(ref) >= intent.quantity else
+                       "The exit had not filled: if the idea still holds a position, this exit "
+                       "is not carried out for what it holds; exit by hand if it should be. ")
+                    + "Acknowledge once read.",
+                    idea_id=idea, order_ref=ref)
+                self.store.log(now, SURPLUS_EXIT_ORDER, order_ref=ref, idea_id=idea, why=why,
+                               listed=len(orders), remaining=left, state=intent.state.value,
+                               rule="an exit order that would carry the exit out a second "
+                               "time is cancelled")
+                m.events.add(SURPLUS_EXIT_ORDER)
+            if m.surplus_cancels >= SURPLUS_EXIT_CANCEL_ATTEMPTS:
+                detail = (f"{intent.action.value} {intent.quantity} ({ref}): an order under this "
+                          f"exit's ref is listed working ({left} left) although {why}, and the bot "
+                          f"has already asked {SURPLUS_EXIT_CANCEL_ATTEMPTS} times to cancel such "
+                          "orders: it asks no more. Cancel it by hand at the broker. New exposure "
+                          "in this instrument is blocked meanwhile. Resolves when the broker no "
+                          "longer lists it and shows it in its completed orders.")
+                if self.store.raise_exception(now, SURPLUS_EXIT_CANCEL_UNCONFIRMED, detail,
+                                              idea_id=idea, order_ref=ref):
+                    self.store.log(now, SURPLUS_EXIT_NOT_CANCELLED, order_ref=ref, idea_id=idea,
+                                   bound=SURPLUS_EXIT_CANCEL_ATTEMPTS, remaining=left,
+                                   broker_order_ids=ids)
+                continue
+            asked = True
+            self.store.log(now, SURPLUS_EXIT_CANCEL_REQUESTED, order_ref=ref, idea_id=idea,
+                           attempt=m.surplus_cancels + 1, listed=len(orders), remaining=left,
+                           broker_order_ids=ids, rule="cancelled and confirmed: each order "
+                           "unlisted and in the completed orders")
+            if self._cancel_all_confirmed(ref, idea, set(ids)):
+                self.store.resolve_exceptions(self.clock(), SURPLUS_EXIT_CANCEL_UNCONFIRMED,
+                                              idea_id=idea, order_ref=ref)
+                self.store.log(self.clock(), SURPLUS_EXIT_CANCELLED, order_ref=ref,
+                               idea_id=idea, evidence="cancel confirmed", broker_order_ids=ids,
+                               every_submission=len(ids) >= intent.attempts)
+                if ref in self._revived_refs:  # also the confirmed end review S1 waits for
+                    self._ended_reads.pop(ref, None)
+                    self._record_end_again(self.store.intent(ref), m, self.clock(),
+                                           evidence="cancel confirmed", broker_status=None)
+                continue
+            detail = (f"{intent.action.value} {intent.quantity} ({ref}): an order under this "
+                      f"exit's ref was listed working ({left} left) although {why}; the bot "
+                      "asked the broker to cancel it and the cancel was not confirmed (the "
+                      "request failed or was not acknowledged, the order was still listed, or the "
+                      "broker could not be read). It may still work; if it fills it carries the "
+                      "exit out a second time. Check the broker and cancel it by hand. New "
+                      "exposure in this instrument is blocked meanwhile, its remaining quantity "
+                      "counts as working (the bot's stop does not cover it, and a later close that "
+                      "with it could exceed the position is refused). The bot asks again "
+                      "whenever it is listed working, at most "
+                      f"{SURPLUS_EXIT_CANCEL_ATTEMPTS} times in all. Resolves when a cancel is "
+                      "confirmed, or when the broker no longer lists it and shows it in its "
+                      "completed orders (not on its absence from the open orders alone).")
+            if self.store.raise_exception(self.clock(), SURPLUS_EXIT_CANCEL_UNCONFIRMED, detail,
+                                          idea_id=idea, order_ref=ref):
+                self.store.log(self.clock(), SURPLUS_EXIT_CANCEL_UNCONFIRMED, order_ref=ref,
+                               idea_id=idea)
+        return asked
+
+    def _resend_beyond_held(self, intent: Intent, orders: list[BrokerOrder], m: _ExitMarks,
+                            positions: list | None) -> str | None:
+        """Review S2: an exit sent again after no-trace lookups (journal NO_TRACE_AT_BROKER) whose
+        listed working remainder exceeds what the broker holds in the contract on its side: its
+        original may have filled without being reported. None when not so, or not corroborated.
+
+        Review round 2, B1 (and the owner's words: "use the existing reconciliation window"): a
+        position read alone never decides (the core's rule, review N1). All three must hold:
+        (1) this sync's read shows the shortfall; (2) with this read, the same position has been
+        read on at least ``exit_no_trace_lookups`` consecutive successful reads spread over at
+        least ``settle_seconds`` (the run ``_broker_cover`` keeps per contract, which restarts on
+        any other value, on agreement with the ledger, on a failed read and on a restart), so one
+        empty or lagging read, or a fill landing between two reads, cannot decide; (3) a fresh
+        read of the positions THEN the open orders (in that order: a fill between the two can
+        only make the shortfall smaller) shows the same position and the shortfall again. The
+        true case (the original filled unreported, the resend resting) therefore waits about
+        ``settle_seconds`` (3 reads, 10 s, with the defaults)."""
+        if "NO_TRACE_AT_BROKER" not in m.events or positions is None:
+            return None
+        pos = self.store.position(intent.idea_id)
+        if pos is None:
+            return None
+        key = self._key_of(pos.symbol, pos.asset_class, pos.contract_key)
+        sell = all(o.side == OrderSide.SELL for o in orders)
+
+        def shortfall(net: int, listed: list[BrokerOrder]) -> int:
+            room = max(net if sell else -net, 0)
+            return sum(o.remaining for o in listed) - room
+
+        held = sum(p.quantity for p in positions if p.contract.contract_key == key)
+        if shortfall(held, orders) <= 0:
+            return None
+        window = self._corroborated(self._position_runs.get(key), held)
+        if window is None:
+            return None  # not corroborated (yet): looked at again at the next syncs
+        try:
+            again_held = sum(p.quantity for p in self.broker.positions()
+                             if p.contract.contract_key == key)
+            again = {o.broker_order_id: o for o in self.broker.open_orders()
+                     if o.order_ref == intent.order_ref and o.remaining > 0}
+        except BrokerError:
+            return None  # unreadable: nothing decided now
+        if again_held != held or shortfall(again_held, list(again.values())) <= 0:
+            return None
+        left = sum(o.remaining for o in again.values())
+        reads, span = window
+        return (f"it was sent again after no-trace lookups and the broker holds "
+                f"{max(held if sell else -held, 0)} on its side of the contract (the same on "
+                f"{reads} reads over {span:g} s, and again on a fresh read), less than the "
+                f"{left} it still has working (its original may have filled without being "
+                "reported)")
+
+    def _note_held(self, key: str, net: int, now: datetime) -> None:
+        """The owner's settlement rule: every successful read of a contract's position (the
+        sync's own read, ``_broker_cover``'s and the settlement check's) joins that contract's
+        run of equal reads in ``_held_runs``; any other value restarts it."""
+        run = self._held_runs.get(key)
+        if run is None or run[-1][1] != net:
+            self._held_runs[key] = [(now, net)]
+        elif run[-1][0] != now:
+            run.append((now, net))
+
+    def _corroborated(self, run: list[tuple[datetime, int]] | None,
+                      value: int) -> tuple[int, float] | None:
+        """The reconciliation window (review N1's position rule, review round 2): ``value`` read
+        now and on the earlier reads of ``run`` (consecutive successful reads of the same value)
+        makes at least ``exit_no_trace_lookups`` reads spread over at least ``settle_seconds``.
+        Returns (reads, seconds) when it does, else None. Reads at the same time count once."""
+        if not run or run[-1][1] != value:
+            return None
+        now = self.clock()
+        times = [t for t, _ in run]
+        if times[-1] != now:
+            times.append(now)
+        # Round 3, N-a: a read counts only when it is spaced from the previous counted one (as
+        # the revived-exit reads, ``_revived_read_gap``), so several reads within one sync on a
+        # real clock count once.
+        gap = self._revived_read_gap()
+        counted = [times[0]]
+        for t in times[1:]:
+            if (t - counted[-1]).total_seconds() >= gap:
+                counted.append(t)
+        span = (counted[-1] - counted[0]).total_seconds()
+        if len(counted) < self.config.exit_no_trace_lookups or span < self.config.settle_seconds:
+            return None
+        return len(counted), span
+
+    @staticmethod
+    def _orders_ended(ids: set[str], open_orders: list[BrokerOrder],
+                      completed: list[BrokerOrder]) -> bool:
+        """Each of these orders (by the broker's own id) is no longer listed working and is in
+        the completed orders."""
+        if not ids or any(o.broker_order_id in ids for o in open_orders):
+            return False
+        return ids <= {o.broker_order_id for o in completed}
+
+    def _cancel_all_confirmed(self, ref: str, idea_id: str, ids: set[str]) -> bool:
+        """Cancel every order listed working under ``ref`` (one request per listed order, ``ids``
+        their broker ids; a not found ends the run), then confirm by those ids: none listed
+        working, each in the completed orders (a terminal row: cancelled, or filled if a cancel
+        lost the race)."""
+        now = self.clock()
+        for _ in range(len(ids)):
+            try:
+                self.broker.cancel(ref)
+            except OrderNotFound:
+                break
+            except BrokerError as exc:
+                self.store.log(now, "CANCEL_FAILED", order_ref=ref, idea_id=idea_id,
+                               error=str(exc))
+                return False
+        for attempt in range(self.config.confirm_attempts):
+            if attempt and self.config.confirm_wait_seconds:
+                time.sleep(self.config.confirm_wait_seconds)
+            try:
+                if self._orders_ended(ids, self.broker.open_orders(),
+                                      self.broker.completed_orders()):
+                    self.store.log(self.clock(), "CANCEL_CONFIRMED", order_ref=ref,
+                                   idea_id=idea_id, broker_order_ids=sorted(ids),
+                                   reason="a surplus exit order")
+                    return True
+            except BrokerError:
+                continue
+        self.store.log(self.clock(), "CANCEL_UNCONFIRMED", order_ref=ref, idea_id=idea_id,
+                       broker_order_ids=sorted(ids),
+                       reason="a surplus exit order")
+        return False
+
     def _refresh_exit_marks(self) -> dict[str, _ExitMarks]:
         """Bring ``self._exit_marks`` up to the journal: only the rows added since the last call
         (by seq), so a sync costs the same whatever the length of the history."""
@@ -1292,6 +1866,18 @@ class ExecutionCoordinator:
                         self._revived_refs.add(e.order_ref)
                     else:
                         self._revived_refs.discard(e.order_ref)
+                elif e.event == SURPLUS_EXIT_CANCELLED:
+                    self._surplus_unconfirmed.discard(e.order_ref)
+                elif e.event in (SURPLUS_EXIT_CANCEL_REQUESTED, SURPLUS_EXIT_NOT_CANCELLED):
+                    self._surplus_unconfirmed.add(e.order_ref)
+                elif e.event in ("OPERATOR_SETTLEMENT", SETTLED_EXIT_END_PROVEN):
+                    # Default mode only: the bounded mode (the paper experiments) keeps main's
+                    # rule, the stop of a settled exit placed again on the settlement.
+                    if m.settled and not m.proven \
+                            and self.config.exit_validity_seconds is None:
+                        self._settled_open.add(e.order_ref)
+                    else:
+                        self._settled_open.discard(e.order_ref)
         return self._exit_marks
 
     def _mark_stop_cancelled_for_exits(self, idea_id: str, stop: str) -> None:
@@ -1327,10 +1913,12 @@ class ExecutionCoordinator:
         marks = self._refresh_exit_marks().setdefault(ref, _ExitMarks(idea))
 
         def skip(why: str) -> None:  # journaled once per reason; checked again next sync
-            if why not in marks.skipped:
+            # Default mode (round 3, N-e): once per reason, whatever numbers its text carries.
+            key = why.split(":")[0] if targets_left else why
+            if key not in marks.skipped:
                 self.store.log(now, "PROTECTIVE_STOP_NOT_REPLACED", order_ref=ref, idea_id=idea,
-                               reason=why)
-                marks.skipped.add(why)  # review R2-6: only once the row is written
+                               reason=why, **({"key": key} if targets_left else {}))
+                marks.skipped.add(key)  # review R2-6: only once the row is written
 
         if pos is not None and pos.quantity <= 0:
             self.store.resolve_exceptions(now, EXIT_FILLS_NOT_APPLIED, idea_id=idea)
@@ -1348,7 +1936,10 @@ class ExecutionCoordinator:
                 or (pos.target_ref and not targets_left):
             return skip("only a plain stop is placed again; a target, backstop or reference "
                         "condition is left to a human")
-        if self.store.committed_exit_quantity(idea) > 0:
+        if ref in self._settled_open:
+            return  # settled, its end not proven by the broker yet (_prove_settled_exits)
+        if self.store.committed_exit_quantity(idea) > 0 \
+                or self._maybe_live_exits(idea_id=idea, exclude={ref}):
             return  # another exit may be live: no stop beside it (checked again next sync)
         old_row = self.store.order(pos.stop_ref)
         contract = _contract_from(pos.contract)
@@ -1367,6 +1958,7 @@ class ExecutionCoordinator:
             self.store.log(now, "PROTECTIVE_STOP_REPLACE_DEFERRED", order_ref=ref, idea_id=idea,
                            error=str(exc))
             return  # unreadable: tried again at the next sync
+        self._note_held(key, held, now)
         if any(o.order_ref == pos.stop_ref for o in open_orders):
             return  # the stop still works: _maintain_protection sizes it
         # Review B1 (b): the ledger moves only on executions, an order's status can run ahead of
@@ -1466,6 +2058,179 @@ class ExecutionCoordinator:
                                     quantity=a.quantity)
         self.store.log(self.clock(), "PROTECTIVE_STOP_REPLACED", order_ref=ref, idea_id=idea,
                        stop_ref=new_ref, statuses={a.order_ref: a.status.value for a in acks})
+
+    def _prove_settled_exits(self, open_orders: list[BrokerOrder], completed: list[BrokerOrder],
+                             positions_read: list, marks: dict[str, _ExitMarks]) -> None:
+        """The owner's settlement rule, for EVERY exit settled NOT_AT_BROKER or CANCELLED (round 3,
+        review B2: a REDUCE whose netting only resized the stop as much as a CLOSE whose netting
+        cancelled it). Until the broker's own records establish its end, the exit counts as
+        committed for its last known unfilled quantity (``_maybe_live_exits``): no stop is sized
+        up or placed beside it, and STOP_WITHHELD_AFTER_SETTLEMENT leaves those shares to the
+        operator and says what is missing now. Once ``_settled_exit_unproven`` finds nothing
+        missing (a revived exit also needs its end confirmed by the bot's own cancel, review S1),
+        SETTLED_EXIT_END_PROVEN is journaled once: the exit no longer counts, the stop is sized
+        (or placed again, for an exit whose netting cancelled it) for the uncovered quantity
+        only. Uses only what this sync has read, with per-ref and per-idea lookups (round 3,
+        N-d).
+
+        The owner's decision 61, point 3: an exit the owner attested absent at the broker for
+        every client (``settlement.release_exit_absent``) needs all of the above except the
+        terminal records, and nothing under its ref seen since the attestation; then
+        ATTESTED_EXIT_RELEASED is journaled once and it no longer counts (only the bot's own
+        protective stop follows, through the normal upkeep). Anything under its ref seen at the
+        broker voids the attestation for good (ATTESTATION_VOID) and the rule above applies
+        again. A flat idea's settled exit is checked too (proven or released, it stops counting
+        for the contract); while it may still work, the idea's OPERATOR_SETTLEMENT_UNVERIFIED
+        says so: a fill of it would open the other side."""
+        now = self.clock()
+        releases = self._release_marks()
+        for intent in self.store.intents_for(set(self._settled_open)):
+            ref = intent.order_ref
+            rel = releases.get(ref, {})
+            if "released" in rel:
+                self._settled_open.discard(ref)  # released before a restart rebuilt the set
+                continue
+            if intent.action not in (Action.REDUCE, Action.CLOSE) \
+                    or intent.state != IntentState.CANCELLED:
+                continue  # an entry, or contradicted (working again: the store counts it)
+            pos = self.store.position(intent.idea_id)
+            if pos is None:
+                continue
+            if intent.attempts == 0:
+                # Never submitted (rule R's replacement written ahead, then settled before it was
+                # sent): the attempt is counted before any request leaves, so no order was ever
+                # sent under its ref and nothing of it can execute. Its end needs no broker proof;
+                # it stops counting now, before this sync's upkeep could cut the stop for it.
+                self.store.log(now, SETTLED_EXIT_END_PROVEN, order_ref=ref,
+                               idea_id=intent.idea_id, attempts=0,
+                               rule="never submitted: no order was ever sent under its ref, so "
+                               "nothing of it can still execute")
+                continue
+            flat = pos.quantity <= 0
+            attested = "attested" in rel and "void" not in rel
+            if attested:
+                seen = self._seen_under_ref(ref, open_orders, completed)
+                if seen or SETTLED_INTENT_CONTRADICTED in intent.reasons:
+                    self._void_attestation(intent, seen or ["SETTLED_INTENT_CONTRADICTED"], now)
+                    attested = False
+            m = marks.get(ref)
+            key = self._key_of(pos.symbol, pos.asset_class, pos.contract_key)
+            held = sum(p.quantity for p in positions_read if p.contract.contract_key == key)
+            if m is not None and m.revived > m.ended_again:
+                missing: tuple[str, str] | None = (
+                    "revived", ("the order was seen working after its end, and no cancel the bot "
+                    "confirmed has ended it since"))
+            else:
+                if attested or flat:
+                    # The window must run for this contract (no stop upkeep reads it for a flat
+                    # idea, and the attestation's window starts now).
+                    self._note_held(key, held, now)
+                missing = self._settled_exit_unproven(
+                    intent, open_orders, completed, held, pos, attested=attested,
+                    since=rel["attested"].at if attested else None)
+            if missing is None and attested:
+                self.store.log(now, ATTESTED_EXIT_RELEASED, order_ref=ref,
+                               idea_id=intent.idea_id, attempts=intent.attempts,
+                               request_id=rel["attested"].detail.get("request_id"),
+                               held=pos.quantity, broker=held,
+                               rule="attested absent at the broker by the owner; the position is "
+                               "confirmed over the window, every working order on the exit side "
+                               "is the bot's and nothing under the ref was seen since: it no "
+                               "longer counts as committed (never sent again, never replaced)")
+                self._settled_open.discard(ref)
+                self._release_marks()
+                continue
+            if missing is None:
+                self.store.log(now, SETTLED_EXIT_END_PROVEN, order_ref=ref,
+                               idea_id=intent.idea_id, attempts=intent.attempts,
+                               rule="the broker's records show the settled exit can no longer "
+                               "execute, the position is confirmed and every working order on "
+                               "the exit side is the bot's: it no longer counts as committed")
+                continue
+            if flat:
+                self._flat_settled_record(intent, missing, attested)
+                continue
+            self._withhold_settled_stop(intent, missing, raise_new=missing[0] != "window")
+
+    def _settled_exit_unproven(self, exit_intent: Intent, open_orders: list[BrokerOrder],
+                               completed: list[BrokerOrder], held: int,
+                               pos: LedgerPosition, *, attested: bool = False,
+                               since: datetime | None = None) -> tuple[str, str] | None:
+        """The owner's settlement rule (default mode), for an exit an operator settled: what is
+        not established yet, as (condition, text), or None when all of it is. (a) The broker's
+        own records show the exit can no longer execute: no order under its ref is listed
+        working, and a terminal row (cancelled, rejected, inactive or filled) is in the completed
+        orders for each of its submissions, counted by broker order id (mere absence from a
+        listing proves nothing: another client's order or a late fill cannot be ruled out). (b)
+        The remaining position is confirmed: the broker's position in the contract equals the
+        ledger's, the same value on the reconciliation window's reads (``_corroborated``); a
+        position that agrees but whose window is not complete yet is "window" (waited for
+        quietly). (c) Every working order on the exit side of the contract is the bot's own (an
+        order that is not, a manual stop or another client's, is one the bot's upkeep cannot size
+        its stop around: protection stays with the operator). Per-ref lookups only (N-d).
+        ``attested`` (the owner's release, decision 61 point 3): the owner's attestation that the
+        order is absent for every client stands in for (a)'s terminal rows, and for nothing
+        else; ``since`` (the attestation's time): only the position reads made from then on make
+        its window."""
+        ref = exit_intent.order_ref
+        if any(o.order_ref == ref for o in open_orders):
+            return ("listed", f"an order under {ref} is still listed working")
+        terminal = {o.broker_order_id for o in completed if o.order_ref == ref
+                    and o.status in TERMINAL_STATUSES}
+        sent = max(exit_intent.attempts, 1)
+        if len(terminal) < sent and not attested:
+            return ("terminal", (f"the broker shows a terminal record of {len(terminal)} of the "
+                    f"{sent} order(s) sent under {ref}, so another client's order or a late fill "
+                    "cannot be ruled out"))
+        key = self._key_of(pos.symbol, pos.asset_class, pos.contract_key)
+        exit_side = OrderSide.SELL if pos.position_side == PositionSide.LONG else OrderSide.BUY
+        foreign = sorted(o.order_ref for o in open_orders if o.contract.contract_key == key
+                         and o.side == exit_side and self.store.order(o.order_ref) is None)
+        if foreign:
+            return ("foreign", (f"orders that are not the bot's work on the exit side of the "
+                    f"contract ({', '.join(foreign)}): the bot cannot keep its stop sized around "
+                    "them"))
+        ledger = sum((1 if p.position_side == PositionSide.LONG else -1) * p.quantity
+                     for p in self.store.positions()
+                     if p.quantity > 0 and self._key_of(p.symbol, p.asset_class,
+                                                         p.contract_key) == key)
+        if held != ledger:
+            return ("differs", ("the broker's position in the contract differs from the "
+                    "ledger's, so the remaining position is not confirmed"))
+        run = self._held_runs.get(key)
+        if since is not None and run:
+            run = [(t, v) for t, v in run if t >= since]
+        if self._corroborated(run, held) is None:
+            return ("window", (f"the position is being confirmed (the same value on "
+                    f"{self.config.exit_no_trace_lookups} spaced reads over "
+                    f"{self.config.settle_seconds:g} s)"))
+        return None
+
+    def _withhold_settled_stop(self, exit_intent: Intent, missing: tuple[str, str],
+                               raise_new: bool = True) -> None:
+        """The owner's settlement rule: while a settled exit is not proven ended it counts as
+        committed, so the bot's stop does not cover what it may still sell (or buy); this record
+        leaves those shares to the operator and says what is missing now. Raised once; its text
+        follows the missing condition (rewritten, with one STOP_WITHHELD_REASON row, only when
+        it changes: review round 3, N-e). ``raise_new`` False (the window still filling): only
+        an open record's text is brought up to date."""
+        ref, idea = exit_intent.order_ref, exit_intent.idea_id
+        pos = self.store.position(idea)
+        if pos is None or pos.quantity <= 0:
+            return
+        now = self.clock()
+        unfilled = max(exit_intent.quantity - self.store.filled_quantity(ref), 0)
+        detail = self._withheld_detail(exit_intent, pos, unfilled, missing)
+        if raise_new and self.store.raise_exception(
+                now, STOP_WITHHELD_AFTER_SETTLEMENT, detail, idea_id=idea, order_ref=ref):
+            self.store.log(now, STOP_WITHHELD_AFTER_SETTLEMENT, order_ref=ref, idea_id=idea,
+                           missing=missing[0], held=pos.quantity, unfilled=unfilled,
+                           rule="a settlement alone never restores protection")
+        elif self._withheld_text.get(ref) != detail and self.store.update_exception_detail(
+                STOP_WITHHELD_AFTER_SETTLEMENT, detail, idea_id=idea, order_ref=ref):
+            self.store.log(now, STOP_WITHHELD_REASON, order_ref=ref, idea_id=idea,
+                           missing=missing[0])
+        self._withheld_text[ref] = detail
 
     def _lift_entry_blocks(self, working: set[str]) -> None:
         """An ENTRY_REMAINDER_NOT_CANCELLED record whose order is no longer working is resolved."""
@@ -1685,6 +2450,10 @@ class ExecutionCoordinator:
                 "blocked and reconciliation stays unclean until this is cleared after a clean "
                 "reconciliation."
             )
+            rel = self._release_marks().get(intent.order_ref, {})
+            if "attested" in rel and "void" not in rel:
+                # The owner's release rested on "absent for every client": it is void for good.
+                text += self._void_attestation(intent, evidence, now)
             self.store.raise_exception(
                 now, SETTLED_INTENT_CONTRADICTED, text, idea_id=intent.idea_id,
                 order_ref=intent.order_ref,
@@ -1697,7 +2466,213 @@ class ExecutionCoordinator:
                 rule="broker evidence contradicts an operator settlement: never adopted silently",
             )
             touched.add(intent.idea_id)
+        # The owner's decision 61, point 3: an idea an operator attribution has moved gets its
+        # protective upkeep from the next normal cycle like any idea whose fill a sync applied.
+        touched |= self._attributed_upkeep(open_orders)
         return touched
+
+    # ------------------------------------------------------------------ operator releases
+
+    def _release_marks(self) -> dict[str, dict]:
+        """Per exit ref, its release rows (the owner's decision 61, point 3): ``attested`` (the
+        OPERATOR_RELEASE_ATTESTED row), ``released`` (ATTESTED_EXIT_RELEASED), ``void``
+        (ATTESTATION_VOID). Read incrementally by seq like the exit marks, so a sync costs the same
+        whatever the length of the history; rebuilt from the journal after a start. Kept on the
+        instance under its own name, created on first use."""
+        state = self.__dict__.get("_release_state")
+        if state is None:
+            state = self.__dict__["_release_state"] = {"seq": 0, "refs": {}}
+        for e in self.store.journal_since(state["seq"], RELEASE_EVENTS):
+            state["seq"] = e.seq
+            if e.event == OPERATOR_RELEASE_ATTESTED and e.detail.get("status") != "APPLIED":
+                continue  # a refused request (journaled under the same name) attests nothing
+            if e.order_ref:
+                key = {OPERATOR_RELEASE_ATTESTED: "attested", ATTESTED_EXIT_RELEASED: "released",
+                       ATTESTATION_VOID: "void"}[e.event]
+                state["refs"].setdefault(e.order_ref, {}).setdefault(key, e)
+        return state["refs"]
+
+    def release_attestation(self, order_ref: str):
+        """The journal row of the owner's attestation that ``order_ref`` is absent (None if none)."""
+        return self._release_marks().get(order_ref, {}).get("attested")
+
+    def release_void(self, order_ref: str) -> bool:
+        return "void" in self._release_marks().get(order_ref, {})
+
+    def _release_applies(self, intent: Intent | None) -> bool:
+        """Whether the release (``settlement.release_exit_absent``) applies to this exit, as far
+        as the store can tell (the call also reads the broker): the release's own rule, where an
+        exit of unknown outcome not yet held back counts (it is held back within the settle
+        period, and the records that name the release stay open past it), and not an exit of
+        unknown outcome whose fills the ledger applied (case D: the broker shows its executions,
+        so it reached the broker and cannot be attested absent). A record names the release by
+        its phrase only where this holds."""
+        from tradingbot.execution.settlement import _release_not_applicable
+
+        if intent is None or _release_not_applicable(self, intent) not in (None, "NOT_HELD_BACK"):
+            return False
+        return not (intent.state in UNRESOLVED_STATES
+                    and self.store.filled_quantity(intent.order_ref) > 0)
+
+    def flat_but_exposed(self, idea_id: str) -> None:
+        """DECIDED 62, point 3 (default exit mode): a flat idea with an exit of unknown outcome
+        after a submission that may still execute keeps that order's own blocking record open,
+        with the flat text (``UNKNOWN_OUTCOME_EXIT_NOT_RESENT``: opened now if it was not, as for
+        case D, whose record waits for the idea to be flat). Called by the cycle's alert, and at
+        once by an attribution that flattened the idea, so the record is open before any later
+        step of the same cycle could take new exposure in the contract."""
+        if self.config.exit_validity_seconds is not None:
+            return
+        pos = self.store.position(idea_id)
+        if pos is None or pos.quantity > 0:
+            return
+        for i in self.store.intents(UNRESOLVED_STATES):
+            if i.idea_id == idea_id and i.action in (Action.REDUCE, Action.CLOSE) \
+                    and i.attempts > 0 and i.quantity > self.store.filled_quantity(i.order_ref):
+                self._tell_unknown_exit(i)
+
+    def release_taken_effect(self, order_ref: str) -> bool:
+        """ATTESTED_EXIT_RELEASED is journaled for ``order_ref``: the exit no longer counts."""
+        return "released" in self._release_marks().get(order_ref, {})
+
+    @staticmethod
+    def _seen_under_ref(ref: str, open_orders: list[BrokerOrder],
+                        completed: list[BrokerOrder]) -> list[str]:
+        """What this sync's reads show under ``ref`` (an attested exit must show nothing)."""
+        return sorted({f"WORKING:{o.broker_order_id}" for o in open_orders if o.order_ref == ref}
+                      | {f"COMPLETED:{o.broker_order_id}:{o.status.value}" for o in completed
+                         if o.order_ref == ref})
+
+    def _void_attestation(self, intent: Intent, seen: list[str], now: datetime) -> str:
+        """Anything under an attested exit's ref seen at the broker: the attestation is void for
+        good (journaled once); the exit counts again until the broker proves its end. Returns
+        the sentence the contradiction record adds."""
+        rel = self._release_marks().get(intent.order_ref, {})
+        released = "released" in rel
+        if "void" not in rel:
+            self.store.log(now, ATTESTATION_VOID, order_ref=intent.order_ref,
+                           idea_id=intent.idea_id, seen=seen, released=released,
+                           request_id=rel["attested"].detail.get("request_id")
+                           if "attested" in rel else None,
+                           rule="the broker shows the order the owner attested absent: the "
+                           "attestation never counts again")
+            self._release_marks()
+        return (
+            f" You had attested {intent.order_ref} absent at the broker for every client "
+            f"({release_phrase(intent.order_ref)}); that attestation is void and the order "
+            "counts again"
+            + (", and the bot's own stop restored on that attestation may now work beside it: if "
+               "both execute, the account goes the other way" if released else "")
+            + ". Check the account at the broker now.")
+
+    def _withheld_detail(self, exit_intent: Intent, pos: LedgerPosition, unfilled: int,
+                         missing: tuple[str, str]) -> str:
+        """The STOP_WITHHELD_AFTER_SETTLEMENT text: the settled order's own record (the owner's
+        decisions 61 point 3 and 62 point 3). It names what is unresolved (the order, and what
+        it may still sell or buy, capped at what is held: "may still be sold by the unresolved
+        order"), the held quantity, that those shares are not safe to sell by hand and what a
+        hand sale risks, the action that removes the risk (the release by its phrase), and what
+        proof is missing. It states no count of shares WITHOUT a working stop of its own: that
+        live count is the idea's one alert's (``WITHOUT_STOP_KINDS``, ``_alert_without_stop``),
+        so no two open records can state different numbers for the same shares. It depends
+        only on the exit, the holding, the attestation and the missing condition, so it is
+        rewritten (one STOP_WITHHELD_REASON row) only when one of those changes."""
+        ref, idea = exit_intent.order_ref, exit_intent.idea_id
+        held = pos.quantity
+        may_sell = min(unfilled, held)
+        long = pos.position_side == PositionSide.LONG
+        side = "short" if long else "long"
+        verb, done = ("sell", "sold") if long else ("buy", "bought")
+        outcome = next((r.removeprefix("OPERATOR_SETTLED_") for r in exit_intent.reasons
+                        if r in SETTLED_WITHOUT_FILL_REASONS), "?")
+        attestation = self.release_attestation(ref)
+        if attestation is not None and not self.release_void(ref):
+            action = (
+                f"You attested {ref} absent at the broker for every client (request "
+                f"{attestation.detail.get('request_id')}): the bot never sends it again and, once "
+                "the rest of the evidence below is in, places only its own stop for the shares "
+                "it leaves uncovered. ")
+        else:
+            action = (
+                "To remove that risk: find the order at the broker (all clients) and cancel it if "
+                "it works; once you have checked that it is absent for every client, type "
+                f"{release_phrase(ref)} (the bot then places only its own stop for the "
+                "shares it leaves uncovered, once the position is confirmed; it never sends that "
+                "exit again). If you sell by hand anyway, sell no more than the idea's alert "
+                f"({HELD_WITHOUT_WORKING_STOP}) says could be sold by hand without an order of the "
+                "bot's selling them too, then attribute your executions to the idea "
+                f"({attribute_hint(idea)}). ")
+        return (
+            f"{ref}, settled by you {outcome}, may still {verb} {may_sell} of the {held} "
+            f"{pos.symbol} held by {idea} at the broker: the bot counts it as working, so its "
+            "stop does not cover those shares (how many of the idea's shares have no working "
+            f"stop now is stated by its one alert, {HELD_WITHOUT_WORKING_STOP}). Held: {held}; "
+            f"may still be {done} by the unresolved order "
+            f"{ref}: {may_sell}. Protection of those "
+            "shares is left to you, but they are NOT safe to sell by hand: while that order may "
+            "be live, a share you sell by hand can be sold a second time by it, and the account "
+            f"would go {side} by up to {may_sell}. " + action
+            + "A settlement alone never brings protection back: the bot counts that exit as "
+            "working until the broker's own records show it can no longer execute (a terminal "
+            "record of each order sent under its ref, none listed working), the position is "
+            "confirmed over the reconciliation window, and every working order on the exit side "
+            f"is the bot's own. Missing now: {missing[1]}. A stop you place by hand is not the "
+            "bot's: the bot then never sizes its own beside it and this record stays open until "
+            "the idea is flat. Clears when that evidence is in and the bot's stop covers every "
+            "share, or when the idea is flat.")
+
+    def _flat_settled_record(self, exit_intent: Intent, missing: tuple[str, str],
+                             attested: bool) -> None:
+        """A flat idea whose settled exit may still execute (the owner's decision 62, point 3:
+        flat but exposed is visible). After a hand sale and an attribution the ledger is flat, but
+        the exit can still fill and open the other side: that order's own blocking record, the
+        idea's OPERATOR_SETTLEMENT_UNVERIFIED for it, stays open (``settlement.lift_verified_
+        blocks``) and says so with the owner's wording; rewritten (one SETTLED_EXIT_WHILE_FLAT
+        row) only when its condition changes."""
+        ref, idea = exit_intent.order_ref, exit_intent.idea_id
+        pos = self.store.position(idea)
+        n = max(exit_intent.quantity - self.store.filled_quantity(ref), 0)
+        side = "short" if pos is not None and pos.position_side == PositionSide.LONG else "long"
+        attestation = self.release_attestation(ref)
+        if attested and attestation is not None:
+            what = (f" You attested it absent at the broker for every client (request "
+                    f"{attestation.detail.get('request_id')}); this record ends once the broker "
+                    "also confirms the position over the window and shows nothing under the ref.")
+        else:
+            what = ""
+        detail = (
+            f"The idea {idea} is flat; the order {ref} for {n} may still execute; if it does the "
+            f"account is {side} by up to {n} {exit_intent.symbol}; check it at the broker for "
+            f"every client, cancel it if found, then {release_phrase(ref)}. New exposure in "
+            "this contract stays blocked meanwhile. It also ends if the broker's own records "
+            "show the order ended (a terminal record for each order sent under it)." + what
+            + f" Missing now: {missing[1]}.")
+        if self.store.update_exception_detail(OPERATOR_SETTLEMENT_UNVERIFIED, detail,
+                                              idea_id=idea, order_ref=ref):
+            self.store.log(self.clock(), SETTLED_EXIT_WHILE_FLAT, order_ref=ref, idea_id=idea,
+                           missing=missing[0], attested=attested, unfilled=n,
+                           rule="a settled exit of a flat idea may still execute: its block stays")
+
+    def _attributed_upkeep(self, open_orders: list[BrokerOrder]) -> set[str]:
+        """The ideas an operator attribution flattened that still have a protective order of
+        their own listed working or a record the flat upkeep resolves: the sync visits them
+        (``_maintain_protection`` cancels the orders and resolves the records). Ideas still
+        holding shares are visited anyway. Costs one catalogue read when nothing was attributed."""
+        ideas = self.store.attributed_ideas()
+        if not ideas:
+            return set()
+        listed = {o.order_ref for o in open_orders}
+        recorded = {e.idea_id for e in self.store.exceptions(open_only=True)
+                    if e.kind in FLAT_RESOLVED_KINDS}
+        out = set()
+        for idea in sorted(ideas):
+            pos = self.store.position(idea)
+            if pos is None or pos.quantity > 0 or pos.status == "PENDING":
+                continue
+            refs = {pos.stop_ref, pos.target_ref, pos.backstop_ref} - {None}
+            if refs & listed or idea in recorded:
+                out.add(idea)
+        return out
 
     def _declared_fill_evidence(self, completed, now) -> set[str]:
         """Review F10: broker executions for an intent an operator settled FILLED replace the
@@ -1783,6 +2758,9 @@ class ExecutionCoordinator:
         now = self.clock()
         self.store.log(now, "SYNC_FAILED", read=read, error=str(exc))
         self._position_runs.clear()  # a failed read is never a quantity: corroboration restarts
+        self._held_runs.clear()
+        self._stop_cover.clear()  # rule R: no stop cover is known until a check succeeds again
+        self._protective_cover.clear()
         for p in self.store.positions():
             if p.quantity > 0 and p.stop_price is not None and p.protection != "UNKNOWN":
                 self.store.update_position(p.idea_id, now, protection="UNKNOWN")
@@ -2289,6 +3267,10 @@ class ExecutionCoordinator:
             return
         problems = self._net_exit(intent)
         if problems:
+            if any(pr.startswith(UNCONFIRMED_EXIT_WOULD_OVERCOMMIT) for pr in problems):
+                # Raised before the refusal (round 3, N-g): a crash between the two cannot lose
+                # it (a restart sends the recorded exit through the same checks again).
+                self._alert_refused_beside_unconfirmed(intent, problems)
             self._exit_not_netted(intent, problems)
             return
         if self.config.exit_price_policy == "TOUCH":
@@ -2296,6 +3278,66 @@ class ExecutionCoordinator:
             if order is None:
                 return
         self._submit(intent, order, [])
+
+    def _alert_refused_beside_unconfirmed(self, intent: Intent, problems: list[str]) -> None:
+        """The owner's decision on review c20a: the exit was refused because an earlier exit that
+        may still work (its cancel unconfirmed, or settled without proof of its end) could, with
+        it, exceed the position. If that leaves shares of the idea without a working stop,
+        EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT opens at once (it is alerted when it opens), led by
+        the quantity without a stop, the unresolved order and the action; journaled once. Called
+        before the refusal is recorded (round 3, N-g)."""
+        now = self.clock()
+        idea = intent.idea_id
+        pos = self.store.position(idea)
+        if pos is None or pos.quantity <= 0:
+            return
+        exit_side = OrderSide.SELL if pos.position_side == PositionSide.LONG else OrderSide.BUY
+        try:
+            stop = next((o for o in self.broker.open_orders() if o.order_ref == pos.stop_ref),
+                        None) if pos.stop_ref else None
+        except BrokerError:
+            stop = None  # unreadable: no working stop is assumed
+        covered = stop.remaining if stop is not None and stop.working \
+            and stop.status != OrderStatus.PENDING_CANCEL and stop.side == exit_side else 0
+        uncovered = max(pos.quantity - covered, 0)
+        if not uncovered:
+            return
+        exclude = {intent.order_ref}
+        live = {**self._unknown_exits(idea_id=idea, exclude=exclude),
+                **self._maybe_live_exits(idea_id=idea, exclude=exclude)} \
+            or {**self._unknown_exits(like=intent, exclude=exclude),
+                **self._maybe_live_exits(like=intent, exclude=exclude)}
+        unresolved = {r: q for r, (q, _, _) in live.items()}
+        refs = ", ".join(f"{r} ({q} unfilled; {w})" for r, (q, w, _) in sorted(live.items()))
+        may = min(sum(unresolved.values()), pos.quantity)
+        # The release (worker B, the owner's decision 3) applies to an exit of unknown outcome or
+        # one settled and not proven ended; it is named by its phrase.
+        releasable = [r for r, (_, w, _) in sorted(live.items())
+                      if w.startswith(("its outcome is unknown", "settled"))
+                      and self._release_applies(self.store.intent(r))]
+        release = ("If no client has it at the broker and the position is intact, release it: "
+                   + ", ".join(release_phrase(r) for r in releasable) + ". ") if releasable else ""
+        detail = (
+            f"{uncovered} of {pos.quantity} {pos.symbol} held by {idea} WITHOUT a working stop. "
+            f"Unresolved order: {refs or 'see EXIT_NOT_NETTED'}. "
+            "Action: check that order at the broker now, for every client (completed orders "
+            "included); cancel it there by hand if it still works. " + release
+            + f"A sale by hand while it may still work can leave the account short by up to "
+            f"{may}: if you sell by hand, cancel it first, then attribute your execution "
+            f"({attribute_hint(idea)}). Why: the publisher's "
+            f"{intent.action.value} {intent.quantity} ({intent.order_ref}) was refused (nothing "
+            "sent) because, with that order, it could exit more than is held and open a "
+            "position on the other side (the owner's rule: the publisher's exit may be missed "
+            "rather than risk that). Normal processing resumes once the broker's evidence or the "
+            "release resolves that order. Clears when no such order is counted any more and the "
+            "bot's stop covers every share, or when the idea is flat.")
+        if self.store.raise_exception(now, EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT, detail,
+                                      idea_id=idea, order_ref=intent.order_ref):
+            self.store.log(now, EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT, order_ref=intent.order_ref,
+                           idea_id=idea, held=pos.quantity, uncovered=uncovered,
+                           unresolved=unresolved, problems=problems,
+                           rule="an exit beside an exit whose cancel is unconfirmed is refused; "
+                           "shares without a working stop are alerted at once")
 
     def _price_after_netting(self, intent: Intent, order: OrderIntent) -> OrderIntent | None:
         """Touch mode (owner: "use the fresh executable bid as the initial price"): the stop is out
@@ -2355,15 +3397,35 @@ class ExecutionCoordinator:
                 and not self._cancel_confirmed(r.order_ref, idea, "working entry before an exit")
             ):
                 return [f"ENTRY_CANCEL_UNCONFIRMED:{r.order_ref}"]
+        replaced: set[str] = set()
         for r in rows:  # a CLOSE replaces every earlier resting exit of the idea
             if (
                 intent.action == Action.CLOSE
                 and r.role == Role.EXIT
                 and r.intent_ref != intent.order_ref
                 and r.order_ref in open_by_ref
-                and not self._cancel_confirmed(r.order_ref, idea, "replaced by a close")
             ):
-                return [f"EXIT_CANCEL_UNCONFIRMED:{r.order_ref}"]
+                if not self._cancel_confirmed(r.order_ref, idea, "replaced by a close"):
+                    return [f"EXIT_CANCEL_UNCONFIRMED:{r.order_ref}"]
+                replaced.add(r.intent_ref)
+        # Default mode, the owner's decisions on c20a and on settlement (round 3, S-A, S-B, B2):
+        # THIS idea's exits that may still work although their intent has ended (an unconfirmed
+        # cancel, a settlement not proven) count as committed too, against THIS idea's position.
+        # Checked before the sync below (whose upkeep would already count this exit and size the
+        # stop down), so a refusal leaves the protection as it was. When such exits make the
+        # difference, the code says so and the owner's alert follows (``_submit_exit``).
+        # Rule R (decision 5 of DECIDED 61): an exit of unknown outcome of this idea is such an
+        # exit as well (the store already counts it); the refusal then carries the owner's code
+        # and alert instead of the plain EXIT_EXCEEDS_UNCOMMITTED_POSITION.
+        live = {**self._unknown_exits(idea_id=idea, exclude=replaced | {intent.order_ref}),
+                **self._maybe_live_exits(idea_id=idea, exclude=replaced | {intent.order_ref})}
+        if live:
+            committed = self.store.committed_exit_quantity(idea, exclude_ref=intent.order_ref)
+            extra = sum(q for q, _, counted in live.values() if not counted)
+            mine = sum(q for q, _, counted in live.values() if counted)
+            if pos.quantity - committed - extra - intent.quantity < 0 \
+                    and pos.quantity - (committed - mine) - intent.quantity >= 0:
+                return [self._beside_code(live, intent.quantity, pos.quantity)]
         # Apply anything that filled meanwhile; the children are resized to what stays uncommitted.
         if not self.sync():
             return ["BROKER_UNREADABLE"]
@@ -2371,9 +3433,12 @@ class ExecutionCoordinator:
         if pos.quantity != before:
             return [f"EXIT_NETTING_POSITION_CHANGED:{before}->{pos.quantity}"]
         committed = self.store.committed_exit_quantity(idea, exclude_ref=intent.order_ref)
-        left = pos.quantity - committed - intent.quantity
+        extra = sum(q for q, _, counted in self._maybe_live_exits(
+            idea_id=idea, exclude=replaced | {intent.order_ref}).values() if not counted)
+        left = pos.quantity - committed - extra - intent.quantity
         if left < 0:
-            return [f"EXIT_EXCEEDS_UNCOMMITTED_POSITION:{pos.quantity}-{committed}<{intent.quantity}"]
+            return [(f"EXIT_EXCEEDS_UNCOMMITTED_POSITION:{pos.quantity}-{committed + extra}"
+                    f"<{intent.quantity}")]
         try:
             open_by_ref = {o.order_ref: o for o in self.broker.open_orders()}
         except BrokerError:
@@ -2396,12 +3461,84 @@ class ExecutionCoordinator:
         after = self.store.position(idea).quantity
         if after != before:
             return [f"EXIT_NETTING_POSITION_CHANGED:{before}->{after}"]
-        return self._account_exit_check(intent)
+        return self._account_exit_check(intent, exclude=frozenset(replaced))
 
-    def _account_exit_check(self, intent: Intent) -> list[str]:
+    def _maybe_live_exits(self, *, idea_id: str | None = None, like: Intent | None = None,
+                          exclude: set[str] | frozenset[str] = frozenset()
+                          ) -> dict[str, tuple[int, str, bool]]:
+        """Default mode: the exits that may still work at the broker although their intent has
+        ended, each as (last known unfilled quantity, why, already counted by the store):
+        * the owner's decision on review c20a: an exit whose cancel is unconfirmed (an open
+          EXIT_CANCEL_UNCONFIRMED of review S1, or SURPLUS_EXIT_CANCEL_UNCONFIRMED); for a
+          surplus record at least the remaining journaled on its last surplus row (round 3,
+          S-B: the surplus order of an exit that has already filled still counts);
+        * the owner's settlement rule (round 3, B2): an exit settled NOT_AT_BROKER or CANCELLED
+          whose end the broker has not proven (SETTLED_EXIT_END_PROVEN).
+        An exit the store already counts as committed (recorded, unresolved or working) is
+        listed with ``counted`` True: used to say why an exit is refused, never counted twice.
+        ``idea_id``: that idea's exits; ``like``: the exits on ``like``'s contract and side (the
+        account check). Empty in the bounded mode (its own EXIT_CANCEL_UNCONFIRMED keeps its exit
+        WORKING, already counted)."""
+        if self.config.exit_validity_seconds is not None:
+            return {}
+        records = self._live_records if self._live_records is not None \
+            else self.store.open_exception_refs(LIVE_RECORD_KINDS)
+        why: dict[str, str] = {}
+        for kind, _, ref in records:
+            if ref:
+                why[ref] = ("its surplus cancel is unconfirmed" if kind ==
+                            SURPLUS_EXIT_CANCEL_UNCONFIRMED else "its cancel is unconfirmed")
+        for ref in self._settled_open:
+            if self.release_taken_effect(ref):
+                continue  # the owner's release took effect (decision 61): it no longer counts
+            why.setdefault(ref, "settled by you; the broker has not shown that it ended")
+        refs = set(why) - set(exclude)
+        if not refs:
+            return {}
+        marks = self._refresh_exit_marks()
+        live_states = UNRESOLVED_STATES | {IntentState.WORKING}
+        out: dict[str, tuple[int, str, bool]] = {}
+        for i in self.store.intents_for(refs):
+            if i.action not in (Action.REDUCE, Action.CLOSE):
+                continue
+            if idea_id is not None and i.idea_id != idea_id:
+                continue
+            if like is not None and (i.side != like.side or (i.contract_key or i.symbol)
+                                     != (like.contract_key or like.symbol)):
+                continue
+            ref = i.order_ref
+            counted = i.state in live_states
+            if why[ref].startswith("settled") and not counted \
+                    and i.state != IntentState.CANCELLED:
+                # Counted only for its settlement, which the broker has since contradicted (it
+                # filled): no longer. An open unconfirmed-cancel record still counts it (S-B).
+                continue
+            left = max(i.quantity - self.store.filled_quantity(ref), 0)
+            if why[ref].startswith("its surplus") and ref in marks:
+                left = max(left, marks[ref].surplus_left)
+            if left:
+                out[ref] = (left, why[ref], counted)
+        return out
+
+    @staticmethod
+    def _beside_code(live: dict[str, tuple[int, str, bool]], quantity: int, held: int) -> str:
+        """The problem code of an exit refused because exits that may still work, with it, could
+        exceed the position (the owner's decision on review c20a; the alert follows it)."""
+        return (f"{UNCONFIRMED_EXIT_WOULD_OVERCOMMIT}:"
+                + ",".join(f"{r}={q}" for r, (q, _, _) in sorted(live.items()))
+                + f"+{quantity}>{held}")
+
+    def _account_exit_check(self, intent: Intent, exclude: frozenset[str] = frozenset()
+                            ) -> list[str]:
         """Broker truth: every working order on the exit side of this instrument (one-cancels-other
         siblings once, at the larger remaining), plus exits of unknown outcome, plus this exit,
-        within the broker position. Never relies on a broker-side reduce-only clamp."""
+        within the broker position. Never relies on a broker-side reduce-only clamp. Default
+        mode (the owner's decisions on c20a and on settlement): an exit that may still work
+        although its intent has ended (``_maybe_live_exits`` on this contract and side) counts
+        with its last known unfilled quantity when it is not listed, not already counted as of
+        unknown outcome, and not one this exit's netting has just cancelled and confirmed
+        (``exclude``). When such exits make the difference the code says so (round 3, S-A), so
+        the owner's alert follows."""
         key = self._key_of(intent.symbol, self.store.position(intent.idea_id).asset_class,
                            intent.contract_key)
         try:
@@ -2420,16 +3557,28 @@ class ExecutionCoordinator:
             key = o.parent_ref or o.order_ref
             groups[key] = max(groups.get(key, 0), o.remaining)
         visible = {o.order_ref for o in working}
-        unknown = sum(
-            max(i.quantity - self.store.filled_quantity(i.order_ref), 0)
-            for i in self.store.intents(UNRESOLVED_STATES)
+        pending = [
+            i for i in self.store.intents(UNRESOLVED_STATES)
             if i.action in (Action.REDUCE, Action.CLOSE)
             and (i.contract_key or i.symbol) == (intent.contract_key or intent.symbol)
             and i.order_ref not in visible
             and i.order_ref != intent.order_ref
-        )
-        committed = sum(groups.values()) + unknown
+        ]
+        unknown = sum(max(i.quantity - self.store.filled_quantity(i.order_ref), 0)
+                      for i in pending)
+        counted = {i.order_ref for i in pending} | visible | exclude
+        live = {**self._unknown_exits(like=intent, exclude=exclude | {intent.order_ref}),
+                **self._maybe_live_exits(like=intent, exclude=exclude | {intent.order_ref})}
+        extra = sum(q for r, (q, _, _) in live.items() if r not in counted)
+        committed = sum(groups.values()) + unknown + extra
         if committed + intent.quantity > reducible:
+            # The part of ``committed`` that only those exits make up.
+            theirs = extra + sum(
+                max(i.quantity - self.store.filled_quantity(i.order_ref), 0)
+                for i in pending if i.order_ref in live) + sum(
+                v for g, v in groups.items() if g in live)
+            if live and committed - theirs + intent.quantity <= reducible:
+                return [self._beside_code(live, intent.quantity, reducible)]
             return [f"EXIT_WOULD_OVERCOMMIT:{committed}+{intent.quantity}>{reducible}"]
         return []
 
@@ -2549,7 +3698,21 @@ class ExecutionCoordinator:
         found_done = [
             o for o in completed if o.order_ref in refs and o.order_ref not in working_refs
         ]
+        default_exit = self.config.exit_validity_seconds is None \
+            and intent.action in (Action.REDUCE, Action.CLOSE)
         if found_open or found_fills or found_done:
+            if default_exit and self._partial_evidence_unchanged(intent, found_open, found_fills,
+                                                                  found_done):
+                # The owner's decision 6 (case D of proof P2): the exit's own executions show
+                # part of it, its order row is not shown, and nothing has changed since the last
+                # adoption. Nothing is journaled, adopted or synced again for it (the cycle's own
+                # sync still applies any new fill and reads the position); only the lookup
+                # horizon is checked. A new execution or the order's row appearing is a change.
+                since = (self.clock() - intent.submitted_at).total_seconds() \
+                    if intent.submitted_at is not None else 0.0
+                if since > self.config.lookup_horizon_seconds:
+                    self._beyond_horizon(intent, sorted(refs), since)
+                return
             if self.store.resolve_exceptions(
                 self.clock(), UNKNOWN_OUTCOME_ENTRY_NOT_RESENT, idea_id=intent.idea_id,
                 order_ref=intent.order_ref,
@@ -2569,6 +3732,17 @@ class ExecutionCoordinator:
                 rule="order found by order_ref; adopted, not resent",
             )
             self._adopt(intent, [*found_done, *found_open], found_fills)
+            if default_exit and self.store.intent(intent.order_ref).state \
+                    not in UNRESOLVED_STATES and self.store.resolve_exceptions(
+                        self.clock(), UNKNOWN_OUTCOME_EXIT_NOT_RESENT, idea_id=intent.idea_id,
+                        order_ref=intent.order_ref):
+                # Rule R: the record resolves only once the broker's evidence settles the order
+                # (listed working, its fills cover it, or its terminal row); executions that
+                # show part of it with no row leave it open (case D).
+                self.store.log(
+                    self.clock(), "UNKNOWN_OUTCOME_SETTLED", order_ref=intent.order_ref,
+                    idea_id=intent.idea_id, rule="the order appeared at the broker: adopted",
+                )
             return
         now = self.clock()
         if intent.attempts > 0 and intent.submitted_at is not None:
@@ -2581,6 +3755,16 @@ class ExecutionCoordinator:
                 return
             if self.config.exit_validity_seconds is not None:
                 self._exit_not_resent(intent, sorted(refs), since)
+                return
+            marks = self._exit_marks_of(intent)
+            if EXIT_NOT_RESENT in marks.events:
+                # Review S2: held back for good; adopted if it appears, else settled. Review
+                # round 2, S2: if it was adopted and then hidden again, its record had resolved
+                # on the adoption; it opens again here with the same reason (idempotent while
+                # open, journaled only when it newly opens), so the instrument stays blocked.
+                self._hold_exit_back(intent, sorted(refs), marks.revived > 0,
+                                     marks.not_resent_why or "CANCEL_NOT_CONFIRMED",
+                                     intent.attempts)
                 return
             lookups = self._no_trace_lookups(intent, now, since)
             span = (lookups[-1] - lookups[0]).total_seconds()
@@ -2615,12 +3799,27 @@ class ExecutionCoordinator:
                     "NO_TRACE_RESEND_BUDGET_EXHAUSTED",
                     f"{intent.attempts} submissions already made",
                 )
+            if intent.action in (Action.REDUCE, Action.CLOSE) \
+                    and self.config.exit_validity_seconds is None:
+                # Review S2 (Q3, Q5): held back for good with one record for the operator, and
+                # no lookup row per cycle from now on (before: a NO_TRACE_LOOKUP row every cycle
+                # and no record at all).
+                self._hold_exit_back(intent, sorted(refs), False, "RESEND_BUDGET_EXHAUSTED",
+                                     intent.attempts)
             return
         if intent.action in (Action.OPEN, Action.ADD):
             problems = self._resend_checks(intent, now)
             if problems:
                 self._expire(intent, sorted(refs), problems)
                 return
+        elif intent.attempts > 0 and self.config.exit_validity_seconds is None:
+            # Rule R (DECIDED 61, decision 1): a submitted exit of unknown outcome is never sent
+            # again under its ref. The cancel is still asked (it is what turns a hidden original
+            # into a visible ended one); whatever the answer, nothing is sent.
+            self._original_cancelled_before_resend(intent, sorted(refs), now)
+            return
+        elif self._replacement_withdrawn(intent):
+            return  # rule R: a recorded replacement the publisher's exit no longer needs
         elif (now - intent.created_at).total_seconds() > self.config.max_exit_intent_age_seconds:
             if not self._reprice_exit(intent, now):
                 return
@@ -2652,7 +3851,7 @@ class ExecutionCoordinator:
         )
         times = []
         for e in reversed(self.store.journal(intent.order_ref)):
-            if e.event in ("SUBMIT", "LOOKUP_FAILED"):
+            if e.event in ("SUBMIT", "LOOKUP_FAILED", RESEND_CANCEL_REQUESTED):
                 break
             if e.event == "NO_TRACE_LOOKUP":
                 times.append(e.at)
@@ -2710,6 +3909,1027 @@ class ExecutionCoordinator:
             self.store.log(now, EXIT_OUTCOME_UNKNOWN, order_ref=intent.order_ref,
                            idea_id=intent.idea_id, checked=checked,
                            rule="bounded exit mode: an exit of unknown outcome is never resent")
+
+    # ================================================================== rule R (default exit mode)
+
+    def _partial_evidence_unchanged(self, intent: Intent, found_open: list, found_fills: list,
+                                    found_done: list) -> bool:
+        """Case D of the owner's proof P2 (decision 6 of DECIDED 61): an exit of unknown outcome
+        whose own executions show part of it while its order row is in neither the open nor the
+        completed orders, with exactly the executions its last adoption (ADOPTED_FROM_BROKER)
+        recorded. Nothing has changed: nothing is journaled, adopted or synced again for it."""
+        if intent.state != IntentState.UNRESOLVED or found_open or found_done or not found_fills:
+            return False
+        if sum(f.quantity for f in found_fills if f.order_ref == intent.order_ref) \
+                >= intent.quantity:
+            return False  # its own fills cover it: adopted FILLED
+        last = next((e for e in reversed(self.store.journal(intent.order_ref))
+                     if e.event == "ADOPTED_FROM_BROKER"), None)
+        return (last is not None and not last.detail.get("open_orders")
+                and not last.detail.get("completed_orders")
+                and sorted(last.detail.get("executions") or [])
+                == sorted(f.exec_id for f in found_fills))
+
+    def _exit_marks_of(self, intent: Intent) -> _ExitMarks:
+        return self._refresh_exit_marks().get(intent.order_ref) or _ExitMarks(intent.idea_id)
+
+    def _original_cancelled_before_resend(self, intent: Intent, checked: list[str],
+                                          now: datetime) -> None:
+        """Rule R (DECIDED 61, decision 1; default exit mode): a submitted exit of unknown outcome
+        that no-trace lookups found nowhere is NEVER sent again under its own ref. The bot still
+        asks the broker to cancel it (RESEND_CANCEL_REQUESTED, journaled before the request), since
+        that is what turns a hidden live original into a visible ended one, and reads open
+        orders, executions and completed orders again (RESEND_CANCEL_RESULT):
+
+        * the broker shows the order now (the cancel ended a hidden original, or a late fill or
+          row appeared): FOUND, it is adopted (``_resolve``); if it ended unfilled, its late
+          replacement is decided by ``_evaluate_replacements`` under a NEW ref;
+        * the broker answers "not found" and shows nothing: NOT_FOUND, held back exactly like an
+          unconfirmed cancel ("not found" is no proof that the order ended: a broker can hide a
+          live order and deny it);
+        * anything else (the request failed or was not acknowledged, accepted with no trace, the
+          broker unreadable): UNCONFIRMED, held back.
+
+        Held back: UNKNOWN_OUTCOME_EXIT_NOT_RESENT opens once; the cancel is asked again after a
+        new run of no-trace lookups, at most RESEND_CANCEL_ATTEMPTS times in all (counted from
+        the journal, so a crash after a request does not earn a fourth), then EXIT_NOT_RESENT is
+        journaled once and the intent is only looked up from then on (adopted if the broker ever
+        shows it). An exit seen working after its end is held back for good on "not found"."""
+        ref, idea = intent.order_ref, intent.idea_id
+        m = self._exit_marks_of(intent)
+        revived = m.revived > 0
+        attempt = m.resend_cancels + 1
+        if m.resend_cancels >= RESEND_CANCEL_ATTEMPTS:
+            # The bound holds across a crash between a request and its result too (the request
+            # row is journaled first): nothing more is asked, held back for good.
+            self._hold_exit_back(intent, checked, revived, "CANCEL_NOT_CONFIRMED", m.resend_cancels)
+            return
+        self.store.log(now, RESEND_CANCEL_REQUESTED, order_ref=ref, idea_id=idea, attempt=attempt,
+                       revived=revived, rule="rule R: the original is asked to be cancelled so "
+                       "that a hidden live order becomes a visible ended one; nothing is ever "
+                       "sent again under this ref")
+        answer = "accepted"
+        try:
+            self.broker.cancel(ref)
+        except OrderNotFound:
+            answer = "not found"
+        except AckLost as exc:
+            answer = f"acknowledgement lost: {exc}"
+        except BrokerError as exc:
+            answer = f"failed: {exc}"
+        refs = set(checked)
+        trace: dict | None = None
+        read_error: BrokerError | None = None
+        for k in range(self.config.confirm_attempts):
+            if k and self.config.confirm_wait_seconds:
+                time.sleep(self.config.confirm_wait_seconds)
+            try:
+                open_orders = self.broker.open_orders()
+                fills = self.broker.executions()
+                completed = self.broker.completed_orders(
+                    since=intent.created_at - COMPLETED_LOOKBACK)
+            except BrokerError as exc:
+                read_error = exc
+                continue
+            read_error = None
+            found = {"open_orders": [o.order_ref for o in open_orders if o.order_ref in refs],
+                     "executions": [f.exec_id for f in fills if f.order_ref in refs],
+                     "completed_orders": {o.order_ref: o.status.value for o in completed
+                                          if o.order_ref in refs}}
+            if any(found.values()):
+                trace = found
+                break
+        if trace is not None:
+            self.store.log(self.clock(), RESEND_CANCEL_RESULT, order_ref=ref, idea_id=idea,
+                           result="FOUND", answer=answer, attempt=attempt, **trace,
+                           rule="the broker shows the order after the cancel: adopted, never "
+                           "sent again under this ref")
+            self._resolve(self.store.intent(ref))
+            after = self.store.intent(ref)
+            # A revived exit: this cancel is the proof review S1 asks for once the order is
+            # unlisted and terminal; its end is recorded as a confirmed cancel (its own record,
+            # EXIT_CANCELLED_TO_CONFIRM_END). Otherwise the S1 watch goes on.
+            if ref in self._revived_refs and after.state in (
+                    IntentState.CANCELLED, IntentState.REJECTED, IntentState.FILLED) \
+                    and not trace["open_orders"] and trace["completed_orders"]:
+                self._ended_reads.pop(ref, None)
+                self._end_confirmed_by_cancel(after, self._exit_marks_of(after), self.clock())
+            return
+        if answer == "not found" and read_error is None:
+            self.store.log(self.clock(), RESEND_CANCEL_RESULT, order_ref=ref, idea_id=idea,
+                           result="NOT_FOUND", answer=answer, attempt=attempt,
+                           rule="rule R: 'not found' is no proof that the order ended (a broker "
+                           "can hide a live order and deny it): held back like an unconfirmed "
+                           "cancel, nothing is sent")
+            why = "REVIVED" if revived else (
+                "CANCEL_NOT_CONFIRMED" if attempt >= RESEND_CANCEL_ATTEMPTS else None)
+        else:
+            self.store.log(self.clock(), RESEND_CANCEL_RESULT, order_ref=ref, idea_id=idea,
+                           result="UNCONFIRMED", answer=answer, attempt=attempt,
+                           read_error=str(read_error) if read_error is not None else None,
+                           rule="the cancel is not confirmed: nothing is sent")
+            if read_error is not None:
+                self._broker_unreadable("lookup", read_error)
+            why = "CANCEL_NOT_CONFIRMED" if attempt >= RESEND_CANCEL_ATTEMPTS else None
+        self._hold_exit_back(intent, checked, revived, why, attempt)
+
+    def _hold_exit_back(self, intent: Intent, checked: list[str], revived: bool, why: str | None,
+                        attempts: int) -> None:
+        """Rule R: the exit of unknown outcome is not sent again (never, under its ref). ``why``
+        set: the cancel is not asked again either (EXIT_NOT_RESENT, journaled once), looked up
+        only. Its record (UNKNOWN_OUTCOME_EXIT_NOT_RESENT) opens once and its text follows the
+        order's state (``_tell_unknown_exit``)."""
+        ref, idea = intent.order_ref, intent.idea_id
+        if why is not None and EXIT_NOT_RESENT not in self._exit_marks_of(intent).events:
+            self.store.log(self.clock(), EXIT_NOT_RESENT, order_ref=ref, idea_id=idea, why=why,
+                           attempts=attempts, rule="rule R: never sent again under this ref, the "
+                           "cancel not asked again; looked up from now on")
+        self._tell_unknown_exit(intent, checked=checked, revived=revived)
+
+    def _tell_unknown_exit(self, intent: Intent, *, checked: list[str] | None = None,
+                           revived: bool = False, open_new: bool = True) -> None:
+        """The record of an exit of unknown outcome held back under rule R. Opened once (its
+        UNKNOWN_OUTCOME_EXIT_NOT_RESENT row journaled then); while open its text follows the
+        order's state, one UNKNOWN_EXIT_TEXT_CHANGED row per change. ``open_new`` False: only an
+        open record's text is brought up to date."""
+        ref, idea = intent.order_ref, intent.idea_id
+        detail = self._unknown_exit_text(intent)
+        now = self.clock()
+        if open_new and self.store.raise_exception(now, UNKNOWN_OUTCOME_EXIT_NOT_RESENT, detail,
+                                                   idea_id=idea, order_ref=ref):
+            self.store.log(now, UNKNOWN_OUTCOME_EXIT_NOT_RESENT, order_ref=ref, idea_id=idea,
+                           checked=checked or [ref], revived=revived,
+                           rule="rule R: an exit of unknown outcome is never sent again under "
+                           "its ref")
+        elif self.store.update_exception_detail(UNKNOWN_OUTCOME_EXIT_NOT_RESENT, detail,
+                                                idea_id=idea, order_ref=ref):
+            self.store.log(now, UNKNOWN_EXIT_TEXT_CHANGED, order_ref=ref, idea_id=idea,
+                           rule="the record's text follows the order's state")
+
+    def _unknown_exit_text(self, intent: Intent) -> str:
+        """The text of UNKNOWN_OUTCOME_EXIT_NOT_RESENT (the round-5 interface's wording: held; may
+        still be sold or bought by the unresolved order; the release by its phrase). Flat: the
+        separate risk of DECIDED 62, point 3 (the order may still execute beside a flat idea)."""
+        ref, idea = intent.order_ref, intent.idea_id
+        m = self._exit_marks_of(intent)
+        pos = self.store.position(idea)
+        held = pos.quantity if pos is not None else 0
+        symbol = pos.symbol if pos is not None else intent.symbol
+        filled = self.store.filled_quantity(ref)
+        unfilled = max(intent.quantity - filled, 0)
+        verb = "sold" if intent.side == OrderSide.SELL.value else "bought"
+        sent = intent.submitted_at.isoformat() if intent.submitted_at else "at an unknown time"
+        what = f"{intent.action.value} {intent.quantity} ({ref}), {unfilled} unfilled, sent {sent}"
+        what += (f": its executions show {filled} of {intent.quantity}, its order row is not "
+                 "shown" if filled else ": its acknowledgement was lost and the broker shows no "
+                 "trace of it")
+        if m.not_resent_why == "RESEND_BUDGET_EXHAUSTED":
+            what += f" (it was sent {intent.attempts} times before rule R)"
+        if m.revived:
+            what += (" (it had been seen working after its end: the broker has contradicted "
+                     "itself about this order)")
+        if m.resend_cancels:
+            what += (f". The bot asked the broker to cancel it {m.resend_cancels} time(s) (last "
+                     f"answer: {m.cancel_answer or 'none recorded'}); "
+                     + ("it asks no more" if EXIT_NOT_RESENT in m.events else
+                        f"it asks again after each new run of {self.config.exit_no_trace_lookups} "
+                        f"no-trace lookups over {self.config.settle_seconds:g} s, at most "
+                        f"{RESEND_CANCEL_ATTEMPTS} times in all"))
+        rule = (". Rule R: it is never sent again under this reference ('not found', elapsed time "
+                "and an unchanged position do not prove that it ended); it counts as working for "
+                f"its {unfilled}: no stop of the bot's is sized beside it, and a later publisher "
+                "exit that with it could exceed what is held is refused. ")
+        release = release_phrase(ref)
+        tail = ("New exposure in this instrument is blocked. Resolves when the broker shows the "
+                "order (adopted), on that release, or when you settle it.")
+        if filled:
+            # Case D: the broker shows executions of it, so it reached the broker and the release
+            # (which attests it absent) is refused; nor can it be settled while its fills show.
+            # Only the broker's own row of the order (cancelled or filled) resolves it.
+            release_does = (f"The release ({release}) does not apply to it: the broker shows "
+                            f"{filled} of it executed, so it reached the broker. ")
+            tail = ("New exposure in this instrument is blocked. Resolves when the broker shows "
+                    "the order's own row (adopted), which a cancel at the broker brings.")
+        if held <= 0:
+            if filled:
+                return (f"The idea {idea} is flat; the order {ref} for {unfilled} may still "
+                        f"execute; if it does the account is short by up to {unfilled}. Check it "
+                        "at the broker for every client and cancel it if found. " + release_does
+                        + what + rule + tail)
+            return (f"The idea {idea} is flat; the order {ref} for {unfilled} may still execute; "
+                    f"if it does the account is short by up to {unfilled}. Check it at the "
+                    f"broker for every client, cancel it if found, then {release}. "
+                    + what + rule + tail)
+        may = min(unfilled, held)
+        after_end = ("it is itself the one replacement of its publisher exit: no further order "
+                     "is sent for that exit" if ref.endswith(REPLACEMENT_SUFFIX) else
+                     "the bot places its stop and sends the publisher's exit once more under "
+                     f"{replacement_ref(ref)} if that exit still applies")
+        return (f"{may} of {held} {symbol} held by {idea} may still be {verb} by the unresolved "
+                f"order {ref}; a sale by hand while it may still work can leave the account short "
+                f"by up to {may}. Action: find it at the broker for every client (completed "
+                "orders included) and cancel it there if it works: once the broker shows it "
+                f"ended, {after_end}. "
+                + (release_does if filled else
+                   f"If no client has it and the position is intact: {release}. ")
+                + "If you sell by hand, cancel it first, then attribute your execution: "
+                f"{attribute_hint(idea)}. " + what + rule
+                + "Shares without a working stop have their own alert (HELD_WITHOUT_WORKING_STOP). "
+                + tail)
+
+    def _unknown_exits(self, *, idea_id: str | None = None, like: Intent | None = None,
+                       exclude: set[str] | frozenset[str] = frozenset()
+                       ) -> dict[str, tuple[int, str, bool]]:
+        """Rule R (default mode): the exits of unknown outcome after a submission (recorded or
+        unresolved, sent at least once), each as (last known unfilled quantity, why, True: the
+        store already counts it as committed). ``idea_id``: that idea's; ``like``: those on
+        ``like``'s contract and side. Used to refuse a later exit beside them with the owner's
+        alert (decision 5), never to count them twice. Empty in the bounded mode."""
+        if self.config.exit_validity_seconds is not None:
+            return {}
+        out: dict[str, tuple[int, str, bool]] = {}
+        for i in self.store.intents(UNRESOLVED_STATES):
+            if i.action not in (Action.REDUCE, Action.CLOSE) or i.attempts <= 0 \
+                    or i.order_ref in exclude:
+                continue
+            if idea_id is not None and i.idea_id != idea_id:
+                continue
+            if like is not None and (i.side != like.side or (i.contract_key or i.symbol)
+                                     != (like.contract_key or like.symbol)):
+                continue
+            left = max(i.quantity - self.store.filled_quantity(i.order_ref), 0)
+            if left:
+                out[i.order_ref] = (
+                    left, "its outcome is unknown: never sent again under its ref", True)
+        return out
+
+    # ------------------------------------------------------------------ rule R: the replacement
+
+    def _evaluate_replacements(self, open_orders: list[BrokerOrder],
+                               completed: list[BrokerOrder], positions_read: list) -> None:
+        """Rule R, decision 2 (default mode; every normal sync, after protection, from this sync's
+        reads). An exit held back under rule R (the bot asked its cancel before a resend and sent
+        nothing since; not a revived one) that has ended unfilled or part filled (cancelled or
+        rejected) gets ONE replacement under ``replacement_ref`` when, in this order:
+
+        1. the publisher's exit still applies: not ALREADY_REPLACED (the ended order is itself
+           the replacement), not SUPERSEDED (a later publisher exit of the idea was submitted
+           since: an order went to the broker under its ref, whatever followed; the owner's
+           DECIDED 66: a later exit refused, halted or never sent does not supersede, so the
+           held-back exit keeps its one replacement; while a later exit is recorded and not sent
+           yet, the question waits for it), not taken over by the operator (an
+           applied settlement, release or
+           attribution since the exit was recorded: OPERATOR_SATISFIED when it completed the
+           exit, OPERATOR_TOOK_OVER otherwise; DECIDED 62, point 2), not IDEA_FLAT. Otherwise
+           EXIT_REPLACEMENT_NOT_SENT says why, once, for good;
+        2. the broker's own records prove its end: no order under its ref listed working and a
+           terminal row for every order sent under it (counted by broker order id);
+        3. the broker's position in the contract equals the ledger's, corroborated over the
+           reconciliation window; no order that is not the bot's works on the exit side; and no
+           other exit of the idea could, with the replacement, exceed what the idea holds.
+
+        A replacement proven due is sent by ``recover`` right after this sync
+        (``_send_due_replacements``). While 2 or 3 is missing for any reason other than the
+        window still filling, EXIT_FOUND_BEFORE_RESEND says what is missing (once; its text
+        follows the missing condition, one EXIT_REPLACEMENT_WAITING row per change). Costs
+        nothing while no exit was held back under rule R."""
+        marks = self._refresh_exit_marks()
+        cands = {r for r, m in marks.items() if m.unsent_since_cancel and not m.revived
+                 and not m.not_sent} - self._replacement_closed
+        if not cands:
+            return
+        for intent in self.store.intents_for(cands):
+            ref = intent.order_ref
+            if intent.action not in (Action.REDUCE, Action.CLOSE) \
+                    or intent.state == IntentState.FILLED:
+                self._replacement_closed.add(ref)
+                continue
+            if marks[ref].replacement:
+                self._replacement_outcome(intent)
+                continue
+            if intent.state not in (IntentState.CANCELLED, IntentState.REJECTED):
+                continue  # it may still work: rule R holds it, nothing is decided yet
+            pos = self.store.position(intent.idea_id)
+            reported = max((o.filled_quantity for o in completed if o.order_ref == ref),
+                           default=0)
+            unfilled = intent.quantity - max(self.store.filled_quantity(ref), reported)
+            if unfilled <= 0:
+                self._replacement_closed.add(ref)
+                continue
+            why = self._replacement_not_applicable(intent, pos)
+            if why is not None:
+                self._replacement_not_sent(intent, why)
+                continue
+            if any(i.state in UNRESOLVED_STATES and i.attempts == 0
+                   for i in self._later_exits(intent)):
+                # DECIDED 66: a later publisher exit of the idea is recorded and not sent yet
+                # (inside its own netting, or across a crash until the next cycle's lookup): it
+                # supersedes this exit once it is sent, and leaves it its replacement if it ends
+                # unsent. Decided then, quietly (it counts as committed meanwhile anyway).
+                continue
+            missing = self._replacement_unproven(intent, pos, min(unfilled, pos.quantity),
+                                                 open_orders, completed, positions_read)
+            if missing is None:
+                if not self.halted():
+                    self._due_replacements.append((ref, min(unfilled, pos.quantity)))
+            elif missing[0] != "window":
+                self._replacement_waits(intent, unfilled, missing)
+
+    def _replacement_not_applicable(self, intent: Intent, pos: LedgerPosition | None
+                                    ) -> str | None:
+        """Why the publisher's exit ``intent`` no longer gets a replacement (None: it does)."""
+        ref = intent.order_ref
+        if ref.endswith(REPLACEMENT_SUFFIX):
+            return ALREADY_REPLACED
+        # The owner's DECIDED 66: only a later exit actually submitted for the idea (its attempt
+        # counted: an order went to the broker under its ref, whatever happened to it since)
+        # supersedes; one refused, halted or never sent leaves this exit its one replacement.
+        if any(i.attempts > 0 for i in self._later_exits(intent)):
+            return SUPERSEDED
+        took = self._operator_took_over(intent, pos)
+        if took is not None:
+            return took
+        if pos is None or pos.quantity <= 0:
+            return IDEA_FLAT
+        return None
+
+    def _later_exits(self, intent: Intent) -> list[Intent]:
+        """The publisher's exits (REDUCE / CLOSE, not a replacement) of ``intent``'s idea
+        recorded after it, in the store's order, whatever their state."""
+        out: list[Intent] = []
+        later = False
+        for i in self.store.intents():
+            if i.order_ref == intent.order_ref:
+                later = True
+            elif later and i.idea_id == intent.idea_id \
+                    and i.action in (Action.REDUCE, Action.CLOSE) \
+                    and not i.order_ref.endswith(REPLACEMENT_SUFFIX):
+                out.append(i)
+        return out
+
+    def _operator_took_over(self, intent: Intent, pos: LedgerPosition | None) -> str | None:
+        """DECIDED 62, point 2: an applied settlement or release of this exit (or of its
+        replacement), or an applied attribution of executions to its idea, since the exit was
+        recorded, takes the exit over for good. OPERATOR_SATISFIED when the operator completed
+        it (a FILLED settlement, attributed executions covering its unfilled quantity, or the
+        idea flat after an attribution); OPERATOR_TOOK_OVER otherwise; None when neither."""
+        refs = {intent.order_ref, replacement_ref(intent.order_ref)}
+        first = next(iter(self.store.journal(intent.order_ref)), None)
+        since = first.seq - 1 if first is not None else 0
+        applied = [
+            e for e in self.store.journal_since(since, TAKEOVER_EVENTS)
+            if (e.order_ref in refs or (e.event == OPERATOR_EXECUTION_ATTRIBUTED
+                                        and e.idea_id == intent.idea_id))
+            and e.detail.get("status") == "APPLIED"  # a REFUSED row is no takeover
+        ]
+        if not applied:
+            return None
+        filled = any(e.event in ("OPERATOR_SETTLEMENT", "OPERATOR_SETTLEMENT_CORRECTED")
+                     and e.detail.get("outcome") == "FILLED" for e in applied)
+        attributed = sum(int(e.detail.get("quantity") or 0) for e in applied
+                         if e.event == OPERATOR_EXECUTION_ATTRIBUTED)
+        unfilled = max(intent.quantity - self.store.filled_quantity(intent.order_ref), 0)
+        flat = pos is None or pos.quantity <= 0
+        if filled or (attributed and (attributed >= unfilled or flat)):
+            return OPERATOR_SATISFIED
+        return OPERATOR_TOOK_OVER
+
+    def _replacement_unproven(self, intent: Intent, pos: LedgerPosition, quantity: int,
+                              open_orders: list[BrokerOrder], completed: list[BrokerOrder],
+                              positions_read: list) -> tuple[str, str] | None:
+        """What is not established yet for the replacement of ``intent`` (condition, text), from
+        one sync's reads, or None when everything is."""
+        ref = intent.order_ref
+        if any(o.order_ref == ref for o in open_orders):
+            return ("listed", f"an order under {ref} is listed working")
+        terminal = {o.broker_order_id for o in completed if o.order_ref == ref
+                    and o.status in TERMINAL_STATUSES}
+        sent = max(intent.attempts, 1)
+        if len(terminal) < sent:
+            return ("terminal", (f"the broker shows a terminal record of {len(terminal)} of the "
+                                 f"{sent} order(s) sent under {ref}"))
+        key = self._key_of(pos.symbol, pos.asset_class, pos.contract_key)
+        exit_side = OrderSide.SELL if pos.position_side == PositionSide.LONG else OrderSide.BUY
+        foreign = sorted(o.order_ref for o in open_orders if o.contract.contract_key == key
+                         and o.side == exit_side and self.store.order(o.order_ref) is None)
+        if foreign:
+            return ("foreign", (f"orders that are not the bot's work on the exit side of the "
+                                f"contract ({', '.join(foreign)})"))
+        held = sum(p.quantity for p in positions_read if p.contract.contract_key == key)
+        ledger = self._ledger_net(key)
+        if held != ledger:
+            return ("differs", (f"the broker's position in the contract ({held}) differs from "
+                                f"the ledger's ({ledger})"))
+        if self._corroborated(self._held_runs.get(key), held) is None:
+            return ("window", "the position is being confirmed over the reconciliation window")
+        others = self.store.committed_exit_quantity(pos.idea_id) + sum(
+            q for q, _, counted in self._maybe_live_exits(idea_id=pos.idea_id).values()
+            if not counted)
+        if others + quantity > pos.quantity:
+            return ("exceeds", (f"other exits of the idea ({others}) with the replacement "
+                                f"({quantity}) could exceed the {pos.quantity} held"))
+        return None
+
+    def _ledger_net(self, key: str) -> int:
+        """The ledger's signed position in a contract, every idea in it together."""
+        return sum((1 if p.position_side == PositionSide.LONG else -1) * p.quantity
+                   for p in self.store.positions()
+                   if p.quantity > 0 and self._key_of(p.symbol, p.asset_class,
+                                                      p.contract_key) == key)
+
+    def _replacement_waits(self, intent: Intent, unfilled: int, missing: tuple[str, str]) -> None:
+        """The held-back exit has ended but its replacement is not proven safe yet for a reason
+        that may last (not the window still filling): EXIT_FOUND_BEFORE_RESEND says so (raised
+        once, its text following the missing condition)."""
+        ref, idea = intent.order_ref, intent.idea_id
+        now = self.clock()
+        detail = (
+            f"{intent.action.value} {intent.quantity} ({ref}) had an unknown outcome and was held "
+            "back under rule R; the broker then showed it ended "
+            f"({intent.state.value}, {intent.quantity - unfilled} of {intent.quantity} "
+            "executed). It is never sent again under its ref. The publisher's exit is sent once "
+            f"more, under {replacement_ref(ref)} for at most {unfilled}, only once the broker's "
+            "records prove the order ended, the position is confirmed, no order that is not the "
+            f"bot's works on the exit side and nothing else could exceed what is held. Missing "
+            f"now: {missing[1]}. Until then nothing is sent for it; the idea's stop is placed "
+            "for what is held. If you exit by hand instead, attribute your execution "
+            f"({attribute_hint(idea)}): the bot then sends nothing. Acknowledge once read; "
+            "resolves on its own when the replacement is sent or decided against, or when the "
+            "idea is flat.")
+        if self.store.raise_exception(now, EXIT_FOUND_BEFORE_RESEND, detail, idea_id=idea,
+                                      order_ref=ref):
+            self.store.log(now, EXIT_FOUND_BEFORE_RESEND, order_ref=ref, idea_id=idea,
+                           state=intent.state.value, filled=intent.quantity - unfilled,
+                           missing=missing[0],
+                           rule="rule R: the held-back exit ended; its replacement waits for "
+                           "the broker's evidence")
+        elif self.store.update_exception_detail(EXIT_FOUND_BEFORE_RESEND, detail, idea_id=idea,
+                                                order_ref=ref):
+            self.store.log(now, EXIT_REPLACEMENT_WAITING, order_ref=ref, idea_id=idea,
+                           missing=missing[0])
+
+    def _replacement_not_sent(self, intent: Intent, why: str) -> None:
+        """EXIT_REPLACEMENT_NOT_SENT for ``intent`` (the ended publisher exit, or the ended
+        replacement for ALREADY_REPLACED): a record to acknowledge, raised first, then its row,
+        once; the waiting record resolves. Protection is reconciled by the normal upkeep, as for
+        any exit that ended."""
+        ref, idea = intent.order_ref, intent.idea_id
+        if self._exit_marks_of(intent).not_sent:
+            self._replacement_closed.add(ref)
+            return  # said once (a nested sync may have said it already)
+        pos = self.store.position(idea)
+        held = pos.quantity if pos is not None else 0
+        now = self.clock()
+        sent = ", ".join(i.order_ref for i in self._later_exits(intent)
+                         if i.attempts > 0) if why == SUPERSEDED else ""
+        reasons = {
+            SUPERSEDED: (f"a later publisher exit of this idea was sent since ({sent}): that exit "
+                         "decides"),
+            IDEA_FLAT: "the idea is flat",
+            OPERATOR_SATISFIED: "you completed this exit yourself (a FILLED settlement or your "
+                                "attributed executions)",
+            OPERATOR_TOOK_OVER: "you took this exit over (an applied settlement, release or "
+                                "attribution): it is never replaced automatically",
+            ALREADY_REPLACED: "this order is itself the one replacement of its publisher exit: "
+                              "no third order is sent",
+        }
+        said = reasons.get(why, f"the replacement was refused ({why})")
+        detail = (f"{intent.action.value} {intent.quantity} ({ref}) of {idea} ended "
+                  f"({intent.state.value}) after its acknowledgement was lost, and no "
+                  f"replacement is sent: {said}. {held} held by the idea; the bot's stop is "
+                  "placed or sized for what is held, as after any exit that ended.")
+        if why not in (SUPERSEDED, IDEA_FLAT, OPERATOR_SATISFIED, OPERATOR_TOOK_OVER):
+            detail += (" The publisher's exit is not carried out for what is still held: exit by "
+                       "hand if it should be, then attribute your execution "
+                       f"({attribute_hint(idea)}).")
+        detail += " Acknowledge once read."
+        self.store.raise_exception(now, EXIT_REPLACEMENT_NOT_SENT, detail, idea_id=idea,
+                                   order_ref=ref)
+        self.store.log(now, EXIT_REPLACEMENT_NOT_SENT, order_ref=ref, idea_id=idea, why=why,
+                       state=intent.state.value, held=held,
+                       rule="rule R: no replacement is sent for this exit")
+        self.store.resolve_exceptions(now, EXIT_FOUND_BEFORE_RESEND, idea_id=idea, order_ref=ref)
+        self._replacement_closed.add(ref)
+
+    def _replacement_outcome(self, intent: Intent) -> None:
+        """After EXIT_REPLACEMENT_RECORDED for ``intent``: a replacement refused before it was
+        sent (netting, pricing, account check, the halt) or ended without ever being submitted
+        (taken over by the operator) is told once (EXIT_REPLACEMENT_NOT_SENT); one that was
+        submitted closes the question (whatever it does next, rule R governs it)."""
+        ref = intent.order_ref
+        r = self.store.intent(replacement_ref(ref))
+        if r is None:
+            self._replacement_closed.add(ref)
+            return
+        if r.attempts == 0 and r.state in UNRESOLVED_STATES:
+            return  # recorded, not yet submitted: ``recover`` sends it or withdraws it
+        if r.attempts == 0:
+            pos = self.store.position(intent.idea_id)
+            took = self._operator_took_over(intent, pos)
+            code = took or ":".join(x for x in r.reasons[:2]
+                                    if x != EXIT_REPLACEMENT_NOT_SENT) or r.state.value
+            self._replacement_not_sent(intent, code)
+            return
+        self.store.resolve_exceptions(self.clock(), EXIT_FOUND_BEFORE_RESEND,
+                                      idea_id=intent.idea_id, order_ref=ref)
+        self._replacement_closed.add(ref)
+
+    def _send_due_replacements(self) -> None:
+        """Rule R, decision 2: write ahead and send each replacement the last sync proved due.
+        One transaction holds the new intent (RECORDED, under ``replacement_ref``, at a limit
+        priced from a fresh quote), its order row, INTENT_RECORDED and EXIT_REPLACEMENT_RECORDED;
+        only then is it submitted, through the normal netting and account check. A ref that
+        already exists is never recorded again, so a crash at any point between the proof and
+        the acknowledgement sends it at most once (recorded, never submitted: ``recover`` sends
+        it once, after checking again that the exit still applies; submitted: rule R)."""
+        due, self._due_replacements = self._due_replacements, []
+        for ref, quantity in due:
+            orig = self.store.intent(ref)
+            rref = replacement_ref(ref)
+            if orig is None or self.store.intent(rref) is not None \
+                    or orig.state not in (IntentState.CANCELLED, IntentState.REJECTED) \
+                    or orig.side is None:
+                continue
+            pos = self.store.position(orig.idea_id)
+            if pos is None or pos.quantity <= 0:
+                continue
+            quantity = min(quantity, pos.quantity)
+            contract, _ = self._contract_for(orig)
+            if contract is None:
+                continue
+            side = OrderSide(orig.side)
+            now = self.clock()
+            limit, problem = self._exit_limit(contract, side, now)
+            limit_text = str(limit) if limit is not None else orig.limit_price
+            intent = orig.model_copy(update={
+                "order_ref": rref, "action_id": f"{orig.action_id}{REPLACEMENT_SUFFIX}",
+                "quantity": quantity, "limit_price": limit_text,
+                "state": IntentState.REFUSED if problem else IntentState.RECORDED,
+                "broker_status": None, "attempts": 0,
+                "reasons": [EXIT_WITHOUT_QUOTE, problem] if problem else [],
+                "submitted_at": None, "created_at": now, "updated_at": now,
+                "contract_key": contract.contract_key, "contract": contract.model_dump_json(),
+            })
+            with self.store.tx() as c:
+                self.store.insert_intent(c, intent)
+                self.store.insert_order(c, OrderRow(
+                    order_ref=rref, intent_ref=rref, idea_id=orig.idea_id, role=Role.EXIT,
+                    parent_ref=None, symbol=contract.symbol, contract_key=contract.contract_key,
+                    side=side.value, quantity=quantity, order_type=OrderType.LMT.value,
+                    limit_price=limit_text, status="NotSubmitted" if problem else "Recorded",
+                    updated_at=now,
+                ))
+                self.store.log(now, "INTENT_RECORDED", order_ref=rref, idea_id=orig.idea_id,
+                               c=c, action=orig.action.value, contract=contract.contract_key,
+                               side=side.value, quantity=quantity, limit=limit_text,
+                               gate=orig.gate_reasons, orders=[rref])
+                self.store.log(now, EXIT_REPLACEMENT_RECORDED, order_ref=ref,
+                               idea_id=orig.idea_id, c=c, replacement_ref=rref,
+                               quantity=quantity, limit=limit_text, refused=problem,
+                               rule="rule R: the one replacement of this publisher exit, under "
+                               "its own deterministic ref, written ahead before anything is "
+                               "submitted")
+            if problem:
+                self.store.raise_exception(
+                    now, EXIT_WITHOUT_QUOTE,
+                    f"{orig.action.value} {quantity} of {orig.idea_id}, the replacement {rref} "
+                    f"of {ref}, not sent: {problem}; it is not sent later either (one "
+                    "replacement per publisher exit). The protective stop, if any, remains the "
+                    "protection.", idea_id=orig.idea_id, order_ref=rref)
+                self._replacement_not_sent(orig, f"{EXIT_WITHOUT_QUOTE}:{problem}")
+                continue
+            order = OrderIntent(order_ref=rref, contract=contract, side=side, quantity=quantity,
+                                order_type=OrderType.LMT, limit_price=limit, reduce_only=True)
+            self._submit_exit(self.store.intent(rref), order)
+            self._replacement_outcome(self.store.intent(ref))
+
+    def _replacement_withdrawn(self, intent: Intent) -> bool:
+        """A replacement recorded but never submitted (a crash came between): before ``recover``
+        sends it, the exit must still apply. When it no longer does (superseded, taken over by
+        the operator, the idea flat), it is never submitted: it ends REFUSED and
+        EXIT_REPLACEMENT_NOT_SENT says why. False in the bounded mode and for anything else."""
+        if self.config.exit_validity_seconds is not None or intent.attempts != 0 \
+                or intent.action not in (Action.REDUCE, Action.CLOSE) \
+                or not intent.order_ref.endswith(REPLACEMENT_SUFFIX):
+            return False
+        orig = self.store.intent(intent.order_ref[: -len(REPLACEMENT_SUFFIX)])
+        pos = self.store.position(intent.idea_id)
+        why = self._replacement_not_applicable(orig, pos) if orig is not None \
+            else "ORIGINAL_UNKNOWN"
+        if why is None:
+            return False
+        now = self.clock()
+        self.store.set_state(intent.order_ref, IntentState.REFUSED, now,
+                             reasons=[EXIT_REPLACEMENT_NOT_SENT, why])
+        for row in self.store.orders(intent.order_ref):
+            self.store.update_order(row.order_ref, now, status="NotSubmitted")
+        if orig is not None:
+            self._replacement_not_sent(orig, why)
+        self.sync()  # terminal now: a stop its netting cancelled comes back
+        return True
+
+    # ------------------------------------------------------------------ rule R: protection
+
+    def _refresh_cut_stops(self) -> None:
+        """The stops ``_maintain_protection`` cut for want of broker cover (PROTECTIVE_CANCELLED
+        with CUT_STOP_REASON), read incrementally from the journal (rebuilt after a start)."""
+        for e in self.store.journal_since(self._cut_seq, ("PROTECTIVE_CANCELLED",)):
+            self._cut_seq = e.seq
+            if e.order_ref and e.detail.get("reason") == CUT_STOP_REASON:
+                self._cut_stops[e.order_ref] = e.idea_id or ""
+
+    def _return_cut_stops(self, open_orders: list[BrokerOrder], completed: list[BrokerOrder],
+                          positions_read: list) -> None:
+        """Rule R, the reviewer's REDUCE case (default mode). When the broker holds less than
+        the ledger less every exit that may still work, confirmed over the reconciliation
+        window, the upkeep cuts the idea's stop: a hidden exit that filled and another seller
+        beside a hidden exit that still works read the same, and in the second case the stop
+        could sell what is not held. That stop is placed again once the evidence permits, from
+        this sync's reads: no exit of the idea may still work (nothing committed, nothing of
+        unknown or unproven outcome), the broker's position in the contract equals the
+        ledger's and is corroborated over the window, every exit-side order is the bot's, no
+        exit's fill is reported beyond what the ledger applied, and the old stop is cancelled at
+        the broker. Then a stop for the smaller of what the idea holds and what the broker
+        holds less its exit-side orders, written ahead, never resent (PROTECTIVE_STOP_RETURN_
+        SUBMIT). This is also the hook a release uses: once the released exit no longer counts,
+        the next normal sync places the stop."""
+        self._refresh_cut_stops()
+        if not self._cut_stops:
+            return
+        listed = {o.order_ref for o in open_orders}
+        for pos in self.store.positions():
+            ref = pos.stop_ref
+            if not ref or ref not in self._cut_stops or ref in listed or pos.quantity <= 0 \
+                    or pos.stop_price is None or pos.protection_series == "REFERENCE" \
+                    or pos.backstop_ref:
+                continue
+            self._return_cut_stop(pos, open_orders, completed, positions_read)
+
+    def _return_cut_stop(self, pos: LedgerPosition, open_orders: list[BrokerOrder],
+                         completed: list[BrokerOrder], positions_read: list) -> None:
+        idea = pos.idea_id
+        old = [o for o in completed if o.order_ref == pos.stop_ref]
+        if not old or any(o.status not in (OrderStatus.CANCELLED, OrderStatus.API_CANCELLED)
+                          for o in old):
+            return
+        if self.store.committed_exit_quantity(idea) > 0 or self._maybe_live_exits(idea_id=idea):
+            return
+        key = self._key_of(pos.symbol, pos.asset_class, pos.contract_key)
+        long = pos.position_side == PositionSide.LONG
+        side = OrderSide.SELL if long else OrderSide.BUY
+        held = sum(p.quantity for p in positions_read if p.contract.contract_key == key)
+        if held != self._ledger_net(key) \
+                or self._corroborated(self._held_runs.get(key), held) is None:
+            return
+        if any(o.contract.contract_key == key and o.side == side
+               and self.store.order(o.order_ref) is None for o in open_orders):
+            return  # an order that is not the bot's: protection stays with the operator
+        rows = [*open_orders, *completed]
+        for i in self.store.intents():
+            if i.idea_id == idea and i.action in (Action.REDUCE, Action.CLOSE) and max(
+                    (o.filled_quantity for o in rows if o.order_ref == i.order_ref),
+                    default=0) > self.store.filled_quantity(i.order_ref):
+                return  # an exit fill the ledger has not applied (review B1 (b))
+        groups: dict[str, int] = {}
+        for o in open_orders:
+            if o.contract.contract_key == key and o.side == side:
+                g = o.parent_ref or o.order_ref
+                groups[g] = max(groups.get(g, 0), o.remaining)
+        # Another idea's exit in the contract that may still sell (bought, for a short) without
+        # being listed: of unknown outcome, recorded, or counted while its end is unproven. Its
+        # unfilled quantity is room the stop may not take (two ideas share the broker's
+        # position; never a stop that, with it, could sell what is not held).
+        listed = {o.order_ref for o in open_orders}
+        unlisted = sum(
+            max(i.quantity - self.store.filled_quantity(i.order_ref), 0)
+            for i in self.store.intents(UNRESOLVED_STATES | {IntentState.WORKING})
+            if i.action in (Action.REDUCE, Action.CLOSE) and i.side == side.value
+            and i.order_ref not in listed
+            and (i.contract_key == key or (not i.contract_key and i.symbol == pos.symbol)))
+        for p in self.store.positions():
+            if p.idea_id != idea and self._key_of(p.symbol, p.asset_class,
+                                                  p.contract_key) == key:
+                unlisted += sum(q for r, (q, _, counted) in self._maybe_live_exits(
+                    idea_id=p.idea_id).items() if not counted and r not in listed)
+        cover = min(pos.quantity, (held if long else -held) - sum(groups.values()) - unlisted)
+        old_row = self.store.order(pos.stop_ref)
+        contract = _contract_from(pos.contract)
+        if cover <= 0 or old_row is None or contract is None:
+            return
+        now = self.clock()
+        n = sum(1 for r in self.store.orders() if r.idea_id == idea and r.role == Role.STOP) + 1
+        new_ref = f"{old_row.intent_ref}.STP{n}"
+        stop_price = Decimal(pos.stop_price)
+        order = OrderIntent(order_ref=new_ref, contract=contract, side=side, quantity=cover,
+                            order_type=OrderType.STP, stop_price=stop_price,
+                            tif=self.config.protective_tif, reduce_only=True)
+        with self.store.tx() as c:
+            self.store.insert_order(c, OrderRow(
+                order_ref=new_ref, intent_ref=old_row.intent_ref, idea_id=idea, role=Role.STOP,
+                parent_ref=None, symbol=contract.symbol, contract_key=contract.contract_key,
+                side=side.value, quantity=cover, order_type=OrderType.STP.value,
+                stop_price=str(stop_price), status="Recorded", updated_at=now,
+            ))
+            self.store.set_stop_ref(c, idea, new_ref, now)
+            self.store.log(now, PROTECTIVE_STOP_RETURN_SUBMIT, order_ref=pos.stop_ref,
+                           idea_id=idea, c=c, stop_ref=new_ref, quantity=cover,
+                           stop_price=str(stop_price), broker_held=held,
+                           rule="rule R: the stop cut for want of broker cover comes back once "
+                           "no exit may still work and the position is confirmed; once, never "
+                           "resent")
+        self._cut_stops.pop(pos.stop_ref, None)
+        if pos.target_ref and not any(o.order_ref == pos.target_ref for o in open_orders):
+            detail = (f"the stop of {idea} was cut while the broker held less than the ledger "
+                      f"less its exits, and is placed again ({new_ref} for {cover}); its target "
+                      f"{pos.target_ref} at {pos.target_price}, cut with it, is not placed "
+                      "again (apart from the stop, outside their one-cancels-other bracket, the "
+                      "two could sell more than is held). Resolves on its own when the idea is "
+                      "flat.")
+            if self.store.raise_exception(now, PROTECTIVE_TARGET_NOT_REPLACED, detail,
+                                          idea_id=idea, order_ref=pos.stop_ref):
+                self.store.log(now, PROTECTIVE_TARGET_NOT_REPLACED, order_ref=pos.stop_ref,
+                               idea_id=idea, target_ref=pos.target_ref,
+                               target_price=pos.target_price)
+        try:
+            acks = self.broker.submit(order, [])
+        except AckLost as exc:
+            self.store.log(self.clock(), "PROTECTIVE_STOP_REPLACE_ACK_LOST", order_ref=new_ref,
+                           idea_id=idea, error=str(exc),
+                           rule="never resent: adopted by its ref if it appears at the broker")
+            return
+        except BrokerError as exc:
+            self.store.update_order(new_ref, self.clock(), status="NotSubmitted")
+            self.store.log(self.clock(), "PROTECTIVE_STOP_REPLACE_FAILED", order_ref=new_ref,
+                           idea_id=idea, error=str(exc), rule="definite failure: not retried")
+            return
+        for a in acks:
+            self.store.update_order(a.order_ref, self.clock(), status=a.status.value,
+                                    quantity=a.quantity)
+        self.store.log(self.clock(), "PROTECTIVE_STOP_RETURNED", order_ref=pos.stop_ref,
+                       idea_id=idea, stop_ref=new_ref,
+                       statuses={a.order_ref: a.status.value for a in acks})
+
+    def _without_stop_lead(self, pos: LedgerPosition, stop: int,
+                           intents: list[Intent]) -> tuple[str, int, int]:
+        """The text of the one alert for held shares without a working stop (DECIDED 62, point
+        3), with its numbers (without a working stop, may still be sold or bought): the three
+        quantities named as the round-5 interface names them; the exits that may still sell
+        them, resting or unresolved, with their refs: this idea's, and in a contract ideas share
+        every other idea's exit on the same side that may still sell (resting, of unknown
+        outcome, recorded, or ended but not proven ended: ``_shared_contract_exits``), since it
+        sells from the same position at the broker (DECIDED 61, point 3: shares without a stop
+        are not shares safe to sell by hand while a possibly live exit may still consume them);
+        what a hand sale risks; the release by its phrase where it applies (this idea's exits).
+
+        Acceptance N-1 (the same rule for the bot's other working orders): in a contract ideas
+        share, or whenever fewer shares could be sold by hand than are without a stop, the text
+        also says how many the broker holds in the contract, how many of them the bot's working
+        orders of every idea there may still sell (stops, targets and backstops,
+        ``_protective_in_contract``, and the exits above), and so how many could be sold by hand
+        without an order of the bot's selling them too. "No order of the bot's may still sell
+        them" appears only when no exit is named and that number covers every share without a
+        stop. When the broker holds less than the ledger of the contract's ideas, the text points
+        to the attribution ("if you sold by hand"), not to another sale. The broker's position is
+        the cycle's last read (``_held_runs``); unknown, nothing is claimed of it."""
+        idea, held = pos.idea_id, pos.quantity
+        without = max(held - stop, 0)
+        long = pos.position_side == PositionSide.LONG
+        verb = "sold" if long else "bought"
+        act, acting = ("sell", "selling") if long else ("buy", "buying")
+        parts: list[str] = []
+        releasable: list[str] = []
+        may = 0
+        for i in intents:
+            if i.idea_id != idea or i.action not in (Action.REDUCE, Action.CLOSE) \
+                    or i.state not in UNRESOLVED_STATES | {IntentState.WORKING}:
+                continue
+            left = max(i.quantity - self.store.filled_quantity(i.order_ref), 0)
+            if not left:
+                continue
+            label = self._exit_label(i)
+            if i.state != IntentState.WORKING and i.attempts != 0 and self._release_applies(i):
+                releasable.append(i.order_ref)
+            parts.append(f"{i.order_ref} ({left} unfilled, {label})")
+            may += left
+        for ref, (q, why, counted) in sorted(self._maybe_live_exits(idea_id=idea).items()):
+            if counted:
+                continue
+            parts.append(f"{ref} ({q} unfilled; {why})")
+            may += q
+            settled = self.store.intent(ref)
+            if why.startswith("settled") and settled is not None \
+                    and self._release_applies(settled):
+                releasable.append(ref)
+        others = self._shared_contract_exits(pos, intents)
+        for ref, other, q, what in others:
+            parts.append(f"{ref} ({q} unfilled, {what}; an exit of {other}, which shares this "
+                         "contract)")
+            may += q
+        exits = may  # every exit named above, this idea's and the others', not capped
+        may = min(may, held)
+        key = self._key_of(pos.symbol, pos.asset_class, pos.contract_key)
+        sign = 1 if long else -1
+        run = self._held_runs.get(key)
+        broker = max(sign * run[-1][1], 0) if run else None
+        ledger = max(sign * self._ledger_net(key), 0)
+        protective = self._protective_in_contract(pos, key)
+        shared = bool(others) or any(i != idea for i in protective) or any(
+            p.idea_id != idea and p.quantity > 0
+            and self._key_of(p.symbol, p.asset_class, p.contract_key) == key
+            for p in self.store.positions())
+        bot = sum(protective.values()) + exits
+        hand = max(broker - bot, 0) if broker is not None else None
+        text = (f"{without} of {held} {pos.symbol} held by {idea} WITHOUT a working stop (the "
+                f"bot's stop covers {stop}). ")
+        if parts:
+            text += (f"{may} may still be {verb} by: {'; '.join(parts)}. A resting or unresolved "
+                     "exit commits shares but protects none of them, and a sale by hand beside "
+                     f"it can leave the account short by up to {may}: cancel it at the broker "
+                     "first. ")
+            if others:
+                text += ("An exit of another idea in this contract sells from the same position "
+                         "at the broker: while it may still work, these shares are not safe to "
+                         "sell by hand either. ")
+            if releasable:
+                text += ("Once you have checked that no client has it at the broker, with the "
+                         "position intact, release it: " + ", ".join(release_phrase(r)
+                                                                     for r in releasable) + ". ")
+        if hand is not None and (shared or hand < without):
+            orders = ", ".join(f"{i} {q}" for i, q in sorted(protective.items()))
+            text += (f"In this contract the broker holds {broker} {pos.symbol}; the bot's working "
+                     f"orders there, of every idea, may still {act} {bot} of them (stops and "
+                     f"targets: {orders or 'none'}; exits: {exits}), so {hand} could be {verb} by "
+                     f"hand without an order of the bot's {acting} them too")
+            text += (". " if hand >= without else
+                     f": {acting} more by hand can leave the account "
+                     f"{'short' if long else 'long'}. ")
+        if not parts and (hand >= without if hand is not None else not shared):
+            text += "No order of the bot's may still sell them: protect or exit them by hand. "
+        if broker is not None and broker < ledger:
+            text += (f"The broker holds {broker} where the ledger of this contract's ideas holds "
+                     f"{ledger}: if you sold by hand, attribute that sale by its execution id to "
+                     f"the idea it was for ({attribute_hint('<idea>')}) rather than {acting} "
+                     "again. ")
+        text += (f"If you sell by hand, attribute it: {attribute_hint(idea)}. Resolves when the "
+                 "bot's stop covers every share held, or when the idea is flat.")
+        return text, without, may
+
+    def _protective_in_contract(self, pos: LedgerPosition, key: str) -> dict[str, int]:
+        """Acceptance N-1 (default mode, the alert's text only): per idea, what the bot's
+        protective orders (stops, targets, backstops) in ``pos``'s contract, on its exit side,
+        may still sell (buy, for a short); a bracket's stop and target (one cancels the other)
+        count once. For an idea whose protection check ran, what that check left listed
+        (``_protective_cover``: after its own resizes and cancels); for any other idea, its
+        order rows as the last sync read them that may still work (listed, recorded or of
+        unknown state)."""
+        side = (OrderSide.SELL if pos.position_side == PositionSide.LONG else OrderSide.BUY).value
+        live = {"Recorded", "Unknown"} | {st.value for st in WORKING_STATUSES}
+        groups: dict[tuple[str, str], int] = {}
+        ideas: set[str] = set()
+        for r in self.store.orders():
+            if r.role not in (Role.STOP, Role.TARGET, Role.BACKSTOP) or r.side != side:
+                continue
+            if not (r.contract_key == key or (not r.contract_key and r.symbol == pos.symbol)):
+                continue
+            ideas.add(r.idea_id)
+            if r.status not in live or r.idea_id in self._protective_cover:
+                continue
+            g = (r.idea_id, r.parent_ref or r.order_ref)
+            groups[g] = max(groups.get(g, 0), max(r.quantity - r.filled_quantity, 0))
+        out: dict[str, int] = {}
+        for (idea, _), q in groups.items():
+            out[idea] = out.get(idea, 0) + q
+        for idea in ideas & set(self._protective_cover):
+            out[idea] = self._protective_cover[idea]
+        return {i: q for i, q in out.items() if q}
+
+    @staticmethod
+    def _protective_listed(pos: LedgerPosition, listed: dict[str, BrokerOrder]) -> int:
+        """What these listed protective orders of one idea may still sell (buy, for a short):
+        on its exit side, a bracket's stop and target once (``_protective_in_contract``)."""
+        side = OrderSide.SELL if pos.position_side == PositionSide.LONG else OrderSide.BUY
+        groups: dict[str, int] = {}
+        for o in listed.values():
+            if o.side == side:
+                g = o.parent_ref or o.order_ref
+                groups[g] = max(groups.get(g, 0), o.remaining)
+        return sum(groups.values())
+
+    @staticmethod
+    def _exit_label(i: Intent) -> str:
+        """How the alert names the state of an exit that may still sell (or buy)."""
+        if i.state == IntentState.WORKING:
+            return "resting at the broker"
+        if i.attempts == 0:
+            return "recorded, not yet sent"
+        return "outcome unknown: never sent again under its ref"
+
+    def _shared_contract_exits(self, pos: LedgerPosition, intents: list[Intent]
+                               ) -> list[tuple[str, str, int, str]]:
+        """Review round 5, section 5 (default mode): the exits of OTHER ideas in ``pos``'s
+        contract, on its exit side, that may still sell (buy, for a short) from the broker's
+        position in the contract: resting, recorded or of unknown outcome (the store counts
+        them), and those that ended but may still work (``_maybe_live_exits``: a cancel
+        unconfirmed, a settlement not proven). Each as (ref, idea, unfilled, state), for the
+        alert's text only: nothing is sized or sent from it."""
+        key = self._key_of(pos.symbol, pos.asset_class, pos.contract_key)
+        side = (OrderSide.SELL if pos.position_side == PositionSide.LONG else OrderSide.BUY).value
+
+        def shared(i: Intent) -> bool:
+            return i.idea_id != pos.idea_id and i.action in (Action.REDUCE, Action.CLOSE) \
+                and i.side == side and (i.contract_key == key
+                                        or (not i.contract_key and i.symbol == pos.symbol))
+
+        out: list[tuple[str, str, int, str]] = []
+        for i in intents:
+            if not shared(i) or i.state not in UNRESOLVED_STATES | {IntentState.WORKING}:
+                continue
+            left = max(i.quantity - self.store.filled_quantity(i.order_ref), 0)
+            if left:
+                out.append((i.order_ref, i.idea_id, left, self._exit_label(i)))
+        by_ref = {i.order_ref: i for i in intents}
+        for ref, (q, why, counted) in sorted(self._maybe_live_exits().items()):
+            i = by_ref.get(ref)
+            if not counted and i is not None and shared(i):
+                out.append((ref, i.idea_id, q, why))
+        return out
+
+    def _alert_without_stop(self) -> None:
+        """DECIDED 62, point 3 (default mode), at the end of every completed reconciliation
+        cycle (``recover``): for every idea holding shares, either the bot's own working stop (as
+        the cycle's last protection check saw it, ``_stop_cover``) covers the whole held
+        quantity and no HELD_WITHOUT_WORKING_STOP is open, or exactly one is. This is the only
+        place that opens, updates or resolves that record, from this one computation, so a
+        stop that a cycle places and then cancels again (or a switch of the protection check's
+        verdict) never makes a second record for one stretch without a stop. Opened on the
+        first cycle that finds the state, its text follows the quantities (one
+        WITHOUT_STOP_TEXT_CHANGED row per change, no new record), resolved at the end of the
+        first cycle whose check finds the stop covering what is held, or the idea flat.
+        UNPROTECTED_POSITION is the protection check's own record and is not read here. A flat
+        idea's exit that may still execute keeps its own blocking record open with the flat
+        text (the separate risk)."""
+        positions = self.store.positions()
+        if not positions:
+            return
+        open_ = self.store.exceptions(open_only=True)
+        intents = self.store.intents()
+        unresolved_of: dict[str, list[Intent]] = {}
+        for i in intents:
+            if i.action in (Action.REDUCE, Action.CLOSE) and i.state in UNRESOLVED_STATES \
+                    and i.attempts > 0 and i.quantity > self.store.filled_quantity(i.order_ref):
+                unresolved_of.setdefault(i.idea_id, []).append(i)
+        for pos in positions:
+            idea = pos.idea_id
+            mine = [e for e in open_ if e.idea_id == idea]
+            held_rec = [e for e in mine if e.kind == HELD_WITHOUT_WORKING_STOP]
+            now = self.clock()
+            unresolved = unresolved_of.get(idea, [])
+            if pos.quantity <= 0:
+                if held_rec:
+                    self.store.resolve_exceptions(now, HELD_WITHOUT_WORKING_STOP, idea_id=idea)
+                for i in unresolved:  # flat, but an order of its exits may still execute
+                    self._tell_unknown_exit(i)
+                continue
+            for i in unresolved:  # an open record's text follows the order's state
+                self._tell_unknown_exit(i, open_new=False)
+            stop = self._stop_cover.get(idea)
+            if stop is None:
+                continue  # not checked since the broker was last unreadable
+            self._refused_beside_follows(pos, max(pos.quantity - stop, 0), open_)
+            if stop >= pos.quantity:
+                if held_rec:
+                    self.store.resolve_exceptions(now, HELD_WITHOUT_WORKING_STOP, idea_id=idea)
+                continue
+            text, without, may = self._without_stop_lead(pos, stop, intents)
+            if self.store.raise_exception(now, HELD_WITHOUT_WORKING_STOP, text, idea_id=idea):
+                self.store.log(now, HELD_WITHOUT_WORKING_STOP, idea_id=idea, held=pos.quantity,
+                               without=without, may=may,
+                               rule="the one alert for held shares without a working stop: a "
+                               "resting exit commits shares but is no stop cover")
+            elif self.store.update_exception_detail(HELD_WITHOUT_WORKING_STOP, text,
+                                                    idea_id=idea):
+                self.store.log(now, WITHOUT_STOP_TEXT_CHANGED, idea_id=idea,
+                               kind=HELD_WITHOUT_WORKING_STOP, held=pos.quantity,
+                               without=without, may=may)
+
+    def _refused_beside_follows(self, pos: LedgerPosition, without: int,
+                                open_: list) -> None:
+        """DECIDED 62, point 3 (one live number): an open EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT
+        of the idea leads with the shares held WITHOUT a working stop (the owner's c20a alert).
+        That count is the one the cycle's alert computes now (``without``), so the refused exit's
+        record follows it (one WITHOUT_STOP_TEXT_CHANGED row per change, no new record)."""
+        idea = pos.idea_id
+        lead = f"{without} of {pos.quantity} {pos.symbol} held by {idea} WITHOUT a working stop. "
+        for e in open_:
+            if e.idea_id != idea or e.kind != EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT:
+                continue
+            _, sep, rest = e.detail.partition(" WITHOUT a working stop. ")
+            if sep and self.store.update_exception_detail(
+                    EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT, lead + rest, idea_id=idea,
+                    order_ref=e.order_ref):
+                self.store.log(self.clock(), WITHOUT_STOP_TEXT_CHANGED, order_ref=e.order_ref,
+                               idea_id=idea, kind=EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT,
+                               held=pos.quantity, without=without)
 
     def _resend_checks(self, intent: Intent, now: datetime) -> list[str]:
         """Everything an entry or add must pass at the moment of a resend, exactly as if it were
@@ -3076,24 +5296,37 @@ class ExecutionCoordinator:
         if pos.quantity == 0:
             if pos.status == "PENDING":
                 return
+            kept = {}
             for ref in refs:
-                if ref in open_by_ref:
-                    # Risk-reducing housekeeping; allowed even while halted.
-                    self._try(
-                        lambda r=ref: self.broker.cancel(r),
-                        "PROTECTIVE_CANCELLED",
-                        idea_id,
-                        ref,
-                        reason="follower position is flat",
-                    )
+                # Risk-reducing housekeeping; allowed even while halted.
+                if ref in open_by_ref and not self._try(
+                    lambda r=ref: self.broker.cancel(r),
+                    "PROTECTIVE_CANCELLED",
+                    idea_id,
+                    ref,
+                    reason="follower position is flat",
+                ):
+                    kept[ref] = open_by_ref[ref]
+            if self.config.exit_validity_seconds is None:
+                # Acceptance N-1: what may still sell after this check (a cancel not accepted).
+                self._protective_cover[idea_id] = self._protective_listed(pos, kept)
             self.store.resolve_exceptions(now, UNPROTECTED_POSITION, idea_id=idea_id)
             self.store.resolve_exceptions(now, PROTECTION_UNVERIFIED, idea_id=idea_id)
             # Nothing is left to review once the idea is flat (review NOTE 5).
             self.store.resolve_exceptions(now, PROTECTIVE_TARGET_NOT_REPLACED, idea_id=idea_id)
             self.store.resolve_exceptions(now, EXIT_SEEN_AFTER_ITS_END, idea_id=idea_id)
             self.store.resolve_exceptions(now, EXIT_CANCELLED_TO_CONFIRM_END, idea_id=idea_id)
+            self.store.resolve_exceptions(now, EXIT_FOUND_BEFORE_RESEND, idea_id=idea_id)
+            self.store.resolve_exceptions(now, EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT,
+                                          idea_id=idea_id)
+            self.store.resolve_exceptions(now, STOP_WITHHELD_AFTER_SETTLEMENT, idea_id=idea_id)
             return
-        cover = max(pos.quantity - self.store.committed_exit_quantity(idea_id), 0)
+        # Default mode (the owner's c20a and settlement decisions, round 3): an exit that may
+        # still work although its intent has ended counts as committed too (never a stop beside
+        # it).
+        live = self._maybe_live_exits(idea_id=idea_id)
+        cover = max(pos.quantity - self.store.committed_exit_quantity(idea_id)
+                    - sum(q for q, _, counted in live.values() if not counted), 0)
         # Review N1: the cover is also capped at what the BROKER holds in the contract, whatever
         # the ledger believes. None: the broker position could not be read (never size up then).
         broker_cover, floor, differs, attributed = self._broker_cover(pos, cover)
@@ -3120,7 +5353,7 @@ class ExecutionCoordinator:
                     idea_id,
                     ref,
                     reason="position fully committed to working exits" if cover == 0
-                    else "the broker holds nothing this order may cover",
+                    else CUT_STOP_REASON,
                 )
                 if done and cover == 0:  # both exit modes (see _net_exit)
                     self._mark_stop_cancelled_for_exits(idea_id, ref)
@@ -3158,6 +5391,15 @@ class ExecutionCoordinator:
             o = open_by_ref.get(ref)
             if o is not None:
                 self.store.update_order(ref, now, status=o.status.value, quantity=o.quantity)
+        if self.config.exit_validity_seconds is None:
+            # DECIDED 62, point 3: what the bot's own working stop covers now, after this check's
+            # own changes (read by the cycle's alert, ``_alert_without_stop``).
+            s = open_by_ref.get(pos.stop_ref) if pos.stop_ref else None
+            side = OrderSide.SELL if pos.position_side == PositionSide.LONG else OrderSide.BUY
+            self._stop_cover[idea_id] = s.remaining if s is not None and s.working \
+                and s.status != OrderStatus.PENDING_CANCEL and s.side == side else 0
+            self._protective_cover[idea_id] = self._protective_listed(
+                pos, {r: open_by_ref[r] for r in refs if r in open_by_ref})
         if pos.stop_price is None:
             return
         if broker_cover is None:
@@ -3216,6 +5458,17 @@ class ExecutionCoordinator:
             self.store.update_position(idea_id, now, protection="CONFIRMED")
             if self.store.resolve_exceptions(now, UNPROTECTED_POSITION, idea_id=idea_id):
                 self.store.log(now, "PROTECTION_RESTORED", order_ref=pos.stop_ref, idea_id=idea_id)
+            if self.config.exit_validity_seconds is None and not live:
+                # Round 3, S-C: the default mode's records about shares without a working stop
+                # resolve whenever no share is uncovered (the stop covers all the bot's own exits
+                # leave, and no exit that may still work is counted), whatever the protection
+                # was before (an update that matches nothing writes nothing). Rule R: an exit of
+                # unknown outcome is such an exit too (DECIDED 61, decision 5).
+                if not self._unknown_exits(idea_id=idea_id):
+                    self.store.resolve_exceptions(now, EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT,
+                                                  idea_id=idea_id)
+                self.store.resolve_exceptions(now, STOP_WITHHELD_AFTER_SETTLEMENT,
+                                              idea_id=idea_id)
             return
         self.store.update_position(idea_id, now, protection="UNPROTECTED")
         detail = (
@@ -3280,7 +5533,12 @@ class ExecutionCoordinator:
             for p in self.store.positions()
             if p.quantity > 0 and self._key_of(p.symbol, p.asset_class, p.contract_key) == key
         )
-        committed = {p.idea_id: self.store.committed_exit_quantity(p.idea_id) for p in same}
+        committed = {
+            p.idea_id: self.store.committed_exit_quantity(p.idea_id) + sum(
+                q for q, _, counted in self._maybe_live_exits(idea_id=p.idea_id).values()
+                if not counted)
+            for p in same
+        }
         # Review P1: an execution explains a reduction only if it is on the exit side, in this
         # contract, unapplied by the ledger, after the idea's last ledger change (by its own
         # broker timestamp), never attributed before, and only up to the ledger/broker gap.
@@ -3322,6 +5580,7 @@ class ExecutionCoordinator:
                 taken.add(f.exec_id)
             if p.idea_id == pos.idea_id:
                 mine, mine_explained, mine_used = share, took, used
+        self._note_held(key, net, now)
         run = self._position_runs.get(key)
         if net == ledger_net:
             self._position_runs.pop(key, None)
@@ -3353,12 +5612,16 @@ class ExecutionCoordinator:
         return mine, floor, differs, (mine_used if mine_explained else [])
 
     def _attributed_executions(self) -> set[str]:
-        """Executions already used to explain a reduction of cover (each explains one, once)."""
+        """Executions already used to explain a reduction of cover (each explains one, once).
+        The owner's decision 61, point 3: an execution an operator attributed to an idea (in
+        whole or in part) is in the ledger already, so it explains no reduction of cover again;
+        one used here first may still be attributed by an operator afterwards (this use moved no
+        ledger, only a stop)."""
         out: set[str] = set()
         for e in self.store.journal():
             if e.event == "EXECUTION_ATTRIBUTED":
                 out.update(e.detail.get("exec_ids", []))
-        return out
+        return out | self.store.attributed_exec_ids()
 
     def _last_ledger_change(self, idea_id: str) -> datetime | None:
         """When the quantity being protected was last set: the idea's latest fill (by broker

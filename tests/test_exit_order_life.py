@@ -25,7 +25,7 @@ from decimal import Decimal
 import pytest
 from execution_harness import SYMBOL, Harness, action, open_action
 
-from tradingbot.execution.broker import OrderSide, OrderStatus, OrderType
+from tradingbot.execution.broker import OrderSide, OrderType
 from tradingbot.execution.coordinator import (
     EXIT_CANCEL_UNCONFIRMED,
     EXIT_NOT_NETTED,
@@ -322,7 +322,8 @@ def test_in_bounded_mode_an_exit_of_unknown_outcome_is_never_resent(tmp_path):
     h.coord.close()
 
 
-def test_by_default_an_exit_of_unknown_outcome_is_still_resent_after_no_trace(tmp_path):
+def test_by_default_an_exit_of_unknown_outcome_is_never_resent_under_rule_r(tmp_path):
+    # Rule R (DECIDED 61): the default mode no longer resends an exit of unknown outcome either.
     h = one_share(tmp_path)  # the default mode
     opened(h)
     h.broker.script_next_submit("LOST_ACK_NOT_PLACED")
@@ -331,9 +332,9 @@ def test_by_default_an_exit_of_unknown_outcome_is_still_resent_after_no_trace(tm
         h.clock.advance(5)
         h.broker.set_quote(SYMBOL, "49.98", "50.02")
         h.coord.recover()
-    assert h.broker.submit_calls == 3  # the existing no-trace resend, unchanged
-    assert h.coord.intent(first.order_ref).state == IntentState.FILLED
-    assert OrderStatus.FILLED in {o.status for o in h.broker.orders_with_ref(first.order_ref)}
+    assert h.broker.submit_calls == 2  # bracket, close: nothing sent again under its ref
+    assert h.coord.intent(first.order_ref).state == IntentState.UNRESOLVED
+    assert not h.broker.orders_with_ref(first.order_ref)
     h.coord.close()
 
 

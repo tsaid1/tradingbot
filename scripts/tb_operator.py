@@ -11,6 +11,11 @@
     PYTHONPATH=src python scripts/tb_operator.py --config runtime.toml ack 9 EXIT_WITHOUT_QUOTE ...
     PYTHONPATH=src python scripts/tb_operator.py --config runtime.toml ack-signal 3 SIGNAL_HOLD ...
     PYTHONPATH=src python scripts/tb_operator.py --config runtime.toml clear-lockout SIM-PAPER-0001 ...
+    PYTHONPATH=src python scripts/tb_operator.py --config runtime.toml release TB-... \\
+        --note "checked every client: no such order" \\
+        --confirm "RELEASE TB-... ABSENT_AT_BROKER_ALL_CLIENTS"
+    PYTHONPATH=src python scripts/tb_operator.py --config runtime.toml attribute <idea> \\
+        <exec_id>=<qty>,<exec_id>=<qty> --note "..." --confirm "ATTRIBUTE <idea> <exec_id>=<qty>,..."
     PYTHONPATH=src python scripts/tb_operator.py --config runtime.toml apply
     PYTHONPATH=src python scripts/tb_operator.py --config runtime.toml history
 
@@ -31,6 +36,7 @@ import json
 import sys
 from datetime import UTC, datetime
 
+from tradingbot.execution import operator_catalog as cat
 from tradingbot.runtime import operator_actions as Q
 from tradingbot.runtime.config import DEFAULT_CONFIG_PATH, ConfigError, load_config
 from tradingbot.runtime.register import load_register
@@ -138,6 +144,10 @@ def main(argv: list[str] | None = None) -> int:
     action("ack", "acknowledge an informational exception", "exception_id", "kind")
     action("ack-signal", "acknowledge a held signal", "exception_id", "kind")
     action("clear-lockout", "clear a broker identity lockout", "account")
+    action("release", "attest an exit absent at the broker for every client (default mode)",
+           "order_ref")
+    action("attribute", "attribute your own manual executions to one idea (default mode)",
+           "idea_id", "executions")
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
@@ -165,12 +175,19 @@ def main(argv: list[str] | None = None) -> int:
             "ack": (Q.ACKNOWLEDGE, lambda a: a.exception_id),
             "ack-signal": (Q.ACKNOWLEDGE_SIGNAL, lambda a: a.exception_id),
             "clear-lockout": (Q.CLEAR_IDENTITY_LOCKOUT, lambda a: a.account),
+            "release": (Q.RELEASE, lambda a: a.order_ref),
+            "attribute": (Q.ATTRIBUTE, lambda a: a.idea_id),
         }[args.cmd]
+        outcome = getattr(args, "outcome", None)
+        if args.cmd == "release":
+            outcome = cat.RELEASE_OUTCOME
+        elif args.cmd == "attribute":
+            outcome = args.executions
         try:
             request_id = queue.enqueue(
                 at=datetime.now(UTC), operator=args.operator or getpass.getuser(), origin="cli",
                 action=spec[0], target=spec[1](args), kind=getattr(args, "kind", None),
-                outcome=getattr(args, "outcome", None), quantity=getattr(args, "quantity", None),
+                outcome=outcome, quantity=getattr(args, "quantity", None),
                 avg_price=getattr(args, "price", None), note=args.note, confirmation=args.confirm,
             )
         except Q.OperatorInputError as exc:

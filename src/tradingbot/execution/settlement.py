@@ -46,16 +46,19 @@ from tradingbot.execution.broker import TERMINAL_STATUSES, BrokerError, OrderSid
 from tradingbot.execution.coordinator import (
     COMPLETED_LOOKBACK,
     ENTRY_STATE_UNKNOWN,
+    OPERATOR_EXECUTION_ATTRIBUTED,
+    OPERATOR_RELEASE_ATTESTED,
     OPERATOR_SETTLEMENT_UNVERIFIED,
     SETTLED_INTENT_CONTRADICTED,
     SETTLED_WITHOUT_FILL_REASONS,
     UNKNOWN_OUTCOME_BEYOND_LOOKUP_HORIZON,
     UNKNOWN_OUTCOME_ENTRY_NOT_RESENT,
+    UNKNOWN_OUTCOME_EXIT_NOT_RESENT,
     ExecutionCoordinator,
     _contract_from,
 )
 from tradingbot.execution.reconcile import DiscrepancyKind
-from tradingbot.execution.store import UNRESOLVED_STATES, Intent, IntentState, Role
+from tradingbot.execution.store import UNRESOLVED_STATES, Intent, IntentState, OrderRow, Role
 from tradingbot.models import Action, PositionSide, StrictModel
 
 # The intent-outcome exceptions a settlement ends (they describe the outcome now declared).
@@ -63,6 +66,7 @@ SETTLED_KINDS = (
     UNKNOWN_OUTCOME_ENTRY_NOT_RESENT,
     UNKNOWN_OUTCOME_BEYOND_LOOKUP_HORIZON,
     ENTRY_STATE_UNKNOWN,
+    UNKNOWN_OUTCOME_EXIT_NOT_RESENT,  # default exit mode, review S2
 )
 MIN_NOTE_CHARS = 8
 
@@ -128,6 +132,11 @@ def _already_done(coord: ExecutionCoordinator, request_id, action: str, target: 
     for e in coord.store.journal():
         if not e.event.startswith("OPERATOR_") or e.detail.get("request_id") != request_id:
             continue
+        if e.detail.get("part_of"):
+            # A row a release or an attribution wrote inside its own transaction (the settlement
+            # a release makes, one row per execution attributed): the request's result is its
+            # own OPERATOR_ row, written in the same transaction.
+            continue
         same = (e.detail.get("action"), e.detail.get("target"), e.detail.get("outcome")) == (
             action, str(target), outcome)
         if not same:
@@ -140,10 +149,13 @@ def _already_done(coord: ExecutionCoordinator, request_id, action: str, target: 
 
 
 def _refuse(coord, request_id, action, reasons, *, order_ref=None, idea_id=None, before=None,
-            operator="", note="", target="", outcome="") -> OperatorResult:
+            operator="", note="", target="", outcome="",
+            event="OPERATOR_ACTION_REFUSED") -> OperatorResult:
+    """Journal a refused request (``event``: the two releases journal a refusal under their own
+    fixed event name with status REFUSED, the owner's decision 62 point 2)."""
     before = before if before is not None else _state(coord, order_ref, idea_id)
     coord.store.log(
-        coord.clock(), "OPERATOR_ACTION_REFUSED", order_ref=order_ref, idea_id=idea_id,
+        coord.clock(), event, order_ref=order_ref, idea_id=idea_id,
         request_id=request_id, action=action, target=str(target), outcome=outcome,
         status="REFUSED", reasons=reasons, before=before, after=before, operator=operator,
         note=note, note_sha256=note_digest(note),
@@ -395,10 +407,40 @@ def _position_contradiction(coord, intent: Intent, delta: int, broker_positions,
     return ""
 
 
+def _unverified_text(coord, intent, request_id, outcome) -> str:
+    """The OPERATOR_SETTLEMENT_UNVERIFIED record a settlement opens. Default exit mode, an exit
+    settled without a fill (the owner's decision 61, point 3): the record also says that the exit
+    may still work, what a hand sale risks, and the release that ends it. Every other settlement
+    keeps its text unchanged (the bounded mode included)."""
+    text = (f"operator request {request_id} settled {intent.order_ref} as {outcome}; new "
+            "exposure in this contract stays blocked until a full broker sync and "
+            "reconciliation show it clean")
+    if coord.config.exit_validity_seconds is not None or outcome == "FILLED" \
+            or intent.action not in (Action.REDUCE, Action.CLOSE) or intent.attempts == 0:
+        return text  # (attempts 0: never submitted, nothing of it can be at the broker)
+    unfilled = max(intent.quantity - coord.store.filled_quantity(intent.order_ref), 0)
+    return text + (
+        f", and until the broker's own records show that {intent.order_ref} ended (a terminal "
+        "record for each order sent under it) or you release it. Until then it may still sell "
+        f"(or buy) up to {unfilled} {intent.symbol} at the broker: shares you sell by hand meanwhile "
+        f"can be sold a second time by it, and the account would go short by up to {unfilled}. "
+        "Find the order at the broker (all clients) and cancel it if it works; once you have "
+        "checked that it is absent for every client, type "
+        f"{cat.release_phrase(intent.order_ref)}. If you already sold by hand, attribute your "
+        f"executions to the idea first ({cat.attribute_hint(intent.idea_id)})")
+
+
 def _apply_settlement(coord, intent, rows, outcome, fill_qty, price, request_id, operator, note,
-                      before) -> None:
+                      before, *, c=None, part_of: str | None = None) -> None:
     """One transaction: the declared fill (through ``apply_fill``), the intent's final state, its
-    order rows, the outcome exceptions it ends, the verification block it opens, the journal."""
+    order rows, the outcome exceptions it ends, the verification block it opens, the journal.
+    ``c``: inside the caller's transaction (a release settles an exit of unknown outcome in the
+    same transaction as its attestation); ``part_of``: that caller's action, on the journal row."""
+    if c is None:
+        with coord.store.tx() as conn:
+            _apply_settlement(coord, intent, rows, outcome, fill_qty, price, request_id,
+                              operator, note, before, c=conn, part_of=part_of)
+        return
     store = coord.store
     now = coord.clock()
     entry_row = next(r for r in rows if r.order_ref == intent.order_ref)
@@ -410,64 +452,460 @@ def _apply_settlement(coord, intent, rows, outcome, fill_qty, price, request_id,
         state = IntentState.CANCELLED
         entry_status = "NotAtBroker" if outcome == "NOT_AT_BROKER" else "Cancelled"
     reason = f"OPERATOR_SETTLED_{outcome}"
-    with store.tx() as c:
-        if fill_qty > 0:
-            store.apply_fill(
-                exec_id=f"OPERATOR:{request_id}", order=entry_row, quantity=fill_qty,
-                price=price, executed_at=now, at=now, c=c, declared=True,
-            )
+    unverified = _unverified_text(coord, intent, request_id, outcome)
+    extra = {"part_of": part_of} if part_of else {}
+    if fill_qty > 0:
+        store.apply_fill(
+            exec_id=f"OPERATOR:{request_id}", order=entry_row, quantity=fill_qty,
+            price=price, executed_at=now, at=now, c=c, declared=True,
+        )
+    c.execute(
+        "UPDATE exec_intents SET state=?, broker_status=?, reasons=?, updated_at=? "
+        "WHERE order_ref=?",
+        (state.value, "OperatorSettled", json.dumps([reason]), now.isoformat(),
+         intent.order_ref),
+    )
+    c.execute(
+        "UPDATE exec_orders SET status=?, updated_at=? WHERE order_ref=?",
+        (entry_status, now.isoformat(), intent.order_ref),
+    )
+    if outcome != "FILLED":  # no bracket child of an entry that never filled can work
         c.execute(
-            "UPDATE exec_intents SET state=?, broker_status=?, reasons=?, updated_at=? "
-            "WHERE order_ref=?",
-            (state.value, "OperatorSettled", json.dumps([reason]), now.isoformat(),
-             intent.order_ref),
+            "UPDATE exec_orders SET status=?, updated_at=? WHERE intent_ref=? AND role IN "
+            "(?,?,?) AND status IN ('Recorded','Unknown')",
+            (entry_status, now.isoformat(), intent.order_ref, Role.STOP.value,
+             Role.TARGET.value, Role.BACKSTOP.value),
         )
+    pos = c.execute(
+        "SELECT quantity, status FROM exec_positions WHERE idea_id=?", (intent.idea_id,)
+    ).fetchone()
+    if intent.action == Action.OPEN and pos is not None and pos["quantity"] == 0 \
+            and pos["status"] == "PENDING":
         c.execute(
-            "UPDATE exec_orders SET status=?, updated_at=? WHERE order_ref=?",
-            (entry_status, now.isoformat(), intent.order_ref),
+            "UPDATE exec_positions SET status='NOT_FILLED', updated_at=? WHERE idea_id=?",
+            (now.isoformat(), intent.idea_id),
         )
-        if outcome != "FILLED":  # no bracket child of an entry that never filled can work
-            c.execute(
-                "UPDATE exec_orders SET status=?, updated_at=? WHERE intent_ref=? AND role IN "
-                "(?,?,?) AND status IN ('Recorded','Unknown')",
-                (entry_status, now.isoformat(), intent.order_ref, Role.STOP.value,
-                 Role.TARGET.value, Role.BACKSTOP.value),
-            )
-        pos = c.execute(
-            "SELECT quantity, status FROM exec_positions WHERE idea_id=?", (intent.idea_id,)
-        ).fetchone()
-        if intent.action == Action.OPEN and pos is not None and pos["quantity"] == 0 \
-                and pos["status"] == "PENDING":
-            c.execute(
-                "UPDATE exec_positions SET status='NOT_FILLED', updated_at=? WHERE idea_id=?",
-                (now.isoformat(), intent.idea_id),
-            )
-        ended = []
-        for kind in SETTLED_KINDS:
-            cur = c.execute(
-                "UPDATE exec_exceptions SET resolved_at=? WHERE kind=? AND order_ref=? "
-                "AND resolved_at IS NULL",
-                (now.isoformat(), kind, intent.order_ref),
-            )
-            if cur.rowcount:
-                ended.append(kind)
-        c.execute(
-            "INSERT INTO exec_exceptions (at,kind,idea_id,order_ref,detail) VALUES (?,?,?,?,?)",
-            (now.isoformat(), OPERATOR_SETTLEMENT_UNVERIFIED, intent.idea_id, intent.order_ref,
-             (f"operator request {request_id} settled {intent.order_ref} as {outcome}; new "
-              "exposure in this contract stays blocked until a full broker sync and "
-              "reconciliation show it clean")),
+    ended = []
+    for kind in SETTLED_KINDS:
+        cur = c.execute(
+            "UPDATE exec_exceptions SET resolved_at=? WHERE kind=? AND order_ref=? "
+            "AND resolved_at IS NULL",
+            (now.isoformat(), kind, intent.order_ref),
         )
-        store.log(
-            now, "OPERATOR_SETTLEMENT", order_ref=intent.order_ref, idea_id=intent.idea_id, c=c,
-            request_id=request_id, action=cat.SETTLE, target=intent.order_ref,
-            status="APPLIED", outcome=outcome,
-            declared_quantity=total if outcome == "FILLED" else 0, declared_filled=total,
-            declared_price=str(price) if price is not None else None,
-            fill_applied=fill_qty, intent_state=state.value, exceptions_ended=ended,
-            before=before, operator=operator, note=note, note_sha256=note_digest(note),
-            rule="operator declaration after checking the broker; ledger moved as by a fill",
+        if cur.rowcount:
+            ended.append(kind)
+    c.execute(
+        "INSERT INTO exec_exceptions (at,kind,idea_id,order_ref,detail) VALUES (?,?,?,?,?)",
+        (now.isoformat(), OPERATOR_SETTLEMENT_UNVERIFIED, intent.idea_id, intent.order_ref,
+         unverified),
+    )
+    store.log(
+        now, "OPERATOR_SETTLEMENT", order_ref=intent.order_ref, idea_id=intent.idea_id, c=c,
+        request_id=request_id, action=cat.SETTLE, target=intent.order_ref,
+        status="APPLIED", outcome=outcome,
+        declared_quantity=total if outcome == "FILLED" else 0, declared_filled=total,
+        declared_price=str(price) if price is not None else None,
+        fill_applied=fill_qty, intent_state=state.value, exceptions_ended=ended,
+        before=before, operator=operator, note=note, note_sha256=note_digest(note),
+        rule="operator declaration after checking the broker; ledger moved as by a fill",
+        **extra,
+    )
+
+
+# ============================================================================ operator releases
+#
+# The owner's decision 61, point 3, in the default exit mode only. Both calls follow this module's
+# contract: they read the broker and write the store, they send, amend and cancel nothing, and the
+# next normal cycle does the protective upkeep. Both are idempotent on ``request_id`` (``_already_
+# done``) and journal one OPERATOR_ row, applied or refused, with the state before and after.
+
+
+def _state_c(c, order_ref: str | None, idea_id: str | None) -> dict:
+    """``_state`` read through the caller's transaction (what it has written included)."""
+    out: dict = {}
+    if order_ref:
+        i = c.execute("SELECT state, attempts, reasons FROM exec_intents WHERE order_ref=?",
+                      (order_ref,)).fetchone()
+        if i is not None:
+            out["intent"] = {
+                "state": i["state"], "attempts": i["attempts"],
+                "reasons": json.loads(i["reasons"]) if i["reasons"] else [],
+                "filled": c.execute("SELECT COALESCE(SUM(quantity),0) FROM exec_fills "
+                                    "WHERE order_ref=?", (order_ref,)).fetchone()[0],
+            }
+    if idea_id:
+        p = c.execute("SELECT quantity, status, protection, avg_price FROM exec_positions "
+                      "WHERE idea_id=?", (idea_id,)).fetchone()
+        if p is not None:
+            out["position"] = {"quantity": p["quantity"], "status": p["status"],
+                               "protection": p["protection"], "avg_price": p["avg_price"]}
+        out["open_exceptions"] = sorted(
+            r[0] for r in c.execute("SELECT kind FROM exec_exceptions WHERE idea_id=? AND "
+                                    "resolved_at IS NULL", (idea_id,)))
+    return out
+
+
+def _release_not_applicable(coord: ExecutionCoordinator, intent: Intent) -> str | None:
+    """Why a release does not apply to ``intent`` (None when it does). It applies only, in the
+    default exit mode, to a REDUCE / CLOSE that is (a) of unknown outcome after a submission and
+    held back (UNKNOWN_OUTCOME_EXIT_NOT_RESENT open for it), or (b) settled NOT_AT_BROKER or
+    CANCELLED, not contradicted by the broker since, and not proven ended (it still counts)."""
+    if coord.config.exit_validity_seconds is not None:
+        return "BOUNDED_MODE"
+    if intent.action not in (Action.REDUCE, Action.CLOSE):
+        return "NOT_AN_EXIT"
+    if intent.state in UNRESOLVED_STATES:
+        if intent.attempts == 0:
+            return "NEVER_SUBMITTED"
+        held_back = any(
+            e.kind == UNKNOWN_OUTCOME_EXIT_NOT_RESENT and e.order_ref == intent.order_ref
+            for e in coord.store.exceptions(open_only=True))
+        return None if held_back else "NOT_HELD_BACK"
+    if intent.state != IntentState.CANCELLED \
+            or not any(r in SETTLED_WITHOUT_FILL_REASONS for r in intent.reasons):
+        return f"STATE_{intent.state.value}"
+    if SETTLED_INTENT_CONTRADICTED in intent.reasons:
+        return "CONTRADICTED_BY_THE_BROKER"
+    if max(intent.quantity - coord.store.filled_quantity(intent.order_ref), 0) <= 0:
+        return "NOTHING_UNFILLED"
+    coord._refresh_exit_marks()
+    if intent.order_ref not in coord._settled_open:
+        return "END_PROVEN_BY_THE_BROKER"
+    return None
+
+
+def release_exit_absent(
+    coord: ExecutionCoordinator, *, request_id: str, order_ref: str, confirmation: str,
+    note: str, operator: str,
+) -> OperatorResult:
+    """The owner attests that the exit order under ``order_ref`` is absent at the broker for every
+    client. The attestation stands in for ONE condition of the settlement rule only, the terminal
+    rows: the next normal cycles still need the broker's position in the contract equal to the
+    ledger's and corroborated over the window, every working order on the exit side the bot's
+    own, and nothing under the ref seen since (``ExecutionCoordinator._prove_settled_exits``);
+    then ATTESTED_EXIT_RELEASED once, the exit stops counting as committed and the bot's own
+    protective stop is sized or placed for the uncovered quantity only. Nothing else follows from
+    it: never a replacement, never any other order. An exit not yet settled is settled
+    NOT_AT_BROKER in the same transaction, through the settlement path (its checks included).
+    Journaled as OPERATOR_RELEASE_ATTESTED with status APPLIED or REFUSED. Default exit mode
+    only. The call reads the broker and writes the store; it sends, amends and cancels nothing."""
+    outcome = cat.RELEASE_OUTCOME
+    done = _already_done(coord, request_id, cat.RELEASE, order_ref, outcome)
+    if done is not None:
+        return done
+    intent = coord.store.intent(order_ref)
+    idea = intent.idea_id if intent else None
+    refuse = lambda reasons, before=None: _refuse(
+        coord, request_id, cat.RELEASE, reasons, order_ref=order_ref, idea_id=idea,
+        before=before, operator=operator, note=note, target=order_ref, outcome=outcome,
+        event=OPERATOR_RELEASE_ATTESTED,
+    )
+    problems = _basic_problems(confirmation, cat.release_phrase(order_ref), note)
+    if intent is None:
+        return refuse([*problems, "RELEASE_NOT_APPLICABLE:INTENT_UNKNOWN"])
+    if coord.config.exit_validity_seconds is not None:
+        return refuse([*problems, "RELEASE_NOT_APPLICABLE:BOUNDED_MODE"])
+    if coord.release_attestation(order_ref) is not None:
+        problems.append("ALREADY_RELEASED" + (":VOID" if coord.release_void(order_ref) else ""))
+    else:
+        why = _release_not_applicable(coord, intent)
+        if why:
+            problems.append(f"RELEASE_NOT_APPLICABLE:{why}")
+    if problems:
+        return refuse(problems)
+    before = _state(coord, order_ref, idea)
+
+    # Broker evidence first: everything visible is recorded (fills of every known ref, a
+    # contradiction of the settlement); nothing is sent, amended or cancelled by this call.
+    if not coord.sync(record_only=True):
+        return refuse(["BROKER_UNREADABLE"], before)
+    try:
+        open_orders = coord.broker.open_orders()
+        executions = coord.broker.executions()
+        completed = coord.broker.completed_orders()
+        broker_positions = coord.broker.positions()
+    except BrokerError:
+        coord.mark_broker_unreadable("operator release", BrokerError("read failed"))
+        return refuse(["BROKER_UNREADABLE"], before)
+    refs = {r.order_ref for r in coord.store.orders(order_ref)} | {order_ref}
+    shown = sorted({f"WORKING:{o.order_ref}" for o in open_orders if o.order_ref in refs}
+                   | {f"EXECUTION:{f.exec_id}" for f in executions if f.order_ref in refs}
+                   | {f"COMPLETED:{o.order_ref}:{o.status.value}" for o in completed
+                      if o.order_ref in refs})
+    if shown:
+        # Visible: the broker's evidence decides it (adopted, or a contradiction of the
+        # settlement); there is nothing to attest.
+        return refuse([f"BROKER_SHOWS_ORDER:{','.join(shown)}"], before)
+    intent = coord.store.intent(order_ref)
+    why = _release_not_applicable(coord, intent)
+    if why:
+        return refuse([f"RELEASE_NOT_APPLICABLE:{why}"], before)
+    settle_now = intent.state in UNRESOLVED_STATES
+    applied = coord.store.filled_quantity(order_ref)
+    if settle_now:
+        if applied:
+            # Fills of it were applied: it reached the broker, so it cannot be declared absent
+            # (settle it CANCELLED once the broker shows how it ended).
+            return refuse([f"RELEASE_NOT_APPLICABLE:LEDGER_HAS_FILLS_OF_THIS_ORDER:{applied}"],
+                          before)
+        contradiction = _position_contradiction(coord, intent, 0, broker_positions,
+                                                 "NOT_AT_BROKER")
+        if contradiction:
+            return refuse([contradiction], before)
+    now = coord.clock()
+    unfilled = max(intent.quantity - applied, 0)
+    try:
+        after = _apply_release(coord, intent, settle_now, request_id, operator, note, before,
+                               unfilled, applied, now)
+    except _ReleaseConflict as exc:
+        return refuse([str(exc)], before)
+    return OperatorResult(status="APPLIED", before=before, after=after)
+
+
+class _ReleaseConflict(Exception):
+    """Read again under the write lock, the release no longer applies (another request released
+    or settled the exit meanwhile): nothing of this request is applied."""
+
+
+def _apply_release(coord, intent, settle_now, request_id, operator, note, before, unfilled,
+                   applied, now) -> dict:
+    """One transaction under the write lock (``tx_immediate``): the checks that another request
+    could have changed are read again inside it (no attestation of the exit yet; the intent in
+    the state the call checked), then the settlement it makes (an exit not yet settled) and the
+    OPERATOR_RELEASE_ATTESTED row."""
+    ref, idea = intent.order_ref, intent.idea_id
+    with coord.store.tx_immediate() as c:
+        earlier = c.execute(
+            "SELECT 1 FROM exec_journal WHERE order_ref=? AND event=? AND "
+            "json_extract(detail, '$.status')='APPLIED'",
+            (ref, OPERATOR_RELEASE_ATTESTED)).fetchone()
+        if earlier is not None:
+            raise _ReleaseConflict("ALREADY_RELEASED")
+        state = c.execute("SELECT state FROM exec_intents WHERE order_ref=?",
+                          (ref,)).fetchone()["state"]
+        if state != intent.state.value:
+            raise _ReleaseConflict(f"RELEASE_NOT_APPLICABLE:STATE_{state}")
+        if settle_now:
+            _apply_settlement(coord, intent, coord.store.orders(ref), "NOT_AT_BROKER", 0, None,
+                              request_id, operator, note, before, c=c, part_of=cat.RELEASE)
+        after = _state_c(c, ref, idea)
+        coord.store.log(
+            now, OPERATOR_RELEASE_ATTESTED, order_ref=ref, idea_id=idea, c=c,
+            request_id=request_id, action=cat.RELEASE, target=ref, outcome=cat.RELEASE_OUTCOME,
+            status="APPLIED", settled_now=settle_now, unfilled=unfilled, filled=applied,
+            attempts=intent.attempts, before=before, after=after, operator=operator, note=note,
+            note_sha256=note_digest(note),
+            rule=("the owner attests the order absent at the broker for every client: it stands "
+                  "in for the terminal records only; the position, the window and the exit-side "
+                  "orders are still required, and it never triggers any order but the bot's own "
+                  "protective stop"),
         )
+    return after
+
+
+def attribute_executions(
+    coord: ExecutionCoordinator, *, request_id: str, idea_id: str, executions: dict[str, int],
+    confirmation: str, note: str, operator: str,
+) -> OperatorResult:
+    """After a manual exit, the owner allocates the broker's own executions to ``idea_id``:
+    ``executions`` maps each execution id to THIS idea's TOTAL allocation of it (the owner's
+    decision 62, point 4: one execution may be split between ideas in the same account and
+    contract, each on its exit side). An allocation (execution, idea) exists at most once and is
+    never amended: a second request naming the same pair, with any quantity and any request id,
+    changes nothing and is refused EXECUTION_ALREADY_APPLIED. Each execution must be in the
+    broker's executions now, in the idea's contract, on its exit side, and not an execution of
+    one of the bot's own orders. The caps (the sum of all allocations of an execution within its
+    quantity; the idea's allocations within what it holds; the ledger never moved further from,
+    or past, the broker's position in the contract) are checked, then checked again inside the
+    one transaction (``tx_immediate``, the store's write lock) that writes, per execution, the
+    ledger fill at the broker's own price and time, the allocation row and its
+    OPERATOR_EXECUTION_ATTRIBUTED row (status APPLIED; a refusal is one such row with status
+    REFUSED). Inside it the store's side of each cap is read again (the pair, the execution's
+    allocations, the idea's holding, and the contract's ledger for the position cap); the
+    broker's position is the one this call read before it (the transaction makes no broker
+    call). The next normal cycle reconciles protection (the stop cancelled when the idea is
+    flat, sized to what is held when part is left). Default exit mode only. It sends, amends and
+    cancels nothing."""
+    outcome = cat.executions_text(executions) if isinstance(executions, dict) else str(executions)
+    done = _already_done(coord, request_id, cat.ATTRIBUTE, idea_id, outcome)
+    if done is not None:
+        return done
+    refuse = lambda reasons, before=None: _refuse(
+        coord, request_id, cat.ATTRIBUTE, reasons, idea_id=idea_id, before=before,
+        operator=operator, note=note, target=idea_id, outcome=outcome,
+        event=OPERATOR_EXECUTION_ATTRIBUTED,
+    )
+    if not isinstance(executions, dict):
+        return refuse(["EXECUTIONS_REQUIRED"])
+    problems = _basic_problems(confirmation, cat.attribute_phrase(idea_id, executions), note)
+    if not executions:
+        problems.append("EXECUTIONS_REQUIRED")
+    for exec_id, qty in sorted(executions.items()):
+        if not isinstance(exec_id, str) or cat.execution_id_problem(exec_id):
+            problems.append(f"EXECUTION_ID_MALFORMED:{exec_id!r}")
+        if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
+            problems.append(f"EXECUTION_QUANTITY_INVALID:{exec_id}")
+    pos = coord.store.position(idea_id)
+    if pos is None:
+        return refuse([*problems, "IDEA_UNKNOWN"])
+    if coord.config.exit_validity_seconds is not None:
+        # The owner's decision 62, point 5: both releases are default-mode only.
+        return refuse([*problems, "RELEASE_NOT_APPLICABLE:BOUNDED_MODE"])
+    if problems:
+        return refuse(problems)
+    before = _state(coord, None, idea_id)
+    if not coord.sync(record_only=True):
+        return refuse(["BROKER_UNREADABLE"], before)
+    try:
+        fills = coord.broker.executions()
+        broker_positions = coord.broker.positions()
+    except BrokerError:
+        coord.mark_broker_unreadable("operator attribution", BrokerError("read failed"))
+        return refuse(["BROKER_UNREADABLE"], before)
+    pos = coord.store.position(idea_id)
+    key = coord._key_of(pos.symbol, pos.asset_class, pos.contract_key)
+    long = pos.position_side == PositionSide.LONG
+    exit_side = OrderSide.SELL if long else OrderSide.BUY
+    by_id = {f.exec_id: f for f in fills}
+    known = {r.order_ref for r in coord.store.orders()} \
+        | {i.order_ref for i in coord.store.intents()}
+    for exec_id, qty in sorted(executions.items()):
+        f = by_id.get(exec_id)
+        if f is None:
+            problems.append(f"EXECUTION_NOT_AT_BROKER:{exec_id}")
+            continue
+        if f.order_ref in known or f.order_ref.startswith("TB-") \
+                or coord.store.has_fill(exec_id):
+            # One of the bot's own orders (or one under the bot's prefix this store does not
+            # know): the normal path applies its fills, never an operator.
+            problems.append(f"EXECUTION_IS_THE_BOTS_OWN:{exec_id}:{f.order_ref}")
+            continue
+        if f.contract.contract_key != key or f.side != exit_side:
+            problems.append(f"EXECUTION_WRONG_CONTRACT_OR_SIDE:{exec_id}:"
+                            f"{f.contract.contract_key}:{f.side.value}")
+            continue
+        problem = _allocation_problem(coord, exec_id, idea_id, qty, f.quantity)
+        if problem:
+            problems.append(problem)
+    total = sum(executions.values())
+    if total > pos.quantity:
+        problems.append(f"ATTRIBUTION_EXCEEDS_IDEA_POSITION:{total}>{pos.quantity}")
+    sign = 1 if long else -1
+    ledger = sum((1 if p.position_side == PositionSide.LONG else -1) * p.quantity
+                 for p in _ideas_in(coord, key) if p.quantity > 0)
+    broker = sum(p.quantity for p in broker_positions if p.contract.contract_key == key)
+    moved = ledger - sign * total
+    if sign * (moved - broker) < 0:
+        # The ledger would end beyond the broker's position (or it already is): further from it.
+        problems.append(f"ATTRIBUTION_NOT_SUPPORTED_BY_POSITION:ledger={ledger},"
+                        f"after={moved},broker={broker}")
+    if problems:
+        return refuse(problems, before)
+    coord.store.ensure_attributions()
+    now = coord.clock()
+    try:
+        after = _apply_attribution(coord, request_id, idea_id, executions, by_id, pos, key,
+                                   exit_side, outcome, total, ledger, moved, broker, before,
+                                   operator, note, now,
+                                   members=frozenset(p.idea_id for p in _ideas_in(coord, key)))
+    except _AttributionConflict as exc:
+        return refuse([str(exc)], before)
+    # The owner's decision 62, point 3: flat while an exit of it of unknown outcome may still
+    # execute, the idea keeps that order's blocking record open from this moment (records only).
+    coord.flat_but_exposed(idea_id)
+    return OperatorResult(status="APPLIED", before=before, after=after)
+
+
+def _allocation_problem(coord, exec_id: str, idea_id: str, qty: int, exec_qty: int,
+                        c=None) -> str | None:
+    """The allocation rule (the owner's decision 62, point 4): the pair (execution, idea) not
+    allocated yet, and the sum of the execution's allocations, this one included, within the
+    broker's fill. ``c``: read inside the applying transaction."""
+    have = coord.store.allocation(exec_id, idea_id, c)
+    if have is not None:
+        return f"EXECUTION_ALREADY_APPLIED:{exec_id}:allocated_to_this_idea={have}"
+    already = coord.store.attributed_quantity(exec_id, c)
+    if already + qty > exec_qty:
+        return f"EXECUTION_ALREADY_APPLIED:{exec_id}:{already}+{qty}>{exec_qty}"
+    return None
+
+
+class _AttributionConflict(Exception):
+    """A cap read again inside the applying transaction leaves no room (another request applied
+    an allocation meanwhile): nothing of this request is applied."""
+
+
+def _apply_attribution(coord, request_id, idea_id, executions, by_id, pos, key, exit_side,
+                       outcome, total, ledger, moved, broker, before, operator, note,
+                       now, *, members: frozenset[str] = frozenset()) -> dict:
+    """One transaction under the store's write lock (``tx_immediate``: BEGIN IMMEDIATE takes
+    SQLite's RESERVED lock before the caps are read, so a second writer waits until this one has
+    committed and then reads its allocations and its ledger): the caps read again (the pair, the
+    execution's sum, the idea's holding, and the position cap from the contract's ledger read
+    now against the broker's position the call read: review round 5, section 3), then per
+    execution the fill (``apply_fill``), its allocation row (UNIQUE per pair) and its
+    OPERATOR_EXECUTION_ATTRIBUTED row. ``members``: the ideas the call found in the contract (a
+    row written before round 2 has no contract key of its own). A crash anywhere inside leaves
+    nothing of it."""
+    with coord.store.tx_immediate() as c:
+        held = c.execute("SELECT quantity FROM exec_positions WHERE idea_id=?",
+                         (idea_id,)).fetchone()["quantity"]
+        if total > held:
+            raise _AttributionConflict(f"ATTRIBUTION_EXCEEDS_IDEA_POSITION:{total}>{held}")
+        for exec_id, qty in sorted(executions.items()):
+            problem = _allocation_problem(coord, exec_id, idea_id, qty, by_id[exec_id].quantity,
+                                          c)
+            if problem:
+                raise _AttributionConflict(problem)
+        # The position cap, read again: another request may have moved the contract's ledger
+        # since this call checked it (two requests that each pass alone could together move the
+        # ledger past the broker's position).
+        sign = 1 if exit_side == OrderSide.SELL else -1
+        ledger = sum(
+            (1 if r["position_side"] == PositionSide.LONG.value else -1) * r["quantity"]
+            for r in c.execute("SELECT idea_id, quantity, position_side, contract_key "
+                               "FROM exec_positions").fetchall()
+            if r["quantity"] > 0 and (r["contract_key"] == key or r["idea_id"] in members))
+        moved = ledger - sign * total
+        if sign * (moved - broker) < 0:
+            raise _AttributionConflict(f"ATTRIBUTION_NOT_SUPPORTED_BY_POSITION:ledger={ledger},"
+                                       f"after={moved},broker={broker}")
+        applied = []
+        for exec_id, qty in sorted(executions.items()):
+            f = by_id[exec_id]
+            fill_id = f"ATTRIBUTED:{exec_id}:{idea_id}"
+            row = OrderRow(
+                order_ref=f"ATTRIBUTED:{exec_id}", intent_ref=f"ATTRIBUTED:{exec_id}",
+                idea_id=idea_id, role=Role.EXIT, symbol=pos.symbol, side=exit_side.value,
+                quantity=qty, order_type="MANUAL", status=OrderStatus.FILLED.value,
+                updated_at=now, contract_key=key,
+            )
+            after_pos = coord.store.apply_fill(
+                exec_id=fill_id, order=row, quantity=qty, price=f.price,
+                executed_at=f.executed_at, at=now, c=c,
+            )
+            coord.store.record_attribution(
+                c, fill_exec_id=fill_id, broker_exec_id=exec_id, request_id=request_id,
+                idea_id=idea_id, quantity=qty, price=f.price, executed_at=f.executed_at, at=now)
+            applied.append((exec_id, qty, f, fill_id,
+                            after_pos.quantity if after_pos is not None else None))
+        after = _state_c(c, None, idea_id)
+        for exec_id, qty, f, fill_id, ledger_quantity in applied:
+            coord.store.log(
+                now, OPERATOR_EXECUTION_ATTRIBUTED, order_ref=None, idea_id=idea_id, c=c,
+                request_id=request_id, action=cat.ATTRIBUTE, target=idea_id, outcome=outcome,
+                status="APPLIED", exec_id=exec_id, quantity=qty, price=str(f.price),
+                executed_at=f.executed_at.isoformat(), broker_order_id=f.broker_order_id,
+                broker_order_ref=f.order_ref, execution_quantity=f.quantity,
+                fill_exec_id=fill_id, ledger_quantity=ledger_quantity,
+                executions=dict(sorted(executions.items())), total=total, ledger_before=ledger,
+                ledger_after=moved, broker=broker, before=before, after=after,
+                operator=operator, note=note, note_sha256=note_digest(note),
+                rule=("the broker's own execution of a manual exit, allocated by the owner to "
+                      "this idea: applied once, at the broker's price and time; protection is "
+                      "reconciled by the next normal cycle"),
+            )
+    return after
 
 
 # ============================================================================ verification
@@ -515,6 +953,38 @@ def _no_trace_run(coord, intent, record, now) -> tuple[float, list]:
     return since, run
 
 
+def _no_trace_run_complete(coord, intent, record, now) -> bool:
+    """The run after the settlement already satisfies the evidence rule (settle period, at least
+    ``exit_no_trace_lookups`` no-trace lookups spread over it): another row would change
+    nothing."""
+    since, run = _no_trace_run(coord, intent, record, now)
+    cfg = coord.config
+    span = (run[-1] - run[0]).total_seconds() if run else 0.0
+    return since >= cfg.settle_seconds and len(run) >= cfg.exit_no_trace_lookups \
+        and span >= cfg.settle_seconds
+
+
+def _last_run_row(coord, intent, record) -> str | None:
+    """The last lookup row (no trace, or failed) journaled for ``intent`` after its settlement."""
+    last = None
+    for j in coord.store.journal(intent.order_ref):
+        if j.seq > record.seq and j.event in ("SETTLEMENT_NO_TRACE_LOOKUP",
+                                              "SETTLEMENT_LOOKUP_FAILED"):
+            last = j.event
+    return last
+
+
+def _settled_exit_still_counts(coord: ExecutionCoordinator, intent: Intent) -> bool:
+    """A REDUCE / CLOSE settled NOT_AT_BROKER or CANCELLED whose end the broker has not proven and
+    that no release has ended: it still counts as committed (``ExecutionCoordinator._settled_open``,
+    default exit mode only; always False in the bounded mode)."""
+    if intent.action not in (Action.REDUCE, Action.CLOSE):
+        return False
+    coord._refresh_exit_marks()
+    return intent.order_ref in coord._settled_open \
+        and not coord.release_taken_effect(intent.order_ref)
+
+
 def lift_verified_blocks(coord: ExecutionCoordinator) -> list[int]:
     """Resolve each open OPERATOR_SETTLEMENT_UNVERIFIED whose contract a full successful sync and a
     reconciliation made now show without blocking discrepancy. A NOT_AT_BROKER or CANCELLED
@@ -539,8 +1009,15 @@ def lift_verified_blocks(coord: ExecutionCoordinator) -> list[int]:
         except BrokerError as exc:
             coord.mark_broker_unreadable("settlement lookup", exc)
     now = coord.clock()
-    for intent, _ in no_fill.values():
+    # The owner's decision 6 of DECIDED 61 (default exit mode; the bounded mode is unchanged):
+    # one row per change of result, not one per cycle. A run that is already complete (the
+    # settle period and enough spread lookups after the settlement) gains nothing from another
+    # no-trace row, and a lookup that fails again after a failure changes nothing either.
+    once = coord.config.exit_validity_seconds is None
+    for intent, record in no_fill.values():
         if reads is None:
+            if once and _last_run_row(coord, intent, record) == "SETTLEMENT_LOOKUP_FAILED":
+                continue
             coord.store.log(now, "SETTLEMENT_LOOKUP_FAILED", order_ref=intent.order_ref,
                             idea_id=intent.idea_id, rule="a failed lookup restarts the run")
             continue
@@ -549,6 +1026,8 @@ def lift_verified_blocks(coord: ExecutionCoordinator) -> list[int]:
             continue  # contradicted by the sync just made
         trace = coord.settlement_trace(fresh, *reads)
         if trace:  # seen between the sync and this read: the next sync raises the contradiction
+            continue
+        if once and _no_trace_run_complete(coord, intent, record, now):
             continue
         coord.store.log(now, "SETTLEMENT_NO_TRACE_LOOKUP", order_ref=intent.order_ref,
                         idea_id=intent.idea_id,
@@ -575,6 +1054,12 @@ def lift_verified_blocks(coord: ExecutionCoordinator) -> list[int]:
             span = (run[-1] - run[0]).total_seconds() if run else 0.0
             if since < cfg.settle_seconds or len(run) < cfg.exit_no_trace_lookups \
                     or span < cfg.settle_seconds:
+                continue
+            if _settled_exit_still_counts(coord, intent):
+                # Default exit mode (the owner's decision 61, point 3): an exit settled without a
+                # fill keeps its block while it may still work, also once the idea is flat (a
+                # fill of it would open the other side): until the broker's own records prove
+                # its end, or the owner's release takes effect.
                 continue
         key = _contract_key(coord, intent)
         blocking = _blocking_in(coord, report, key)

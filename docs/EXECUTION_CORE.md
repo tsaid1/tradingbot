@@ -173,9 +173,9 @@ SourcePost -> PaperEventReplay.process  (gate_source, gate_action, atomic groups
     submission has its own broker evidence (its acknowledgement, a definite submit error, its row
     adopted from the broker's open or completed orders, or an operator settlement). An exit with
     a submission of unknown outcome that only no-trace lookups resolved (resent, then halted,
-    refused or rejected; or refused at the re-price while still unknown) never gets its stop
-    back: that close may still work or have filled at the broker, and a stop beside it could
-    reverse the position. One `PROTECTIVE_STOP_NOT_REPLACED` row says so and
+    refused or rejected, which only a journal written before rule R can hold; or refused at the
+    re-price while still unknown) never gets its stop back: that close may still work or have
+    filled at the broker, and a stop beside it could reverse the position. One `PROTECTIVE_STOP_NOT_REPLACED` row says so and
     `UNPROTECTED_POSITION` stays open, exactly as before this change. That mark is never cleared
     in practice (review R2-3): an operator settlement takes only an intent of unknown outcome,
     and by the time the mark matters the resend has ended the intent, so `settle` refuses it
@@ -184,9 +184,9 @@ SourcePost -> PaperEventReplay.process  (gate_source, gate_action, atomic groups
     an exit placed by hand at the broker is not the bot's order and is not recognised, so the
     alert stays open beside it (OPERATIONS.md says what the operator can do). Further conditions, from
     broker reads made then: no exit of the idea is recorded, of unknown outcome or working (in the
-    default mode an exit of unknown outcome stays unresolved until it is adopted or resent, so it
-    counts as live throughout); the old stop is gone from the working orders and cancelled in the
-    completed orders; and the broker reports no exit fill the ledger has not applied
+    default mode an exit of unknown outcome stays unresolved until it is adopted, settled or
+    released: under rule R it is never sent again, so it counts as live throughout); the old
+    stop is gone from the working orders and cancelled in the completed orders; and the broker reports no exit fill the ledger has not applied
     (`EXIT_FILLS_NOT_APPLIED`). Never after an exit reported FILLED. Its size is the smallest of
     the ledger after every applied fill, the broker position less every working exit-side order
     in the contract (one-cancels-other siblings once) and what was held before the exit less its
@@ -200,7 +200,10 @@ SourcePost -> PaperEventReplay.process  (gate_source, gate_action, atomic groups
     again is later seen working at the broker under its own ref (a contradiction of the evidence
     it ended on), it is live again: the intent becomes WORKING, counts as committed, the stop is
     sized beside it (cancelled when everything held is committed) and `EXIT_SEEN_AFTER_ITS_END`
-    opens. **When such a revived exit is shown ended again (review R2-1, S1).** Passive reads
+    opens. It is never revived once it has filled or its idea is flat: it is cancelled instead
+    (a surplus exit order, under "The never-resend rule"), and if it later vanishes from every
+    report it is never sent again (cancel before a resend, same section). **When such a revived
+    exit is shown ended again (review R2-1, S1).** Passive reads
     never bring the stop back beside it: a broker that omits a live order from its open orders
     while still listing its old rejection gives exactly the reads a stale broker gives. So:
     1. *Watching.* A successful sync read shows the revived exit ended when its ref is absent
@@ -345,8 +348,9 @@ The broker's reduce-only flag is never relied on. Before a REDUCE or CLOSE is se
 
 Any step that cannot be confirmed within `ExecutionConfig.confirm_attempts` broker reads ends the
 intent `REFUSED` with `EXIT_NOT_NETTED` and an open exception. Nothing is sent, and the children
-are sized back to the position. The same netting runs before a recovery resend of an exit. The
-working exit quantity therefore never exceeds the position.
+are sized back to the position. The same netting runs before a recovered exit that was never
+sent (`attempts` 0) is sent, and before rule R's one replacement is sent. The working exit
+quantity therefore never exceeds the position.
 
 ## Halt
 
@@ -372,26 +376,64 @@ While the halt file exists:
  UNRESOLVED <--+ WORKING --fills--> FILLED
      |         |    \--broker--> CANCELLED (may carry a partial fill) | REJECTED
      | lookup by order_ref (open_orders + executions + completed_orders)
-     +-- found ------------------> adopt broker state (WORKING / FILLED / REJECTED / CANCELLED)
+     +-- found ------------------> adopt broker state (WORKING / FILLED / REJECTED / CANCELLED);
+     |                             an exit whose own executions show part of it with no row
+     |                             stays UNRESOLVED (case D: journaled once, not per cycle)
      +-- not yet settled --------> stays UNRESOLVED, looked up again later
      +-- older than horizon -----> stays UNRESOLVED + open UNKNOWN_OUTCOME_BEYOND_LOOKUP_HORIZON
      +-- submitted entry/add, ---> stays UNRESOLVED, looked up every cycle; after the settle
      |   no trace                  + open UNKNOWN_OUTCOME_ENTRY_NOT_RESENT, instrument blocked
-     +-- submitted exit, no -----> journal NO_TRACE_AT_BROKER, resubmit same ref (budget 2),
-     |   trace in N lookups        re-priced first if older than max_exit_intent_age_seconds
-     |   over the settle
-     +-- never submitted --------> sent once, if an entry/add passes the entry checks again now;
-     |   (attempts 0)              else REFUSED + open STALE_AFTER_UNKNOWN_OUTCOME
+     +-- submitted exit, no -----> default mode, rule R: NEVER sent again under its ref. The
+     |   trace in N lookups        cancel is asked (at most 3 times, each after a new run of
+     |   over the settle           lookups) and the broker read again: it shows the order: adopt;
+     |                             anything else ("not found" included): stays UNRESOLVED + open
+     |                             UNKNOWN_OUTCOME_EXIT_NOT_RESENT, counted as committed for its
+     |                             last known unfilled quantity. Bounded mode: never resent,
+     |                             EXIT_OUTCOME_UNKNOWN (unchanged)
+     +-- never submitted --------> sent once (an exit re-priced first if older than
+     |   (attempts 0)              max_exit_intent_age_seconds; an entry/add only if it passes
+     |                             the entry checks again now, else REFUSED + open
+     |                             STALE_AFTER_UNKNOWN_OUTCOME)
      +-- entry's own row/fills --> stays UNRESOLVED + open ENTRY_STATE_UNKNOWN
          missing or incomplete
  definite submit error ---------> REJECTED (SUBMIT_ERROR), never resent
-     +-- lookup failed / budget -> stays UNRESOLVED (reconcile: INTENT_STUCK_UNRESOLVED)
+     +-- lookup failed ----------> stays UNRESOLVED (reconcile: INTENT_STUCK_UNRESOLVED)
  REFUSED: precondition failed before anything was recorded for the broker, or a stale entry/add,
           or an exit that could not be netted (EXIT_NOT_NETTED) or priced (EXIT_WITHOUT_QUOTE)
  APPLIED: a MODIFY whose new prices were seen at the broker
  RECORDED --halt file--> HALTED, for every action
  RECORDED exit --netting not confirmed--> REFUSED (EXIT_NOT_NETTED), nothing sent
  WORKING --left open orders, no completed row, not fully filled--> UNRESOLVED + ENTRY_STATE_UNKNOWN
+                                                  (an exit: EXIT_STATE_UNKNOWN, then rule R)
+
+ Default mode, rule R, an exit held back (UNRESOLVED after a submission) that then ENDS:
+   CANCELLED / REJECTED, unfilled > 0, end proven by the broker (a terminal row for every order
+   sent under its ref, none listed working)
+     +-- superseded / taken over by the operator / idea flat / itself a replacement
+     |       --> EXIT_REPLACEMENT_NOT_SENT (why), its stop placed or sized for what is held
+     +-- position confirmed over the window, no foreign exit-side order, nothing could exceed
+     |   what is held --> EXIT_REPLACEMENT_RECORDED + the replacement intent (RECORDED, ref
+     |       <ref>.R1), one transaction, then the normal netting and account check and submit;
+     |       the replacement is itself under rule R and earns no further replacement
+     +-- any other proof missing --> waits (EXIT_FOUND_BEFORE_RESEND says what is missing)
+
+ Default mode, the operator takes an exit over (each applied in its own call; settlement.py):
+ UNRESOLVED exit (held back) --settle_intent NOT_AT_BROKER / CANCELLED--> CANCELLED (settled):
+     still counted as committed until the broker proves its end (SETTLED_EXIT_END_PROVEN) or
+     a release takes effect; a never-submitted exit (attempts 0) stops counting at once
+ UNRESOLVED exit (held back) or settled exit --release_exit_absent (RELEASE <ref>
+     ABSENT_AT_BROKER_ALL_CLIENTS)--> settled NOT_AT_BROKER + OPERATOR_RELEASE_ATTESTED;
+     a normal sync, once the position is confirmed over the window from the attestation and
+     every exit-side order is the bot's --> ATTESTED_EXIT_RELEASED: it no longer counts; only
+     the bot's own stop follows (never a replacement, never another order); anything under the
+     ref seen at the broker since --> ATTESTATION_VOID, it counts again
+ idea --attribute_executions (ATTRIBUTE <idea> <exec_id>=<quantity>,...)--> the ledger moves by
+     the broker's own executions; protection reconciled by the next sync
+ Any APPLIED settlement, release or attribution since the exit was recorded takes it over for
+ good: no replacement (EXIT_REPLACEMENT_NOT_SENT OPERATOR_SATISFIED when the operator completed
+ it, else OPERATOR_TOOK_OVER), also when the broker's terminal row comes later; a replacement
+ recorded and not yet submitted --> REFUSED, never submitted. A REFUSED request or an
+ acknowledgement takes nothing over.
 ```
 
 A RECORDED, UNRESOLVED or WORKING exit counts against the idea's cover (see Protection). A
@@ -399,7 +441,9 @@ A RECORDED, UNRESOLVED or WORKING exit counts against the idea's cover (see Prot
 cycle.
 
 A restart leaves an intent in `RECORDED`, because nobody can tell whether the request left the
-process. `recover()` treats it exactly like `UNRESOLVED`.
+process. `recover()` treats it exactly like `UNRESOLVED`: with `attempts` 0 (the process died
+before counting the attempt) it is sent once; with `attempts` 1 or more (counted, maybe sent) an
+exit falls under rule R and is never sent again under its ref.
 
 ## The never-resend rule
 
@@ -416,16 +460,410 @@ order up at the broker by `order_ref` in `open_orders()`, `executions()` and `co
   `settle_seconds` have passed it opens `UNKNOWN_OUTCOME_ENTRY_NOT_RESENT` for a human, and new
   exposure in the instrument is refused (`UNRESOLVED_ENTRY_IN_INSTRUMENT`) while it is unresolved.
   If it appears later it is adopted and the exception is resolved (`UNKNOWN_OUTCOME_SETTLED`).
-* **An exit** is resubmitted with the same ref only after `settle_seconds` and at least
-  `exit_no_trace_lookups` (minimum 3) consecutive lookups, spread over at least `settle_seconds`,
-  in which open orders, executions and completed orders all show no trace (`NO_TRACE_LOOKUP`,
-  then `NO_TRACE_AT_BROKER`). A failed lookup restarts the count. An exit older than
-  `max_exit_intent_age_seconds` is re-priced from a fresh quote first (`EXIT_REPRICED`); with no
-  usable quote it ends `REFUSED` with an open `EXIT_WITHOUT_QUOTE`. It is never sent at a stale
-  price. The safety of an exit resend still depends on the broker showing a new order within
-  the settle period: the IBKR adapter must confirm visibility.
+* **An exit: rule R (the owner's DECIDED 61, decision 1; default exit mode only).** After a
+  submission whose acknowledgement was lost, no second order is EVER sent under the same ref.
+  No-trace lookups, however many, an elapsed settle period, an unchanged position and a cancel
+  answered "not found" are each no proof that the order ended: a broker that hides a live order
+  from open orders, executions and completed orders, and denies it to a cancel, gives exactly
+  the reads of an order that never arrived, and the position shows a hidden fill only after it
+  has happened. So, after `settle_seconds` and `exit_no_trace_lookups` (minimum 3) consecutive
+  no-trace lookups spread over it (`NO_TRACE_LOOKUP`, a failed lookup restarts the count), the
+  bot asks the broker to cancel the order under that ref (`RESEND_CANCEL_REQUESTED`, journaled
+  before the request) and reads open orders, executions and completed orders again, up to
+  `confirm_attempts` times (`RESEND_CANCEL_RESULT`):
+  1. *The broker shows the order now* (the cancel reached a hidden original, or a late fill or
+     row appeared): `FOUND`, adopted exactly like any order found by its ref. If it ended
+     unfilled or part filled, its late replacement is decided below (under a new ref).
+  2. *The broker answers "not found" and still shows nothing*: `NOT_FOUND`. Held back exactly like
+     an unconfirmed cancel (before rule R this sent the close again under the same ref; that
+     resend is what all 20 reversals of the owner's proof P1 needed).
+  3. *Anything else* (the request failed, its acknowledgement was lost, it was accepted but the
+     broker still shows nothing, or the broker could not be read): `UNCONFIRMED`, held back.
+
+  The cancel is asked again only after a new run of `exit_no_trace_lookups` no-trace lookups
+  over `settle_seconds` (the request row restarts the run, also across a restart), at most
+  `RESEND_CANCEL_ATTEMPTS` = 3 requests per exit counted from the journal, so a process that dies
+  between a request and its result does not earn a fourth; then `EXIT_NOT_RESENT` is journaled
+  once and the intent is only looked up from then on, with nothing more journaled per cycle. An
+  exit seen working after its end (`EXIT_SEEN_AFTER_ITS_END`, the revival of review #96) is held
+  back for good on its first "not found". The cancel is what turns a hidden live original into a
+  visible ended one; it needs the adapter to reach an order of the bot's under its ref (the same
+  client id, or a stored broker order id), which only a paper session can show.
+
+  **What counts as committed.** The held-back exit's last known unfilled quantity counts as
+  committed (the store's `committed_exit_quantity`: no stop is sized beside it, a later exit that
+  with it could exceed what the idea holds is refused) until one of: the broker lists it working
+  (adopted, the idea's working exit); its own fills cover it (FILLED); or every order sent under
+  its ref has a terminal row in the completed orders (counted by broker order id) and none is
+  listed working. Under rule R an exit is sent at most once under its ref, so its one terminal
+  row is that proof. An exit never submitted (`attempts` 0: the process died between the
+  write-ahead record and counting the attempt) is still sent once, re-priced first if older than
+  `max_exit_intent_age_seconds`.
+
+  **What the operator sees.** `UNKNOWN_OUTCOME_EXIT_NOT_RESENT` opens once, at the first held-back
+  decision (SETTLE class; it blocks new exposure in the instrument; it resolves when the broker
+  shows the order, on the release, or on a settlement; "not found" no longer resolves it).
+  Its text names what is held, what the unresolved order may still sell (its last known unfilled
+  quantity, capped at what is held), that a sale by hand while it may work can leave the account
+  short by up to that much, the action (find it at the broker for every client and cancel it;
+  once the broker shows it ended the bot places its stop and sends the exit once under a new
+  ref), the release by its phrase (`RELEASE <ref> ABSENT_AT_BROKER_ALL_CLIENTS`) and how to
+  attribute a hand sale (`ATTRIBUTE <idea> <execution id>=<quantity>`); the text follows the
+  order's state (one `UNKNOWN_EXIT_TEXT_CHANGED` row per change). When the idea is flat while the
+  order may still execute, the record stays open (blocking) and leads with that separate risk:
+  "the idea is flat; the order <ref> for <n> may still execute; if it does the account is short
+  by up to <n>; check it at the broker for every client, cancel it if found, then RELEASE ...".
+  The shares without a working stop have their own alert (below). Case D (the exit's own
+  executions shown, its order row not) opens this record only once the idea is flat (an
+  attribution that flattens the idea opens it at once); its text says that the release does not
+  apply to it (the broker shows its executions, so it reached the broker; the release is refused)
+  and that the order's own row, which a cancel at the broker brings, resolves it.
+
+  **The late replacement (DECIDED 61, decision 2; DECIDED 62, points 1 and 2).** When a held-back
+  exit (its cancel asked, nothing sent since; not a revived one) has ended unfilled or part
+  filled (cancelled or rejected), every normal sync decides, from its own reads:
+  1. *Does the publisher's exit still apply?* Not if the ended order is itself a replacement
+     (`ALREADY_REPLACED`: the original plus at most one replacement, never a third order), a
+     later publisher exit of the idea was submitted since (`SUPERSEDED`: an order went to the
+     broker under its ref, its attempt counted, whatever happened to it afterwards; that exit
+     decides), the
+     operator took the exit over since it was recorded (an applied settlement of it or of its
+     replacement, an applied release `OPERATOR_RELEASE_ATTESTED`, or an applied
+     `OPERATOR_EXECUTION_ATTRIBUTED` for its idea; rows with status REFUSED and acknowledgements
+     do not count): `OPERATOR_SATISFIED` when the operator completed it (a FILLED settlement,
+     attributed executions covering its unfilled quantity, or the idea flat after an
+     attribution), else `OPERATOR_TOOK_OVER`, for good, even when terminal evidence arrives
+     later; or the idea is flat (`IDEA_FLAT`). Then `EXIT_REPLACEMENT_NOT_SENT` (a record to
+     acknowledge, and its row, once) says why, and the stop is placed or sized for what is held
+     like after any exit that ended.
+     The owner's DECIDED 66: a later publisher exit that was refused (typically refused beside
+     this held-back exit, decision 5 below), halted, or never sent does NOT supersede it: the
+     held-back exit keeps its one replacement under every check here and below. While a later
+     exit is recorded and not yet sent (inside its own netting, or across a crash until the
+     next cycle's lookup sends or refuses it) the question waits quietly: sent, it supersedes;
+     ended unsent, it does not. The refused
+     exit stays refused and is never sent later (a duplicate delivery of it sends nothing); its
+     own records say it was not sent (`EXIT_NOT_NETTED`, to acknowledge) and, while shares had no
+     stop, `EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT`, which resolves on its usual evidence (the
+     stop covering every share once the held-back exit no longer counts, or the idea flat once
+     the replacement has filled). Neither path makes a third order for the held-back exit: its
+     own ref, and at most one order under its replacement ref. The replacement carries out the
+     held-back exit only: after a held-back REDUCE and a CLOSE refused beside it, the reduce's
+     replacement sells its part and the bot keeps the rest with its stop for it, while the
+     publisher is flat; the refused close is told then only by its `EXIT_NOT_NETTED`.
+  2. *Is its end proven by the broker?* No order under its ref listed working, and a terminal row
+     for every order sent under it, counted by broker order id.
+  3. *Is it safe?* The broker's position in the contract equals the ledger's and is corroborated
+     over the reconciliation window (the same value on `exit_no_trace_lookups` spaced reads over
+     `settle_seconds`); no order that is not the bot's works on the exit side of the contract;
+     and no other exit of the idea could, with the replacement, exceed what the idea holds.
+
+  When all hold, `recover()` sends it right after that sync: ONE replacement per publisher exit,
+  under the deterministic ref `replacement_ref(<ref>)` = `<ref>.R1`, for at most the smaller of
+  the original's unfilled quantity (the larger of the ledger's fills and the broker row's) and
+  what this idea still holds, priced from a fresh quote. The new intent, its order row,
+  `INTENT_RECORDED` and `EXIT_REPLACEMENT_RECORDED` are written in ONE transaction before
+  anything is submitted; then the normal netting, re-pricing and account check run, and any of
+  them may refuse it (`EXIT_REPLACEMENT_NOT_SENT` then carries the refusing check's code; no
+  usable quote: recorded refused, `EXIT_WITHOUT_QUOTE`). A crash at any point between the proof
+  and the acknowledgement sends it at most once: inside the transaction nothing is recorded (the
+  next sync decides again); recorded but not counted (`attempts` 0), the next `recover()` checks
+  again that the exit still applies (an operator who took it over in between ends it REFUSED,
+  never submitted, with `EXIT_REPLACEMENT_NOT_SENT`) and sends it once; counted, it is under
+  rule R like any exit, never sent again under its ref, and its own end earns no further
+  replacement (`ALREADY_REPLACED`). A ref that exists is never recorded again, so neither a
+  restart, nor a duplicate delivery of the post (the original's intent answers it), nor a replay
+  of the journal (the marks are rebuilt from it) can make a third order. While the halt file
+  exists the replacement waits. A genuinely NEW publisher instruction is not bound by this cap:
+  it is netted and checked after every unresolved order of the idea is counted (decision 5
+  below), and if it is sent it is a new original with its own ref and its own single
+  replacement. While steps 2 or 3 are missing for a reason other than the window still filling,
+  `EXIT_FOUND_BEFORE_RESEND` (to acknowledge; resolved when the replacement is sent or decided
+  against, or the idea is flat) says what is missing (its text follows it, one
+  `EXIT_REPLACEMENT_WAITING` row per change); the stop works for what is held meanwhile.
+
+  **The stop that comes back (the reviewer's REDUCE prediction).** After a hidden fill of a
+  held-back REDUCE the broker holds less than the ledger while the reduce still counts as
+  committed; once the window confirms that lower position, the cover rule (review N1) cuts the
+  stop on the remaining share ("the broker holds nothing this order may cover"): the bot cannot
+  tell "my hidden reduce filled" from "my reduce still works and another seller sold", and in the
+  second case a stop beside the live reduce could sell what is not held. Between that cut and the
+  evidence NOTHING of the bot's protects that share; the operator has been alerted since the
+  first cycle (below). The same holds for the later of two ideas in one contract (the cover rule
+  shares the broker's position in idea order). Such a cut stop is owed back
+  (`_return_cut_stops`, `PROTECTIVE_STOP_RETURN_SUBMIT`, once, never resent) in the first sync
+  whose reads show: no exit of the idea may still work, the broker's position in the contract
+  equals the ledger's and is corroborated over the window, every exit-side order is the bot's,
+  no exit's fill is reported beyond what the ledger applied, and the old stop cancelled at the
+  broker; for the smaller of what the idea holds and what the broker holds less every exit-side
+  order listed and every other idea's exit that may still sell without being listed. That is the
+  sync in which the fill is reported (or the terminal row with its executions; a row alone
+  waits for the executions), or the one after an operator's release or attribution makes the
+  ledger agree (the release: the exit is settled, then `ATTESTED_EXIT_RELEASED` is journaled
+  under its ref once it takes effect, which also clears its pending attempt so that
+  `_restore_stop` gives a CLOSE's cancelled stop back). In a contract two ideas share, a hand
+  sale attributed to one idea gives the other idea's stop back at exactly what it holds (the
+  owner's case: A holds 2 and B 3, a hand sale of 2 attributed to A gives A flat with no stop and
+  B's stop at 3; a sale of 1 gives A's stop 1 and B's 3). Its target, cut with it, is not placed
+  again (`PROTECTIVE_TARGET_NOT_REPLACED`).
+
+  **Journal once per material change (DECIDED 61, decision 6).** Case D of proof P2 (the exit's
+  own execution shown, its order row not): `ADOPTED_FROM_BROKER` and `EXIT_STATE_UNKNOWN` once,
+  then, while the executions are the same and no row shows, nothing is journaled, adopted or
+  synced again for it (the cycle's three lookup reads and its own sync still run: a new
+  execution, the order's row appearing, a position change and the lookup horizon are checked
+  every cycle). The frozen settlement: `SETTLEMENT_NO_TRACE_LOOKUP` is journaled until the run the
+  evidence rule needs is complete, then not while the result does not change;
+  `SETTLEMENT_LOOKUP_FAILED` once per failure streak (default mode; the bounded mode keeps one row
+  per lookup). The bot does not ask the broker to cancel case D's hidden remainder (it has a
+  trace, so the no-trace run never starts): the alert names it and the operator cancels it.
+
+  **The one alert for shares without a working stop (DECIDED 62, point 3).** At the end of every
+  completed reconciliation cycle (`recover()`), for every idea holding shares, either the bot's
+  own working stop covers the whole held quantity and no record of the class is open, or exactly
+  one is: the class `WITHOUT_STOP_KINDS` is `HELD_WITHOUT_WORKING_STOP` alone (EVIDENCE class,
+  blocking nothing). Only the cycle's last step (`_alert_without_stop`) opens, updates or
+  resolves it, from one computation (what the bot's own working stop covered at the cycle's last
+  protection check, `_stop_cover`), so what happens inside a cycle (a stop placed and cancelled
+  again in one sync, as when an original's end and its replacement are decided together; the
+  protection check switching to `UNPROTECTED_POSITION` at a hidden fill) never makes a second
+  record: one stretch without a stop is one record. A sync outside the cycle (an `execute()`,
+  an operator's call, `lift_verified_blocks`) leaves it as the last cycle left it.
+  `UNPROTECTED_POSITION` is not of the class: the protection check raises and resolves it
+  exactly as before rule R (a stop not confirmed, a price or backstop mismatch, a broker position
+  that differs from the ledger: blocking, its own text, no count of shares without a stop), and
+  it may be open beside the alert, or alone when the bot's stop covers every share held. A
+  resting exit commits shares but is no stop cover: an ordinary acknowledged close still resting
+  when the next cycle runs opens it; an exit that fills before then never does. Its text leads
+  with "<n> of <held> <SYM> held by <idea> WITHOUT a working stop (the bot's stop covers <s>)",
+  then what may still be sold (bought) by the resting or unresolved exits with their refs and
+  states (the idea's own, and in a contract ideas share every other idea's exit on the same side
+  that is resting, recorded, of unknown outcome or ended but not proven ended, named with its
+  idea: it sells from the same position at the broker), what a hand sale beside them risks, the
+  release by its phrase where it applies (the idea's own exits), and how to attribute a hand sale.
+  In a contract ideas share, or whenever fewer shares could be sold by hand than are without a
+  stop, it also says how many the broker holds in the contract (the cycle's last read), how many of
+  them the bot's working orders of every idea there may still sell (every idea's stops, targets
+  and backstops, a bracket's stop and target once, and the exits named), and so how many could be
+  sold by hand without an order of the bot's selling them too (acceptance N-1: in the owner's
+  A 2 / B 3 case after an unattributed hand sale of 2, A's stop 2 and B's resized stop 1 already
+  cover the 3 the broker holds, so 0). "No order of the bot's may still sell them" appears only
+  when no exit is named and that number covers every share without a stop. When the broker holds
+  less than the ledger of the contract's ideas, it says so and points to the attribution ("if you
+  sold by hand, attribute that sale by its execution id to the idea it was for"), not to another
+  sale. It opens on
+  the first cycle that finds the state, follows the quantities (one `WITHOUT_STOP_TEXT_CHANGED`
+  row per change, no new record), survives restarts (one record, so the runtime's alert
+  `EXC:<record id>` notifies once) and resolves at the end of the first cycle whose protection
+  check finds the stop covering what is held, or the idea flat. The bounded mode raises no such
+  record. One live number: the count of
+  shares WITHOUT a working stop is stated only from this computation. The refused exit's record
+  (`EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT`, below) keeps the owner's lead with that count and
+  follows it (one `WITHOUT_STOP_TEXT_CHANGED` row per change); the order's own records
+  (`UNKNOWN_OUTCOME_EXIT_NOT_RESENT`, `STOP_WITHHELD_AFTER_SETTLEMENT`) state what the order may
+  still sell and what is held, never a count of their own of shares without a stop. A record
+  names the release by its phrase only where the release applies.
+
+  **The stop after a manual settlement (the owner's decision, round 2; for every exit since
+  round 3, review B2).** A settlement alone never restores protection. An exit the operator
+  settled `NOT_AT_BROKER` or `CANCELLED` (not contradicted by the broker since) counts as
+  committed for its last known unfilled quantity, exactly like a working exit: no stop is sized
+  up or placed beside it, whether its netting cancelled the stop (a CLOSE) or only resized it (a
+  REDUCE: before round 3 the next sync sized that stop back up to the whole position on the
+  declaration alone, and a REDUCE that still worked could then leave the account short). It
+  stops counting only when the broker's own orders and fills establish all of this, from the
+  reads of one sync (and the reconciliation window behind them):
+  1. *The old exit can no longer execute:* no order under its ref is listed working, and the
+     completed orders hold a terminal row (filled, cancelled, rejected, inactive) for each of its
+     submissions, counted by broker order id. The order's absence from the open orders proves
+     nothing.
+  2. *The remaining position is confirmed:* the broker's position in the contract equals the
+     ledger's, the same value on the reconciliation window's spaced reads (`exit_no_trace_lookups`
+     reads over `settle_seconds`, each counted read at least `settle_seconds /
+     (exit_no_trace_lookups - 1)` after the previous one). A position that agrees but whose window
+     is not complete yet is waited for quietly; one that differs is reported at once.
+  3. *Existing protection and manual orders are accounted for:* every working order on the exit
+     side of the contract is one of the bot's own. A stop placed by hand, or another client's
+     order, is one the bot's upkeep cannot size its own stop around (it sizes to the ledger and
+     would grow beside it), so protection stays with the operator.
+
+  A revived exit also needs its end confirmed by the bot's own cancel (review S1). Then
+  `SETTLED_EXIT_END_PROVEN` is journaled once and the exit no longer counts: the stop is sized,
+  or placed again for an exit whose netting cancelled it, for the uncovered quantity only, and
+  nothing is placed if the idea is flat. Until then `STOP_WITHHELD_AFTER_SETTLEMENT` (EVIDENCE,
+  blocks new exposure in the instrument, journaled once), the settled order's own record, leads
+  with the settled exit and what it may still sell of what is held, says that protection of those
+  shares is left to the operator but that they are not safe to sell by hand, names the release by
+  its phrase, and says what is missing now (the count of shares without a working stop is the
+  idea's one alert's, above): its text follows the missing condition (rewritten, with one
+  `STOP_WITHHELD_REASON` row, only when that condition or the holding changes; round 3, N-e). It
+  resolves when the proof is in and the bot's stop covers every share, or when the idea is flat.
+  While the operator's own stop or order works on the exit side the proof never comes: the bot
+  never sizes its own stop beside it and the record, with the instrument's block, stays until the
+  idea is flat (the owner's "leave protection to the operator"; a release does not change that).
+  Without a release the proof never comes either, with the same result, for an exit that never
+  reached the broker (there is no order whose terminal row could show) or whose terminal row is
+  older than the completed orders the bot reads (`lookup_horizon_seconds`, 6 h by default); the
+  release (below) stands in for that terminal row. An exit settled before it was ever submitted
+  (`attempts` 0, such as rule R's replacement recorded and settled before it was sent) has no
+  order that could execute: it stops counting in the first sync after the settlement
+  (`SETTLED_EXIT_END_PROVEN`, rule "never submitted"). The proof uses only
+  what the sync has read, with per-ref and per-idea lookups (round 3, N-d): a withheld stop costs
+  no broker read and no scan of all intents or orders. This rule is the default exit mode's
+  only: the bounded mode (the paper experiments) keeps main's rule, and places the stop of a
+  settled exit again on the settlement.
+
+  **What rule R removes, and what remains (stated exactly).** Every reversal of the owner's
+  proof P1 on `1fd724c` (20 of 216) needed the resend under the same ref after a "not found"
+  cancel; rule R makes none, so all 20 go (the rerun on the final commit: 0 of 216). The five
+  residuals of review round 2 (S3) each needed such a resend and are removed for every exit
+  recorded under rule R: (1) a hidden original already filled with a lagging position read,
+  (2) the resend filling before a hidden original's fill is reported, (3) an original delivered
+  after the cancel's "not found", (4) a "not found" that is not the broker's answer about that
+  order, (5) an excess resend filling inside the reconciliation window. The surplus rule below
+  stays as the defence for journals written before rule R, which can hold a resent exit (sent
+  twice under one ref; such an exit is adopted from one terminal row as before, guarded by the
+  surplus rule and by the no-trace marker that keeps its stop away). What remains possible:
+  * A broker that shows a terminal row for the original and fills it anyway (a lying terminal
+    row): the replacement, or the stop placed again, can then sell beside it.
+  * A hidden original whose fill the broker never reports while the position read lags for the
+    whole window: the replacement's proof reads a position that is not true.
+  * The operator's own hand sale beside an order that may still work (the texts say what it
+    risks and to cancel first), or a wrong release (below).
+  * After a position drop the bot cannot explain (a hand sale, an order that is not the bot's),
+    its stop stays at the ledger's cover for at least the window (review N1, also on main): a
+    stop larger than the position for about 10 s.
+  * Shares without any stop of the bot's: the committed quantity of a held-back exit (a CLOSE:
+    everything held), a stop cut for want of broker cover until the evidence above, and a close
+    that never reached the broker, which the bot no longer carries out at all (held until the
+    operator acts: a release, a settlement or a hand exit; the cost of rule R, measured by the
+    reviewer's run 7). The alert says so from the first cycle.
+  * The one replacement can be refused by a check at that moment (no usable quote, a netting
+    cancel the broker does not confirm in time, the account check): the publisher's exit is then
+    not carried out, and the record says so. A window that never fills (a restart every cycle, a
+    contract whose position changes every cycle) keeps the replacement waiting with no record
+    (the stop works meanwhile).
+  * Case D's hidden remainder is never asked to be cancelled by the bot, and neither the release
+    nor a settlement can end its record while the broker shows its executions: only the order's
+    own row does.
+  * The adapter facts only a paper session can show: that the bot's cancel reaches its own order
+    under its ref, and that the completed orders include every client's rows within the bot's
+    horizon (`lookup_horizon_seconds`); a terminal row older than that horizon never proves an
+    end.
+
+* **A surplus exit order (default exit mode, review S2 / D1).** Every sync looks at the orders
+  listed working under an exit's ref with something left (`remaining > 0`), from the reads the
+  sync already makes, counted by broker order id (one order listed twice is one order; review
+  round 2, N4). With no exit order listed and no surplus cancel outstanding this costs nothing
+  beyond the incremental journal read the exit marks already make; with exit orders listed, one
+  read of their intents and one indexed ledger row and fill count per listed exit, so the cost
+  follows the exits listed, never the length of the history. Such an order would carry the exit
+  out a second time when the idea is flat in the ledger, when the exit has already filled (its
+  own fills cover it: another submission under the same ref did it), when a second order is
+  listed under that one ref, or when the exit was sent again after no-trace lookups and its
+  working remainder exceeds what the broker holds in the contract on its side (the original may
+  have filled unreported). Under rule R no exit is sent again under its ref, so the last two
+  reasons arise only from journals written before rule R; the rule stays as their defence.
+
+  That last case decides nothing on one read (review round 2, B1; the owner's resend-blocker
+  decision). The same lower position must be read on `exit_no_trace_lookups` reads over
+  `settle_seconds` (the reconciliation window, the sync's own read included; a read counts only
+  when it is at least `settle_seconds / (exit_no_trace_lookups - 1)`, and at least 1 s, after the
+  previous counted one, so several reads within one sync on a real clock count once: round 3,
+  N-a), and then the bot
+  reads the positions again and THEN the open orders (one extra pair of broker reads, only in
+  this case) and acts only if they still show the same position and the same shortfall. One
+  empty or lagging position read, or a fill landing between the open-orders read and the
+  positions read, no longer cancels a legitimate resend (before, that cancel closed half and left
+  the rest without a stop). The price is a delay for a resend that is truly beyond what is held:
+  measured with the owner's runs (`orchestration/eval/resend_probes/w4/owner_b1_runs.py`), the
+  cancel is requested `(n - 1) x ceil(g / c) x c` after the first read that shows the excess,
+  where n is `exit_no_trace_lookups`, g the counted-read gap above and c the cadence. With the
+  defaults (`settle_seconds` 10, n 3, g 5 s): 10 s at a 1 s cadence (10 syncs), 12 s at 2 s and
+  at 3 s, 10 s at the runtime's 5 s (2 syncs), 14 s at 7 s, 22 s at 11 s. It is never shorter
+  than `settle_seconds`, and longer when the cadence does not divide g (up to twice the cadence
+  when the cadence exceeds g). During that delay the resend's remainder is working beyond what is
+  held (2 shares of 2 in the run); if it fills meanwhile, the account goes the other way by that
+  much (residual 5).
+
+  Then the bot cancels every order listed under the ref and confirms it by the broker's own
+  order ids (`SURPLUS_EXIT_CANCEL_REQUESTED`, `CANCEL_CONFIRMED`: none of them listed, each in
+  the completed orders), and the re-read that follows applies any fill that beat the cancel. The
+  operator is told once per exit: `SURPLUS_EXIT_ORDER`, a record to acknowledge whose text says
+  how many orders were listed, what was left and why, and that `SURPLUS_EXIT_CANCEL_UNCONFIRMED`
+  for the same ref means the cancel is not confirmed (the record is raised before its journal
+  row, so a crash between the two still tells once; review round 2, N3). Such an exit is never
+  revived, and a FILLED exit never is, whatever its listed order has left.
+
+  An unconfirmed cancel opens `SURPLUS_EXIT_CANCEL_UNCONFIRMED` once (its own kind since review
+  round 2, S1: EVIDENCE, blocks new exposure in the instrument; meanwhile its remaining quantity
+  counts as working, at least the remaining journaled on its last surplus row even when the exit
+  itself has filled, so no stop is sized up beside it: round 3, S-B). The cancel is asked
+  again whenever the order is listed, at most `SURPLUS_EXIT_CANCEL_ATTEMPTS` = 3 times per exit,
+  then nothing more is asked. The record resolves only on a confirmed cancel or once the broker
+  no longer lists those orders AND shows each of them in its completed orders
+  (`SURPLUS_EXIT_CANCELLED`, whose evidence names how each ended: cancelled or filled; review
+  round 2, N5), never on the order's absence from the open orders alone: before, a broker that
+  listed and hid the order in turn raised and resolved the record at every listing. That
+  confirmed end is broker evidence for every attempt of the exit only when it ended at least as
+  many orders as the exit had submissions (`every_submission` in the row): only then may its
+  stop come back for what is still held. Cancelling the resend alone proves nothing about an
+  original the broker still hides, and a stop beside that original could open the other side.
+  For a revived exit a confirmed surplus cancel is also its confirmed end (review S1). An exit
+  the operator settled `NOT_AT_BROKER` or `CANCELLED` is treated the same when its order turns up
+  listed (the settlement-contradiction rule also records `SETTLED_INTENT_CONTRADICTED`;
+  cancelling the order only removes risk). The bounded mode does none of this and is unchanged.
+  A broker that refuses every cancel of that order (review c20b as written: every request
+  fails) leaves it working after the third request: `SURPLUS_EXIT_CANCEL_UNCONFIRMED` stays open
+  (alerted, new exposure blocked) until the broker shows it ended; the operator cancels it by
+  hand. The idea being flat does not resolve it (it is not one of the records the flat upkeep
+  resolves), and no operator action does (EVIDENCE class). Only the broker's evidence does: a
+  cancel the bot asks and confirms, or each order it named no longer listed and shown in the
+  completed orders the bot reads (`lookup_horizon_seconds`, 6 h by default; at IBKR at most the
+  day). Once those rows are older than that (and the order is not listed again), nothing
+  resolves it: it stays open, and the instrument blocked, for good.
+
+  **An exit beside an earlier exit that may still work (the owner's decision on c20a, round 2;
+  completed in round 3; DECIDED 61, decision 5).** While `EXIT_CANCEL_UNCONFIRMED` or
+  `SURPLUS_EXIT_CANCEL_UNCONFIRMED` is open for an exit, while an exit settled `NOT_AT_BROKER` or
+  `CANCELLED` is not proven ended (above), and, under rule R, while an exit is of unknown outcome
+  after a submission (the store counts it: decision 5 keeps the refusal while "a settled exit
+  remains unproven" or the outcome is unknown "and the two orders could exceed the position"),
+  its last known unfilled quantity counts as committed, listed or not (for a surplus record at
+  least the remaining journaled on its last surplus row: an exit that has already filled still
+  counts for its surplus order, round 3 S-B). So:
+  * the idea's stop is never sized up or placed beside it (the owner's "count as committed");
+  * a later exit of the idea that together with this idea's such exits could exceed THIS idea's
+    own position (its ledger quantity, round 3 S-A; before, the contract's) is refused before its
+    stop is touched or anything is sent (`EXIT_NOT_NETTED`, reason
+    `UNCONFIRMED_EXIT_WOULD_OVERCOMMIT:<ref>=<qty>,...+<qty>><held>`); a CLOSE first cancels the
+    listed earlier exits it replaces, as always, and one whose cancel it confirms no longer
+    counts;
+  * the account check counts, at contract level, every such exit on the contract's exit side
+    that is not listed, not already counted as of unknown outcome and not just cancelled by this
+    netting (each once); when they alone make the difference it returns the same code (round 3,
+    S-A), so the owner's alert follows here too.
+
+  If the refusal leaves shares of the idea without a working stop,
+  `EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT` opens at once, before the refusal is recorded (round 3,
+  N-g: a crash between the two cannot lose it). It is EVIDENCE, blocks new exposure in the
+  instrument, is journaled once, and its text leads with the quantity held WITHOUT a working
+  stop (the cycle's live count, followed), the unresolved order with its unfilled quantity and
+  why it counts, and the action: check that order at the broker now for every client and cancel
+  it by hand if it works; for an order of unknown outcome or settled and not proven ended, the
+  release by its phrase (`RELEASE <ref> ABSENT_AT_BROKER_ALL_CLIENTS`, where it applies); what a
+  hand sale while it may work risks (short by up to its unfilled quantity, capped at what is held)
+  and how to attribute one. Before rule R an
+  exit of unknown outcome made the later close fail only with `EXIT_EXCEEDS_UNCOMMITTED_POSITION`
+  (a record to acknowledge, no alert). It resolves whenever no share is uncovered: no such exit
+  counts any more (no exit of unknown outcome either) and the bot's stop covers every share
+  (whatever the protection read before: round 3, S-C), or the idea is flat. Normal processing
+  resumes when the broker's evidence or the applicable release resolves that order. The bot may then miss the publisher's close; the owner accepts that to avoid opening an
+  unintended reverse position. When the earlier exit's end is later established, its stop comes
+  back for what is held and the record resolves; if it fills instead, the idea goes flat.
 * **An intent recorded but never submitted** (the process died between the write-ahead record and
-  the request, `attempts` 0) is sent once its checks pass. An entry or add must still pass
+  counting the attempt, `attempts` 0) is sent once its checks pass (an exit too, under rule R; a
+  replacement only if its publisher exit still applies). An entry or add must still pass
   `validator.source_is_fresh` (the publication time is stored on the intent); otherwise it ends
   `REFUSED` with reason and open exception `STALE_AFTER_UNKNOWN_OUTCOME`.
 * Before such a send of an entry or add, the entry checks run again at that moment: source
@@ -472,6 +910,120 @@ clean).
 `clear_exception` (a `LEDGER_REVERSAL`, verified the same way) and `acknowledge_exception`
 (records that block nothing) complete the set; `operator_catalog.py` classes every exception kind.
 Every action, applied or refused, is journaled with its before and after state.
+
+In the default exit mode an exit settled `NOT_AT_BROKER` or `CANCELLED` keeps its
+`OPERATOR_SETTLEMENT_UNVERIFIED` while it still counts as committed (not proven ended by the
+broker, not released below), also once the idea is flat: a fill of it would then open the other
+side. For a flat idea that record's text says so (`SETTLED_EXIT_WHILE_FLAT`, journaled once per
+change): the idea is flat; the order may still execute; if it does the account is short (or long)
+by up to its unfilled quantity; check it at the broker for every client, cancel it if found, then
+release it. A flat idea's settled exit is also checked for the broker's proof of its end (before,
+it was skipped once the idea was flat and so counted for the contract for good).
+
+### The two operator releases (the owner's decisions 61 point 3 and 62; default exit mode only)
+
+Both are in `execution/settlement.py`, follow the contract above (the call reads the broker and
+writes the store; it sends, amends and cancels nothing; the next normal cycle does the
+protective upkeep), are idempotent on the request id, and are refused in the bounded mode
+(`RELEASE_NOT_APPLICABLE:BOUNDED_MODE`: the paper experiments keep their pinned behaviour). Each
+journals its fixed event with `status` APPLIED or REFUSED (a refused request is that same event
+with status REFUSED and its reasons; every reader takes only APPLIED), so an automatic process can
+see that an operator took the exit over.
+
+**`release_exit_absent`: the position is intact** (`RELEASE <ref> ABSENT_AT_BROKER_ALL_CLIENTS`).
+It applies to a REDUCE or CLOSE that is either of unknown outcome after a submission and held back
+(`UNKNOWN_OUTCOME_EXIT_NOT_RESENT` open), or settled `NOT_AT_BROKER` / `CANCELLED`, not contradicted
+by the broker since and not proven ended. Nothing else (`RELEASE_NOT_APPLICABLE:<why>`): not an
+exit, never submitted, not held back yet, contradicted, nothing unfilled, already proven ended.
+The call:
+1. reads (`sync(record_only=True)`, then open orders, executions, completed orders and positions)
+   and refuses when the broker shows anything under the ref (`BROKER_SHOWS_ORDER`: the broker's
+   evidence decides it, there is nothing to attest), or when an earlier attestation of the exit
+   exists (`ALREADY_RELEASED`);
+2. records `OPERATOR_RELEASE_ATTESTED` (order_ref, status APPLIED). An exit not yet settled is
+   settled `NOT_AT_BROKER` in the same transaction through the settlement path, with its checks
+   (fills already applied: refused; a ledger the broker's position cannot equal, allowing for
+   other intents of unknown outcome: `BROKER_POSITION_CONTRADICTS_NOT_AT_BROKER`), so only one
+   state exists afterwards. The transaction takes the store's write lock and reads the attestation
+   and the intent's state again inside it.
+
+The attestation stands in for ONE condition of the settlement rule above, the terminal records.
+In the normal cycle (`_prove_settled_exits`) the broker must still show: the position in the
+contract equal to the ledger's, corroborated over the window, the window counted from the
+attestation (`exit_no_trace_lookups` spaced reads over `settle_seconds`, only reads made at or
+after the attestation row's time; a restart starts it again, quietly); every working order on
+the exit side the bot's own; nothing under the ref since the attestation; and for an exit seen
+working after its end, the bot's own confirmed cancel (as without a release). Then
+`ATTESTED_EXIT_RELEASED` is journaled once and the exit stops counting as committed. When that
+is: the release call's own read (`sync(record_only=True)`) is made just before the attestation
+row is written, so on a real clock it does not count; the first counted read is the next
+cycle's, and the release takes effect about `settle_seconds` after that cycle, about one cycle
+later than `settle_seconds` after the release (at the defaults and the runtime's 5 s cadence:
+in the cycle about 15 s after the one that applied the release, not 10 s). A clock that does not
+move during the call (the simulated clock of the tests) counts the call's own read, so there it
+takes effect `settle_seconds` after the release. What follows is the normal upkeep only:
+the bot's stop is placed again (a CLOSE whose netting cancelled it, `_restore_stop`) or sized up (a
+REDUCE) for the uncovered quantity, nothing when the idea is flat; the verification block lifts
+on its own evidence. **The attestation alone never triggers a replacement or any order other than
+the bot's own protective stop**: the exit is never sent again. A later publisher exit for the
+idea is then processed normally.
+
+Anything under the ref seen at the broker after the attestation voids it for good
+(`ATTESTATION_VOID`, journaled once): before it took effect, the release never takes effect;
+after, the order counts again through the settlement-contradiction rule
+(`SETTLED_INTENT_CONTRADICTED`, whose text then says the attestation is void and that the bot's
+restored stop may work beside the order). The stated risk is the owner's own check: if the order
+was live but hidden and fills after the stop is back, the account can go short by the exit's
+quantity (the hidden fill plus the bot's stop, if the price reaches the stop before the fill is
+reported), shown by `LEDGER_REVERSAL` and `SETTLED_INTENT_CONTRADICTED`; if the fill is reported
+first, the idea is flat and the stop is cancelled.
+
+**`attribute_executions`: after a manual exit** (`ATTRIBUTE <idea> <exec_id>=<qty>,...`, ids
+sorted). The owner allocates the broker's own executions to one idea. Each id must be in the
+broker's executions now (IBKR: the current day), in the idea's contract, on its exit side, and
+not an execution of one of the bot's own orders (a ref the store knows, or the bot's `TB-`
+prefix: the normal path applies those). The quantity is that idea's TOTAL allocation of that
+execution; one execution may be split between ideas sharing a contract. An allocation (execution,
+idea) exists at most once and is never amended: a second request naming the same pair, with any
+quantity and any request id, is refused `EXECUTION_ALREADY_APPLIED`, as is one that would take
+the execution's allocations past its quantity. Never more than the idea holds
+(`ATTRIBUTION_EXCEEDS_IDEA_POSITION`); never a ledger moved further from, or past, the broker's
+position in the contract (`ATTRIBUTION_NOT_SUPPORTED_BY_POSITION`). Applied: per execution, one
+fill at the broker's own price and time (`apply_fill`, exec id `ATTRIBUTED:<exec>:<idea>`), one
+row in the append-only `exec_attributions` table (UNIQUE per pair) and one
+`OPERATOR_EXECUTION_ATTRIBUTED` row (idea_id, exec_id, quantity, price, status APPLIED), all in
+one transaction. That transaction is `BEGIN IMMEDIATE` (`ExecutionStore.tx_immediate`): it takes
+SQLite's write lock before the caps are read again inside it (the pair, the execution's
+allocations, the idea's holding, and the contract's ledger for the position cap, against the
+broker's position the call read just before; the transaction itself makes no broker call), so a
+second request (another connection or thread on the same file) waits until the first has
+committed and then reads its allocation and the ledger it moved; exactly one of two requests for
+the same remaining quantity is applied, and of two requests that each pass alone but together
+would move the ledger past the broker's position, the second is refused
+(`ATTRIBUTION_NOT_SUPPORTED_BY_POSITION`). A crash
+anywhere inside leaves nothing of it; a replay answers with the recorded result.
+
+The next normal cycle reconciles protection as after any fill: a flat idea's stop and target are
+cancelled and its records resolved (the sync visits an attributed idea that the upkeep would not
+otherwise visit, `_attributed_upkeep`); a partly exited idea's stop is sized to what is held, less
+what unresolved orders may still sell. An execution the bot's cover rule had used to explain a
+lower position (`EXECUTION_ATTRIBUTED`, which moved a stop, never the ledger) may be attributed
+afterwards; an attributed execution explains nothing again. If the idea is flat but an exit of it
+may still execute, that exit's own record stays open and blocking (`OPERATOR_SETTLEMENT_UNVERIFIED`
+for a settled exit, `UNKNOWN_OUTCOME_EXIT_NOT_RESENT` for one of unknown outcome, opened by the
+attribution itself when it was not yet open) until the broker proves its end or the release takes
+effect.
+
+What remains (stated exactly): the attestation rests on the owner's check of every client; the
+attribution rests on the owner naming the right idea (in a contract two ideas share, the ledgers'
+sum agrees with the broker either way). In a shared contract, until the attribution the cover
+rule may cut the other idea's stop once the reconciliation window confirms the lower position (it
+shares the broker's position out in idea order): that idea's alert says so, and its stop comes
+back at exactly what it holds in the sync after the attribution makes the ledger agree with the
+broker (rule R's return of a cut stop, above). An execution older than the broker's executions
+report (IBKR: the day) can no longer be attributed. The release does not apply to an exit whose
+executions the broker shows (case D, above); once its executions age out of the report, the
+release is refused because the ledger applied fills of it (`LEDGER_HAS_FILLS_OF_THIS_ORDER`).
 
 ## Integration seam
 
@@ -560,8 +1112,9 @@ Raise `AckLost` whenever the outcome of a request is unknown, for example on a t
 disconnect after sending. Return `UNKNOWN` rather than guessing a status. The coordinator, ledger,
 recovery and reconciliation then need no change. `completed_orders` maps to `reqCompletedOrders`
 (apiOnly). One known gap for that adapter: `open_orders()` can lag a fresh submission, so the adapter
-should settle before answering. Entries are never resent after an unknown outcome; exits are, after
-the lookups described above. Fill `ContractRef.multiplier`, `min_tick` (IBKR `minTick`),
+should settle before answering. Entries are never resent after an unknown outcome, and neither are
+exits (rule R): once the broker's own records prove an exit ended, its one replacement goes under a
+new ref, as described above. Fill `ContractRef.multiplier`, `min_tick` (IBKR `minTick`),
 `size_increment`, `expiry` (`lastTradeDateOrContractMonth`), `strike`, `right` and `con_id` from
 `reqContractDetails`, and report `BrokerPosition.avg_cost` per unit (IBKR multiplies it).
 

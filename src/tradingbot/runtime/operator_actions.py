@@ -8,7 +8,10 @@ by the process that holds the execution store (the running service, or ``scripts
 apply`` while the service is stopped), which checks it again against the broker.
 
 No action in this queue sends, amends or cancels an order. Each one only records what a human has
-established at the broker, or closes a record that blocks nothing, or lifts a lockout.
+established at the broker, or closes a record that blocks nothing, or lifts a lockout. The two
+operator releases (the owner's decision 61, point 3; default exit mode only) are queued the same
+way: RELEASE (target: the exit's ref; outcome: ABSENT_AT_BROKER_ALL_CLIENTS) and ATTRIBUTE
+(target: the idea; outcome: the executions as ``<exec_id>=<quantity>,...``, ids sorted).
 
 Review F3: the queue is created only by an explicit initialisation step
 (``OperatorQueue.initialise``, ``scripts/tb_operator.py init``); opening a missing, unreadable or
@@ -34,7 +37,10 @@ CLEAR = "CLEAR"
 ACKNOWLEDGE = "ACKNOWLEDGE"
 ACKNOWLEDGE_SIGNAL = "ACKNOWLEDGE_SIGNAL"
 CLEAR_IDENTITY_LOCKOUT = "CLEAR_IDENTITY_LOCKOUT"
-ACTIONS = (SETTLE, CLEAR, ACKNOWLEDGE, ACKNOWLEDGE_SIGNAL, CLEAR_IDENTITY_LOCKOUT)
+RELEASE = cat.RELEASE
+ATTRIBUTE = cat.ATTRIBUTE
+ACTIONS = (SETTLE, CLEAR, ACKNOWLEDGE, ACKNOWLEDGE_SIGNAL, CLEAR_IDENTITY_LOCKOUT, RELEASE,
+           ATTRIBUTE)
 MIN_NOTE_CHARS = 8
 
 SCHEMA = """
@@ -116,6 +122,13 @@ def expected_confirmation(action: str, target: str, *, kind: str | None = None,
         return cat.acknowledge_signal_phrase(int(target), kind or "?")
     if action == CLEAR_IDENTITY_LOCKOUT:
         return cat.lockout_phrase(target)
+    if action == RELEASE:
+        return cat.release_phrase(target)
+    if action == ATTRIBUTE:
+        try:
+            return cat.attribute_phrase(target, cat.parse_executions(outcome or ""))
+        except ValueError as exc:
+            raise OperatorInputError(str(exc)) from None
     raise OperatorInputError(f"unknown operator action {action!r}")
 
 
@@ -226,6 +239,15 @@ class OperatorQueue:
                 problems.append("FILLED needs the quantity and average price seen at the broker")
             if outcome != "FILLED" and (quantity is not None or avg_price):
                 problems.append("quantity and price are given only with FILLED")
+        if action in (RELEASE, ATTRIBUTE) and (quantity is not None or avg_price or kind):
+            problems.append("a release names no quantity, price or kind")
+        if action == RELEASE and outcome != cat.RELEASE_OUTCOME:
+            problems.append(f"a release declares {cat.RELEASE_OUTCOME}")
+        if action == ATTRIBUTE:
+            try:
+                outcome = cat.executions_text(cat.parse_executions(outcome or ""))
+            except ValueError as exc:
+                problems.append(str(exc))
         if not problems:
             want = expected_confirmation(action, str(target), kind=kind, outcome=outcome,
                                          quantity=quantity, avg_price=avg_price)
