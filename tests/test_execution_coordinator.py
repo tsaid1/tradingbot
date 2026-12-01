@@ -198,19 +198,21 @@ def _three_lookups(h):
         h.coord.recover()
 
 
-def test_resend_budget_exhausted_stays_unresolved_and_is_reported_stuck(h):
-    # The budget now bounds exit resends only (entries are never resent, F5).
+def test_an_exit_of_unknown_outcome_is_never_resent_and_is_reported_stuck(h):
+    # Rule R (DECIDED 61, default exit mode): an exit of unknown outcome is never sent again under
+    # its ref (before: one resend, the budget then spent); it stays unresolved and is reported
+    # stuck.
     opened(h)
     h.broker.script_next_submit("LOST_ACK_NOT_PLACED")
     h.broker.script_next_submit("LOST_ACK_NOT_PLACED")
     close = h.execute("p2", action("close", Action.CLOSE, idea="p1:open"))
     assert close.state == IntentState.UNRESOLVED and close.replay_status == "UNRESOLVED"
     calls = h.broker.submit_calls
-    _three_lookups(h)  # settled, no trace in enough lookups: the one resend (also lost)
-    assert h.broker.submit_calls == calls + 1
+    _three_lookups(h)  # settled, no trace in enough lookups: the cancel is asked, nothing sent
+    assert h.broker.submit_calls == calls
     _three_lookups(h)
-    _three_lookups(h)  # still no trace, budget spent: no third send
-    assert h.broker.submit_calls == calls + 1
+    _three_lookups(h)
+    assert h.broker.submit_calls == calls
     h.clock.advance(120)
     kinds = [d.kind.value for d in h.coord.reconcile().unexplained]
     assert "INTENT_STUCK_UNRESOLVED" in kinds

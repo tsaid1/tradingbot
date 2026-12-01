@@ -171,7 +171,10 @@ def test_no_trace_and_stale_add_is_not_resent(h):
     assert h.coord.store.position("p1:open").quantity == 4
 
 
-def test_no_trace_exit_is_resent_even_when_stale_because_it_only_reduces(h):
+def test_no_trace_exit_is_never_resent_under_rule_r_even_when_stale(h):
+    # Rule R (the owner's DECIDED 61, default exit mode): a submitted exit of unknown outcome is
+    # never sent again under its ref, stale or not; it is held back and its cancel is asked. (A
+    # never-submitted stale exit is still sent once, re-priced: the F8 tests.)
     _open(h)
     # The exit is netted against the protective orders before it is sent (review R1), which reads
     # the broker; so the lookup is made to fail only after the submission itself.
@@ -184,6 +187,7 @@ def test_no_trace_exit_is_resent_even_when_stale_because_it_only_reduces(h):
 
     h.broker.script_next_submit("LOST_ACK_NOT_PLACED")
     h.broker.submit = submit_then_unreadable
+    before = h.coord.store.position("p1:open").quantity
     close = h.execute("p3", action("close", Action.CLOSE, idea="p1:open"))
     assert close.state == IntentState.UNRESOLVED
     h.clock.advance(h.policy.max_signal_age_seconds + 30)
@@ -191,9 +195,11 @@ def test_no_trace_exit_is_resent_even_when_stale_because_it_only_reduces(h):
         h.broker.set_quote("ZZQ", "49.98", "50.02")
         h.coord.recover()
         h.clock.advance(h.config.settle_seconds / 2)
-    assert h.coord.intent(close.order_ref).state == IntentState.FILLED
-    assert h.coord.store.position("p1:open").quantity == 0
-    assert h.coord.reconcile().clean
+    assert h.coord.intent(close.order_ref).state == IntentState.UNRESOLVED
+    assert h.coord.store.position("p1:open").quantity == before
+    assert "RESEND_CANCEL_REQUESTED" in h.events(close.order_ref)
+    assert "NO_TRACE_AT_BROKER" not in h.events(close.order_ref)
+    assert not h.broker.orders_with_ref(close.order_ref)
 
 
 def test_intent_without_a_recorded_publication_time_is_treated_as_stale(h):

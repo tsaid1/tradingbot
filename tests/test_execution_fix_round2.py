@@ -282,7 +282,10 @@ def test_f5_an_entry_with_no_trace_is_never_resent(tmp_path):
     assert UNKNOWN_OUTCOME_ENTRY_NOT_RESENT in _open_kinds(h)
 
 
-def test_f5_an_exit_is_resent_only_after_three_no_trace_lookups_over_the_settle(tmp_path):
+def test_f5_rule_r_an_exits_cancel_is_asked_only_after_three_lookups_and_nothing_is_resent(
+        tmp_path):
+    # Rule R (DECIDED 61): an exit of unknown outcome is never sent again under its ref; the cancel
+    # before any resend is still asked only after three no-trace lookups over the settle.
     h = Harness(tmp_path, settle_seconds=10)
     h.execute("p1", open_action())
     real = h.broker.submit
@@ -299,11 +302,13 @@ def test_f5_an_exit_is_resent_only_after_three_no_trace_lookups_over_the_settle(
     h.broker.set_quote(SYMBOL, "49.98", "50.02")
     h.coord.recover()  # lookup 2, t=11: past the settle, but only two lookups
     assert h.broker.submit_calls == 2 and close.order_ref not in h.working()
+    assert "RESEND_CANCEL_REQUESTED" not in h.events(close.order_ref)
     h.clock.advance(1)
     h.broker.set_quote(SYMBOL, "49.98", "50.02")
     h.coord.recover()  # lookup 3, t=12: three no-trace lookups spread over >= 10 s
-    assert h.coord.intent(close.order_ref).state == IntentState.FILLED
-    assert len(h.broker.orders_with_ref(close.order_ref)) == 1
+    assert "RESEND_CANCEL_REQUESTED" in h.events(close.order_ref)
+    assert h.coord.intent(close.order_ref).state == IntentState.UNRESOLVED
+    assert h.broker.submit_calls == 2 and not h.broker.orders_with_ref(close.order_ref)
 
 
 # ------------------------------------------------------------------- F8: stale recorded exit

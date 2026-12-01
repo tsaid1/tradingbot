@@ -309,6 +309,27 @@ class ExecutionStore:
         finally:
             conn.close()
 
+    @contextmanager
+    def tx_immediate(self) -> Iterator[sqlite3.Connection]:
+        """A transaction that takes SQLite's write lock (RESERVED, ``BEGIN IMMEDIATE``) before its
+        first read: whatever it reads cannot be changed by another connection before it commits.
+        A second writer waits (``busy_timeout``, 10 s) until this one commits, then reads the
+        committed state. Used where a cap is checked and written in one step (an operator
+        allocation of an execution, an operator release)."""
+        conn = sqlite3.connect(str(self.path), timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=10000")
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
     # ------------------------------------------------------------------ intents
 
     def insert_intent(self, c: sqlite3.Connection, intent: Intent) -> None:
@@ -557,6 +578,103 @@ class ExecutionStore:
         ).fetchone()
         return _row(LedgerPosition, row)
 
+    # ------------------------------------------------------------------ operator attribution
+
+    # The owner's decisions 61 (point 3) and 62 (point 4): the broker's own executions an operator
+    # allocated to an idea after a manual exit. One row per allocation (execution, idea), which
+    # exists at most once (UNIQUE) and is never amended: the exec_fills row it created
+    # (``fill_exec_id``), the broker's execution id, the idea and that idea's TOTAL allocation of
+    # the execution. Append-only (triggers); created on first use, so a store that never
+    # attributes is unchanged. The caps (the sum over ideas within the execution's quantity; an
+    # idea's allocation within what it holds) are read inside ``tx_immediate``, the same
+    # transaction that writes the allocation.
+    ATTRIBUTION_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS exec_attributions (
+        fill_exec_id TEXT PRIMARY KEY,
+        broker_exec_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        idea_id TEXT NOT NULL,
+        quantity INTEGER NOT NULL CHECK (quantity > 0),
+        price TEXT NOT NULL,
+        executed_at TEXT NOT NULL,
+        at TEXT NOT NULL,
+        UNIQUE (broker_exec_id, idea_id)
+    );
+    CREATE INDEX IF NOT EXISTS exec_attributions_by_exec ON exec_attributions(broker_exec_id);
+    CREATE TRIGGER IF NOT EXISTS exec_attributions_append_only_u BEFORE UPDATE
+    ON exec_attributions BEGIN SELECT RAISE(ABORT, 'exec_attributions is append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS exec_attributions_append_only_d BEFORE DELETE
+    ON exec_attributions BEGIN SELECT RAISE(ABORT, 'exec_attributions is append-only'); END;
+    """
+
+    @staticmethod
+    def _has_attributions(c: sqlite3.Connection) -> bool:
+        return c.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                         "AND name='exec_attributions'").fetchone() is not None
+
+    def attributed_quantity(self, broker_exec_id: str,
+                            c: sqlite3.Connection | None = None) -> int:
+        """What operators have attributed of one broker execution so far, to every idea."""
+        if c is None:
+            with self.tx() as conn:
+                return self.attributed_quantity(broker_exec_id, conn)
+        if not self._has_attributions(c):
+            return 0
+        return c.execute("SELECT COALESCE(SUM(quantity),0) FROM exec_attributions "
+                         "WHERE broker_exec_id=?", (broker_exec_id,)).fetchone()[0]
+
+    def allocation(self, broker_exec_id: str, idea_id: str,
+                   c: sqlite3.Connection | None = None) -> int | None:
+        """The quantity already allocated of ``broker_exec_id`` to ``idea_id`` (None: none)."""
+        if c is None:
+            with self.tx() as conn:
+                return self.allocation(broker_exec_id, idea_id, conn)
+        if not self._has_attributions(c):
+            return None
+        row = c.execute("SELECT quantity FROM exec_attributions WHERE broker_exec_id=? AND "
+                        "idea_id=?", (broker_exec_id, idea_id)).fetchone()
+        return row[0] if row else None
+
+    def attributed_exec_ids(self) -> set[str]:
+        """Every broker execution an operator has attributed, in whole or in part."""
+        with self.tx() as c:
+            if not self._has_attributions(c):
+                return set()
+            return {r[0] for r in c.execute("SELECT DISTINCT broker_exec_id "
+                                            "FROM exec_attributions")}
+
+    def attributed_ideas(self) -> set[str]:
+        """Every idea an operator has attributed an execution to."""
+        with self.tx() as c:
+            if not self._has_attributions(c):
+                return set()
+            return {r[0] for r in c.execute("SELECT DISTINCT idea_id FROM exec_attributions")}
+
+    def attributions(self) -> list[dict]:
+        with self.tx() as c:
+            if not self._has_attributions(c):
+                return []
+            return [dict(r) for r in c.execute("SELECT * FROM exec_attributions ORDER BY rowid")]
+
+    def ensure_attributions(self) -> None:
+        """Create the attribution table if it does not exist yet (its own transaction, before
+        the one that writes an attribution: a script cannot run inside a transaction)."""
+        with self.tx() as c:
+            if not self._has_attributions(c):
+                c.executescript(self.ATTRIBUTION_SCHEMA)
+
+    def record_attribution(self, c: sqlite3.Connection, *, fill_exec_id: str,
+                           broker_exec_id: str, request_id: str, idea_id: str, quantity: int,
+                           price: Decimal, executed_at: datetime, at: datetime) -> None:
+        """Inside the caller's transaction, with the fill it created (``apply_fill``); the
+        table must exist (``ensure_attributions``)."""
+        c.execute(
+            "INSERT INTO exec_attributions (fill_exec_id,broker_exec_id,request_id,idea_id,"
+            "quantity,price,executed_at,at) VALUES (?,?,?,?,?,?,?,?)",
+            (fill_exec_id, broker_exec_id, str(request_id), idea_id, quantity, str(price),
+             executed_at.isoformat(), at.isoformat()),
+        )
+
     # ------------------------------------------------------------------ declared fills (F10)
 
     def declared_fills(self, states=("DECLARED", "PARTIAL")) -> list[dict]:
@@ -774,6 +892,29 @@ class ExecutionStore:
             args.append(order_ref)
         with self.tx() as c:
             return c.execute(sql, args).rowcount
+
+    def open_exception_refs(self, kinds: tuple[str, ...]) -> list[tuple[str, str | None, str | None]]:
+        """(kind, idea_id, order_ref) of every open record of these kinds, in one query."""
+        if not kinds:
+            return []
+        marks = ",".join("?" * len(kinds))
+        with self.tx() as c:
+            rows = c.execute(
+                "SELECT kind, idea_id, order_ref FROM exec_exceptions "
+                f"WHERE resolved_at IS NULL AND kind IN ({marks})", kinds,
+            ).fetchall()
+        return [(r["kind"], r["idea_id"], r["order_ref"]) for r in rows]
+
+    def update_exception_detail(self, kind: str, detail: str, *, idea_id: str | None = None,
+                                order_ref: str | None = None) -> bool:
+        """Replace the text of the open record of ``kind`` for this idea/order (True when it
+        changed). Used only where a record's text must follow its condition."""
+        with self.tx() as c:
+            return c.execute(
+                "UPDATE exec_exceptions SET detail=? WHERE kind=? AND idea_id IS ? AND "
+                "order_ref IS ? AND resolved_at IS NULL AND detail != ?",
+                (detail, kind, idea_id, order_ref, detail),
+            ).rowcount > 0
 
     def exceptions(self, *, open_only: bool = False) -> list[ExceptionRecord]:
         with self.tx() as c:

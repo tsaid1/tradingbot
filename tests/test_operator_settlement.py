@@ -542,6 +542,14 @@ def test_every_exception_kind_has_an_operator_class():
         C.SETTLED_INTENT_CONTRADICTED, C.SETTLEMENT_DIFFERS_FROM_BROKER, C.EXIT_WHILE_ENTRY_UNKNOWN,
         C.PROTECTIVE_TARGET_NOT_REPLACED, C.EXIT_SEEN_AFTER_ITS_END,
         C.EXIT_CANCELLED_TO_CONFIRM_END, C.EXIT_CANCEL_UNCONFIRMED,
+        # The resend fix (review S2): three new kinds, each with its operator class.
+        C.UNKNOWN_OUTCOME_EXIT_NOT_RESENT, C.EXIT_FOUND_BEFORE_RESEND, C.SURPLUS_EXIT_ORDER,
+        # Round 2: the surplus cancel's own kind (review S1) and the owner's two decisions.
+        C.SURPLUS_EXIT_CANCEL_UNCONFIRMED, C.EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT,
+        C.STOP_WITHHELD_AFTER_SETTLEMENT,
+        # Rule R (DECIDED 61, 62): the replacement not sent, and the one alert for held shares
+        # without a working stop.
+        C.EXIT_REPLACEMENT_NOT_SENT, C.HELD_WITHOUT_WORKING_STOP,
     }
     assert opened <= kinds
     assert opened == set(cat.EXCEPTION_ACTIONS)

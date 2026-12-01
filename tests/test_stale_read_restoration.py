@@ -910,11 +910,14 @@ def test_an_exit_still_listed_among_the_open_orders_is_not_shown_ended(tmp_path)
     h.coord.close()
 
 
-def test_a_revived_exit_concluded_absent_by_inference_then_halted_gets_no_stop(tmp_path):
-    """The evidence rule after a revival, and review N1: the revived close leaves the open orders
-    with no completed-orders row, only no-trace lookups conclude it absent, the resend is halted.
-    A HALTED end is the bot's own decision, not broker evidence: no EXIT_ENDED_AGAIN, no cancel,
-    no stop; EXIT_SEEN_AFTER_ITS_END stays open (its text holds) with UNPROTECTED_POSITION."""
+def test_a_revived_exit_that_vanishes_is_never_resent_and_gets_no_stop(tmp_path):
+    """The evidence rule after a revival, and review N1, changed on purpose by the resend fix
+    (review S2): the revived close leaves the open orders with no completed-orders row. Before
+    the fix no-trace lookups concluded it absent and it was resent (here halted). Now it is never
+    sent again: the bot asks the broker to cancel it (the cancel reaches it, but the broker still
+    shows nothing), then the broker answers not found, and it is held back for good
+    (EXIT_NOT_RESENT, UNKNOWN_OUTCOME_EXIT_NOT_RESENT for the operator to settle). No
+    EXIT_ENDED_AGAIN, no stop; EXIT_SEEN_AFTER_ITS_END stays open (its text holds)."""
     h = harness(tmp_path)
     opened(h)
     out = close(h, "REJECT")
@@ -931,11 +934,61 @@ def test_a_revived_exit_concluded_absent_by_inference_then_halted_gets_no_stop(t
         h.coord.recover()
         assert not stops(h)
         marks_equal_journal(h)
-    assert h.coord.intent(out.order_ref).state == IntentState.HALTED
-    assert "NO_TRACE_AT_BROKER" in h.events(out.order_ref)
+    assert h.coord.intent(out.order_ref).state == IntentState.UNRESOLVED
+    assert "NO_TRACE_AT_BROKER" not in h.events(out.order_ref)
+    assert h.events(out.order_ref).count("EXIT_NOT_RESENT") == 1 and h.broker.submit_calls == 3
     assert count(h, EXIT_ENDED_AGAIN) == 0 and count(h, EXIT_REVIVED_CANCEL_REQUESTED) == 0
-    assert EXIT_SEEN_AFTER_ITS_END in kinds(h) and UNPROTECTED_POSITION in kinds(h)
-    assert h.coord._refresh_exit_marks()[out.order_ref].inferred_absent
+    assert EXIT_SEEN_AFTER_ITS_END in kinds(h) and "UNKNOWN_OUTCOME_EXIT_NOT_RESENT" in kinds(h)
+    assert [o.status.value for o in h.broker.orders_with_ref(out.order_ref)] == ["Cancelled"]
+    h.coord.close()
+
+
+def test_a_revived_exit_held_back_then_settled_gets_its_stop_only_on_broker_evidence(tmp_path):
+    """The owner's settlement rule (resend fix, round 2) for a revived exit: held back for good as
+    above, then settled CANCELLED by the operator while the broker still hides it. No stop:
+    STOP_WITHHELD_AFTER_SETTLEMENT leaves protection to the operator and says why (the order
+    was seen working after its end; no cancel the bot confirmed has ended it). Once the broker
+    shows the order's terminal row, the bot's own cancel is confirmed, the end is recorded, and
+    only then does the stop come back; the record resolves."""
+    from tradingbot.execution import operator_catalog as cat
+    from tradingbot.execution import settlement
+    h = harness(tmp_path)
+    opened(h)
+    out = close(h, "REJECT")
+    flip(h, out.order_ref, "Submitted")
+    step(h)
+    b = h.broker
+    real_open, real_done = b.open_orders, b.completed_orders
+    hide = {"on": True}
+    b.open_orders = lambda: [o for o in real_open()
+                             if not hide["on"] or o.order_ref != out.order_ref]
+    b.completed_orders = lambda since=None: [o for o in real_done(since)
+                                             if not hide["on"] or o.order_ref != out.order_ref]
+    for _ in range(8):
+        h.clock.advance(5)
+        h.coord.recover()
+    assert h.events(out.order_ref).count("EXIT_NOT_RESENT") == 1 and not stops(h)
+    res = settlement.settle_intent(
+        h.coord, request_id="inv-rq-quince", order_ref=out.order_ref, outcome="CANCELLED",
+        confirmation=cat.settle_phrase(out.order_ref, "CANCELLED"),
+        note="invented: cancelled, says the hazel desk", operator="inv-op-larch")
+    assert res.status == "APPLIED", res.reasons
+    for _ in range(3):
+        h.clock.advance(5)
+        h.coord.recover()
+        assert not stops(h)
+    [rec] = [e for e in h.coord.store.exceptions(open_only=True)
+             if e.kind == "STOP_WITHHELD_AFTER_SETTLEMENT"]
+    assert "seen working after its end" in rec.detail and "left to you" in rec.detail
+    hide["on"] = False
+    for _ in range(3):
+        h.clock.advance(5)
+        h.coord.recover()
+    assert count(h, EXIT_CANCELLED_TO_CONFIRM_END) == 1 and len(stops(h)) == 1
+    assert "STOP_WITHHELD_AFTER_SETTLEMENT" not in kinds(h)
+    ev = h.events(out.order_ref)  # the last stop placed comes after the confirmed cancel
+    assert max(i for i, e in enumerate(ev) if e == "PROTECTIVE_STOP_REPLACED") \
+        > ev.index("CANCEL_CONFIRMED")
     h.coord.close()
 
 
@@ -1154,11 +1207,16 @@ def test_c1_an_unconfirmed_cancel_clears_when_the_close_fills_and_the_idea_is_fl
     h.coord.close()
 
 
-def test_c1_an_unconfirmed_cancel_clears_when_the_idea_is_flat_and_the_order_not_listed(
-        tmp_path):
-    """The idea is flattened by the publisher's new close while the revived close's cancel is
-    unconfirmed and the old order is not listed: the record resolves (the bot has nothing left
-    to watch for that idea)."""
+def test_c1_a_publisher_close_beside_an_unconfirmed_cancel_is_refused_and_alerted(tmp_path):
+    """Changed on purpose by the owner's decision on review c20a (resend fix, round 2). Before, the
+    publisher's new close was sent while the revived close's cancel was unconfirmed and the old
+    order was not listed; it flattened the idea and the record resolved (review C1). If the hidden
+    order was in fact alive, the two together could reverse the account. Now the earlier exit's
+    last known unfilled quantity counts as committed: the new close is refused (nothing sent,
+    EXIT_NOT_NETTED with UNCONFIRMED_EXIT_WOULD_OVERCOMMIT), and since no stop works for the 2
+    held, EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT opens at once with the held quantity, the
+    unresolved order and the action. When the next cancel is confirmed (it ends the hidden order),
+    the stop comes back and that record resolves; the account never reverses."""
     h = harness(tmp_path)
     opened(h)
     out = close(h, "REJECT")
@@ -1169,16 +1227,23 @@ def test_c1_an_unconfirmed_cancel_clears_when_the_idea_is_flat_and_the_order_not
     h.broker.script_next_cancel("REJECT")
     confirm_reads(h)
     assert EXIT_CANCEL_UNCONFIRMED in kinds(h)
-    assert h.execute("c9", action("close9", Action.CLOSE, idea="p1:open1")).state == \
-        IntentState.FILLED
-    step(h)
-    assert held(h) == 0 and EXIT_CANCEL_UNCONFIRMED not in kinds(h)
-    # The count goes on; the next cancel is confirmed (it ends the hidden order at the broker)
-    # while the idea is flat: journaled, but no record is raised for a flat idea (review C2).
+    late = h.execute("c9", action("close9", Action.CLOSE, idea="p1:open1"))
+    assert late.state == IntentState.REFUSED
+    assert any(r.startswith("UNCONFIRMED_EXIT_WOULD_OVERCOMMIT") for r in late.reasons)
+    assert held(h) == 2 and beyond_position(h) <= 0
+    [alert] = [e for e in h.coord.store.exceptions(open_only=True)
+               if e.kind == "EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT"]
+    assert alert.detail.startswith("2 of 2 ") and out.order_ref in alert.detail[:300]
+    assert "Action:" in alert.detail[:300]
+    assert h.events().count("EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT") == 1
+    # The count goes on; the next cancel is confirmed (it ends the hidden order at the broker):
+    # the revived exit's end is confirmed, its stop comes back, and the alert resolves.
     confirm_reads(h)
     assert count(h, EXIT_REVIVED_CANCEL_REQUESTED) == 2
     assert count(h, EXIT_CANCELLED_TO_CONFIRM_END) == 1
-    assert not any(e.kind == EXIT_CANCELLED_TO_CONFIRM_END for e in h.coord.store.exceptions())
+    step(h)
+    assert [o.remaining for o in stops(h)] == [2] and held(h) == 2
+    assert "EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT" not in kinds(h)
     h.coord.close()
 
 

@@ -16,6 +16,11 @@ from tradingbot.runtime.lifecycle import _kv, _ro, _rows, contract_label
 from tradingbot.runtime.notify import read_alerts_file
 
 UNRESOLVED = ("RECORDED", "UNRESOLVED")
+# The records that name the operator releases (the owner's decision 61, point 3): an exit of
+# unknown outcome held back, or settled without a fill and not proven ended.
+RELEASE_KINDS = ("UNKNOWN_OUTCOME_EXIT_NOT_RESENT", "STOP_WITHHELD_AFTER_SETTLEMENT",
+                 "OPERATOR_SETTLEMENT_UNVERIFIED")
+EXITS = ("REDUCE", "CLOSE")
 
 
 def _age(at: str | None, now: datetime) -> float | None:
@@ -91,6 +96,11 @@ def load_register(config: RuntimeConfig, now: datetime | None = None) -> dict:
             "detail": e["detail"],
             "resolved_at": e["resolved_at"],
         }
+        exit_ref = (by_ref.get(e["order_ref"] or "") or {}).get("action") in EXITS
+        if e["kind"] in RELEASE_KINDS and exit_ref:
+            row["release_confirmation"] = cat.release_phrase(e["order_ref"])
+            row["attribute_confirmation"] = (
+                f"{cat.attribute_hint(e['idea_id'])} (your own executions)")
         (history if e["resolved_at"] else open_items).append(row)
     unresolved = []
     for i in intents:
@@ -112,6 +122,8 @@ def load_register(config: RuntimeConfig, now: datetime | None = None) -> dict:
                 "instruction": cat.UNRESOLVED_INTENT_ACTION[1],
                 "confirmation": {o: cat.settle_phrase(i["order_ref"], o)
                                  for o in cat.SETTLEMENT_OUTCOMES},
+                **({"release_confirmation": cat.release_phrase(i["order_ref"])}
+                   if i["action"] in EXITS else {}),
             }
         )
     for s in signals:

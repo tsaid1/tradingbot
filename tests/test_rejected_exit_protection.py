@@ -24,6 +24,7 @@ from decimal import Decimal
 
 import pytest
 from execution_harness import SYMBOL, Harness, action, open_action
+from test_exit_resend_hidden_original import legacy  # noqa: F401 (a fixture)
 
 from tradingbot.execution import operator_catalog as cat
 from tradingbot.execution.broker import BrokerError, OrderSide, OrderType
@@ -454,8 +455,9 @@ def test_a_failed_sync_places_nothing(tmp_path):
 # ---------------------------------------------------------------- F: exit of unknown outcome
 
 
-def test_nothing_is_placed_while_the_close_is_of_unknown_outcome_and_the_resend_still_works(
-        tmp_path):
+def test_nothing_is_placed_while_the_close_is_of_unknown_outcome_and_never_resent(tmp_path):
+    # Rule R (DECIDED 61): the close of unknown outcome is never sent again under its ref (before:
+    # the no-trace resend); nothing is placed beside it meanwhile.
     h = two(tmp_path)
     opened(h)
     first = close(h, behaviour="LOST_ACK_NOT_PLACED")
@@ -465,15 +467,17 @@ def test_nothing_is_placed_while_the_close_is_of_unknown_outcome_and_the_resend_
         h.broker.set_quote(SYMBOL, "49.98", "50.02")
         h.coord.recover()
         assert not (stops(h) and live_exit(h)), "a stop beside an exit that may be live"
-    assert h.broker.submit_calls == 3  # the existing no-trace resend, unchanged
-    assert h.coord.intent(first.order_ref).state == IntentState.FILLED
-    assert not stops(h) and h.coord.ledger()[0].quantity == 0
+    assert h.broker.submit_calls == 2  # bracket, close: nothing sent again
+    assert h.coord.intent(first.order_ref).state == IntentState.UNRESOLVED
+    assert not stops(h) and h.coord.ledger()[0].quantity == 2
     assert "PROTECTIVE_STOP_REPLACE_SUBMIT" not in h.events()
     h.coord.close()
 
 
+@pytest.mark.usefixtures("legacy")
 def test_a_resent_close_that_is_rejected_after_no_trace_does_not_get_the_stop_back(tmp_path):
-    """Review SHOULD FIX 1: the first attempt's absence is only inferred from no-trace lookups,
+    """A journal written before rule R (``legacy``: 1fd724c's resend replayed). Review SHOULD FIX
+    1: the first attempt's absence is only inferred from no-trace lookups,
     so the resend's rejection proves nothing about it: no stop, UNPROTECTED_POSITION open as on
     main, and one journal row says why."""
     h = two(tmp_path)
@@ -731,12 +735,14 @@ def _no_stop_reason(h: Harness, ref: str) -> list[str]:
             if e.event == "PROTECTIVE_STOP_NOT_REPLACED"]
 
 
-@pytest.mark.parametrize("seen_before_fill", [True, False], ids=["l03", "l03b"])
-def test_a_halted_resend_after_no_trace_places_no_stop_and_the_ghost_close_ends_flat(
-        tmp_path, seen_before_fill):
-    """Review l03 / l03b: the close is placed, its ack lost, the broker does not report it; the
-    no-trace resend is halted. Before round 2 a full stop came back beside the hidden close and
-    both filled (-2). Now nothing is placed and the account ends flat, as on main."""
+def test_a_hidden_close_is_cancelled_before_any_resend_and_its_stop_comes_back(tmp_path):
+    """Review l03, changed on purpose by the resend fix (review S2): the close is placed, its ack
+    lost, the broker reports nothing of it; the halt is on. Before the fix the no-trace resend
+    was halted and the hidden close stayed live (the account ended flat only because it filled).
+    Now, before any resend, the bot asks the broker to cancel it: the cancel reaches the hidden
+    order, nothing is sent while the broker still shows nothing (UNKNOWN_OUTCOME_EXIT_NOT_RESENT),
+    and once the broker shows it cancelled it is adopted, never sent again, and its stop comes
+    back; the price then falls through that stop and the account ends flat."""
     h = two(tmp_path)
     opened(h)
     hidden = {_close_ref()}
@@ -747,26 +753,63 @@ def test_a_halted_resend_after_no_trace_places_no_stop_and_the_ghost_close_ends_
         h.clock.advance(5)
         h.coord.recover()
     intent = h.coord.intent(_close_ref())
-    assert intent.state == IntentState.HALTED
-    assert not stops(h) and UNPROTECTED_POSITION in kinds(h)
-    assert len(_no_stop_reason(h, _close_ref())) == 1
-    if seen_before_fill:
-        hidden.clear()
-        h.clock.advance(5)
-        h.coord.sync()
-        assert not stops(h)
-    h.broker.fill(_close_ref())
-    _falls(h)
+    assert intent.state == IntentState.UNRESOLVED and intent.attempts == 1
+    assert "UNKNOWN_OUTCOME_EXIT_NOT_RESENT" in kinds(h) and not stops(h)
+    assert [o.status.value for o in h.broker.orders_with_ref(_close_ref())] == ["Cancelled"]
     hidden.clear()
+    h.clock.advance(5)
+    h.coord.recover()
+    assert h.coord.intent(_close_ref()).state == IntentState.CANCELLED
+    # Rule R: its end is proven, but the halt keeps the replacement back (nothing is recorded or
+    # sent while the halt file exists); the stop is back meanwhile.
+    assert "EXIT_FOUND_BEFORE_RESEND" not in kinds(h)
+    assert h.coord.intent(_close_ref() + ".R1") is None
+    assert "UNKNOWN_OUTCOME_EXIT_NOT_RESENT" not in kinds(h)
+    assert [o.remaining for o in stops(h)] == [2]
+    _falls(h)
     h.coord.sync()
     assert _held(h) == 0 and h.coord.ledger()[0].quantity == 0
-    assert "LEDGER_REVERSAL" not in kinds(h)
-    assert len(_no_stop_reason(h, _close_ref())) == 1  # one row, once
+    assert "LEDGER_REVERSAL" not in kinds(h) and h.broker.submit_calls == 3  # open, close, stop
     h.coord.close()
 
 
-def test_a_resend_refused_for_lack_of_a_quote_places_no_stop_and_ends_flat(tmp_path):
-    """Review l04: the same hidden close; the resend is refused at the re-price (no quote)."""
+def test_a_hidden_close_that_filled_unseen_is_not_resent_beside_a_flat_broker(tmp_path):
+    """Review l03b, changed on purpose (review S2, then rule R): the hidden close fills while the
+    broker still reports nothing of it; at the decision its cancel is answered not found and the
+    broker still shows no trace: under rule R it is held back (never sent again), counted as
+    working, so no stop is placed beside it. Once the fill is reported it is adopted and the
+    ledger is flat; nothing reversed."""
+    h = two(tmp_path)
+    opened(h)
+    hidden = {_close_ref()}
+    _ghost(h, hidden)
+    close(h, behaviour="LOST_ACK_PLACED_RESTING")
+    h.broker.fill(_close_ref())
+    _falls(h)
+    h.halt()
+    for _ in range(4):
+        h.clock.advance(5)
+        h.coord.recover()
+    intent = h.coord.intent(_close_ref())
+    assert intent.state == IntentState.UNRESOLVED
+    assert "NO_TRACE_AT_BROKER" not in h.events(_close_ref())
+    assert not stops(h) and "UNKNOWN_OUTCOME_EXIT_NOT_RESENT" in kinds(h)
+    hidden.clear()
+    h.clock.advance(5)
+    h.coord.recover()
+    assert h.coord.intent(_close_ref()).state == IntentState.FILLED
+    assert _held(h) == 0 and h.coord.ledger()[0].quantity == 0
+    assert "LEDGER_REVERSAL" not in kinds(h) and not _no_stop_reason(h, _close_ref())
+    h.coord.close()
+
+
+def test_a_hidden_close_is_cancelled_before_its_re_price_and_its_stop_comes_back(tmp_path):
+    """Review l04, changed on purpose (review S2): the same hidden close, older than the re-price
+    age, with no usable quote. Before the fix the resend was refused at the re-price and the
+    hidden close stayed live. Now the cancel before any resend comes first and reaches the hidden
+    order; once the broker shows it cancelled it is adopted. Rule R, decision 2: its end is
+    then proven by the broker and the publisher's close is sent once more under the replacement
+    ref, priced from the fresh quote: the idea is flat (before: the stop came back)."""
     h = two(tmp_path)
     opened(h)
     hidden = {_close_ref()}
@@ -777,18 +820,15 @@ def test_a_resend_refused_for_lack_of_a_quote_places_no_stop_and_ends_flat(tmp_p
     h.broker.set_quote(SYMBOL, None, None)
     h.clock.advance(125)
     h.coord.recover()
-    assert h.coord.intent(_close_ref()).state == IntentState.REFUSED
+    assert h.coord.intent(_close_ref()).state == IntentState.UNRESOLVED
+    assert "EXIT_REPRICED" not in h.events(_close_ref())
     h.broker.set_quote(SYMBOL, "49.98", "50.02")
-    h.clock.advance(5)
-    h.coord.sync()
-    assert not stops(h) and UNPROTECTED_POSITION in kinds(h)
     hidden.clear()
     h.clock.advance(5)
-    h.coord.sync()
-    h.broker.fill(_close_ref())
-    _falls(h)
-    h.coord.sync()
-    assert _held(h) == 0 and h.coord.ledger()[0].quantity == 0
+    h.coord.recover()
+    assert h.coord.intent(_close_ref()).state == IntentState.CANCELLED
+    assert h.coord.intent(_close_ref() + ".R1").state == IntentState.FILLED
+    assert _held(h) == 0 and h.coord.ledger()[0].quantity == 0 and not stops(h)
     h.coord.close()
 
 
@@ -821,9 +861,13 @@ def test_a_lost_ack_settled_by_the_broker_record_gets_its_stop_back(tmp_path):
 
 
 def test_an_operator_settlement_lets_the_stop_back_and_a_ghost_then_cancels_it(tmp_path):
-    """The operator declares the hidden close NOT_AT_BROKER (a human's broker check): the stop
-    comes back. When the close then shows up, the existing contradiction path makes it live
-    again and the stop is cancelled beside it; it fills; the account ends flat (review l05)."""
+    """The operator declares the hidden close NOT_AT_BROKER. Changed on purpose by the owner's
+    decision on the stop after a manual settlement (resend fix, round 2): a settlement alone
+    never places a stop, and the broker shows no terminal record of that close, so the stop
+    stays away and STOP_WITHHELD_AFTER_SETTLEMENT leaves protection to the operator (before, the
+    stop came back on the declaration alone, beside a close that was in fact alive). When the
+    close then shows up, the existing contradiction path makes it live again; it fills; the
+    account ends flat (review l05)."""
     from tradingbot.execution import settlement as S
     h = two(tmp_path)
     opened(h)
@@ -837,7 +881,7 @@ def test_an_operator_settlement_lets_the_stop_back_and_a_ghost_then_cancels_it(t
                         note="invented: nothing under that ref", operator="inv-operator")
     assert r.status == "APPLIED"
     h.coord.sync()
-    assert len(stops(h)) == 1
+    assert not stops(h) and "STOP_WITHHELD_AFTER_SETTLEMENT" in kinds(h)
     hidden.clear()
     h.clock.advance(5)
     h.coord.sync()

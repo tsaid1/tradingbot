@@ -11,7 +11,11 @@ from datetime import datetime
 from tradingbot.execution import settlement
 from tradingbot.execution.broker import BrokerError, BrokerIdentityError, session_identity
 from tradingbot.execution.coordinator import ExecutionCoordinator
-from tradingbot.execution.operator_catalog import acknowledge_signal_phrase, lockout_phrase
+from tradingbot.execution.operator_catalog import (
+    acknowledge_signal_phrase,
+    lockout_phrase,
+    parse_executions,
+)
 from tradingbot.runtime import operator_actions as Q
 from tradingbot.runtime.store import RuntimeStore
 
@@ -81,6 +85,16 @@ def _apply_one(coord, store: RuntimeStore, req: dict, expected_account: str, clo
     if action == Q.ACKNOWLEDGE:
         return settlement.acknowledge_exception(
             coord, exc_id=int(req["target"]), kind=req["kind"] or "", **common
+        )
+    if action == Q.RELEASE:
+        return settlement.release_exit_absent(coord, order_ref=req["target"], **common)
+    if action == Q.ATTRIBUTE:
+        try:
+            executions = parse_executions(req["outcome"] or "")
+        except ValueError:  # refused when it was queued; never applied half-read
+            return settlement.OperatorResult(status="REFUSED", reasons=["EXECUTIONS_MALFORMED"])
+        return settlement.attribute_executions(
+            coord, idea_id=req["target"], executions=executions, **common
         )
     if action == Q.ACKNOWLEDGE_SIGNAL:
         return _acknowledge_signal(store, req, clock)
