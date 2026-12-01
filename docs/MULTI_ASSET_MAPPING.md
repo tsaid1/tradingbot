@@ -35,7 +35,8 @@ ETF. An entry states:
 | `roll` | `business_days_before` the roll date, and `action = "FLATTEN"` |
 | `basis_shift` | `max_abs_basis`, `max_age_seconds` and `scale_ratio` (for BASIS_SHIFT, or for a backstop). `scale_ratio` must be declared and must be exactly `1`: any other ratio is UNSUPPORTED |
 | `reference_trigger` | `released_order_type = "MKT"`, the `reference_hours` when the reference updates, and `require_backstop` |
-| `entry_rule`, `entry_anchor` | `EXPLICIT_ENTRY_ONLY` (default) or `REFERENCE_AS_COLLAR` with its required limits `max_adverse_move`, `max_favourable_move` (`"2.5"` in the anchor's own price units, or `"0.5%"` of it), `max_signal_age_seconds`, `anchor_scope`, `max_quote_age_seconds` and `environment = "PAPER"`. See "Entry rule" below |
+| `entry_rule`, `entry_anchor` | `EXPLICIT_ENTRY_ONLY` (default) or `REFERENCE_AS_COLLAR` with its required limits `max_adverse_move`, `max_favourable_move` (`"2.5"` in the anchor's own price units, or `"0.5%"` of it), `max_signal_age_seconds`, `anchor_scope`, `max_quote_age_seconds` and `environment = "PAPER"`. See "Entry rule" below. What-if files only: `reference_price = "LAST"` with `max_reference_last_age_seconds` (see "What-if only: an index reference by its last price") |
+| `max_stop_distance_from` | What-if files only: `"STATED_LEVEL"` (today's measure) or `"LIVE_REFERENCE"`, what an anchored entry's `max_stop_distance` is measured from (see "What-if only: an index reference by its last price") |
 | `level_contract_rule` | `EXPLICIT_MONTH_ONLY` (default) or `FRONT_MONTH`, for a DIRECT future whose levels are a futures series. See "Level contract rule" below |
 
 A family with no entry is marked `UNSUPPORTED_INSTRUMENT_MAPPING`. An entry that is not approved is
@@ -93,7 +94,9 @@ the execution series or a stock family that is not its own ticker (unless `same_
 with a reason), an index, spot or CFD reference with a stock or ETF execution under DIRECT,
 BASIS_SHIFT or a backstop (their price scales differ), BASIS_SHIFT rules without
 `scale_ratio = 1`, a selection rule that would pick a contract already in its roll window, or an
-option that is not DIRECT, or a file with a top-level `what_if` key. A `what_if` file is an offline
+option that is not DIRECT, a what-if-only key (`max_stop_distance_from`, `explicit_entries`, `entry_anchor`
+`reference_price`, `max_reference_last_age_seconds`) in a file that is not marked `what_if`
+(`WhatIfMappingRefused`, whatever the key's value), or a file with a top-level `what_if` key. A `what_if` file is an offline
 analysis aid (an invented mapping for a historical replay), never an owner's approval: only a caller
 that passes `allow_what_if=True` may load it, `RuntimeService` accepts it only with
 `allow_what_if_mapping=True` and a replay-file source, and `build_service` and the scripts never
@@ -720,6 +723,275 @@ actions."
   on both paths: its shadow placeholder is capitalised, so "...<such a word> is near 12.40." holds
   like "Qorvex sits near 12.40.".
 
+## What-if only: an index reference by its last price
+
+**Simulation only, never a service.** The owner approved an S&P 500 setup FOR SIMULATION on 1
+December 2026 (DECIDED 64: the cash index SPX as the reference, SPY shares as the vehicle) and, the
+same day, a separate simulation-only change so that the product can run it (DECIDED 66): "Use the
+timestamped live SPX last as the reference, up to five seconds old. Require live SPY bid and ask,
+each up to three seconds old. Measure the 3% stop distance from that live SPX value." Without the
+change the anchored entry can never run on an index: it needs the reference as a bid and an ask,
+each with its own time, and an index publishes a last price only (`ENTRY_ANCHOR_QUOTE_SIDE_MISSING`,
+`LEG:REFERENCE`). Three keys add that, and a fourth (DECIDED 69) holds an explicit entry price
+under the fixture; nothing else:
+
+| Key | Where | Values | Effect |
+|---|---|---|---|
+| `reference_price` | `[entry_anchor]` | `"LAST"` only | The anchored entry reads the reference index by its timestamped LAST price. No reference bid or ask is needed. If the broker sends them, the anchor is not compared with them, but the stop-already-crossed check and the basis midpoint still use them (see "What the last rule does not change") |
+| `max_reference_last_age_seconds` | `[entry_anchor]` | a number above 0, at most the 5 s ceiling (`validator.ANCHOR_MAX_QUOTE_AGE_CEILING_SECONDS`); strict, no string, boolean, nan or infinity | The oldest the last may be, measured from the SERIES' update time (`BrokerQuote.updated_at`, the stamp all reference freshness is measured from). It is not a time of the last alone: a feed that moved that stamp on a bid or ask tick, or on an unchanged value, would make an old last look fresh. A last-specific time is open (not in this change) |
+| `max_stop_distance_from` | family level, beside `max_stop_distance` | `"STATED_LEVEL"` (today's measure) or `"LIVE_REFERENCE"` | What an anchored entry's `max_stop_distance` is measured from |
+| `explicit_entries` | family level | `"HOLD"` only | An OPEN or ADD carrying an explicit entry price is held at the mapping stage (`MAPPING_EXPLICIT_ENTRY_HELD`); see "An explicit entry price under the fixture: held" |
+
+`reference_price` and `max_reference_last_age_seconds` are stated together and only for a
+`REFERENCE_TRIGGER` family whose reference is an index (`IND`) with `entry_rule =
+"REFERENCE_AS_COLLAR"`. `max_stop_distance_from` needs `max_stop_distance`; `"LIVE_REFERENCE"` is
+only for `entry_rule = "REFERENCE_AS_COLLAR"` on a `REFERENCE_TRIGGER` family. Anything else
+refuses to load.
+
+**Where they are accepted.** Three locks in the code, each pinned by tests
+(`tests/test_index_last_anchor.py`), and a fourth by construction:
+
+1. `MappingPolicy` refuses an entry that states any of the four keys, whatever its value, unless
+   the file is marked `what_if` (`WhatIfMappingRefused`, naming the family and the keys); a policy
+   built in code without a what-if marker refuses them too.
+2. A `what_if` file is itself refused by every loader unless its caller passes `allow_what_if=True`;
+   `RuntimeService` accepts it only with `allow_what_if_mapping=True` and a replay-file source; the
+   service builder and the scripts never pass either (see "Loading fails closed" above).
+3. `MappingPolicy.check_mode` refuses an entry with any of the keys in any runtime mode but `"mock"`
+   (`mapping.WHAT_IF_KEY_MODES`): shadow mode is refused as well, and so is any future mode.
+   `RuntimeService.__init__` is the one place a policy that decides actions is built; it loads the
+   file once per process (`MappingPolicy.from_toml`), then calls `check_policy` and `check_mode`,
+   and never reloads it. A service built in shadow mode with this file, a what-if allowance and a
+   replay source is refused there; a mode other than mock or shadow is refused before the file is
+   read. The other places that load a mapping only read it, never decide, and never pass
+   `allow_what_if`, so a what-if file is refused there: the shadow watch list
+   (`runtime/app.shadow_watch_list`), the Execution page's coverage (`runtime/lifecycle`), the
+   mock multi-asset demonstration's coverage (`runtime/mock_multi_asset`) and the vocabulary page's
+   family list (`dashboard/pages/10_Vocabulary_Review.py`).
+4. The execution core, the broker adapters, settlement, reconciliation and the order-capable module
+   (`tradingbot.ibkr_orders`) are not changed and know nothing of the keys.
+
+**Absent, nothing changes.** With none of the keys every mapping loads, decides and is recorded byte
+for byte as before: a key that is not stated is left out of every dump of the entry (its recorded
+copy on an idea included) and of its gateway terms (`MarketTerms.anchor_reference_price`,
+`anchor_max_reference_last_age_seconds`, `max_stop_distance_from`: additive, None by default, and
+omitted from a dump when None, `models.WHAT_IF_TERMS`), and the gateway takes exactly the paths it
+took. The shipped `config/instrument_mapping.toml` states none of them and cannot.
+
+### The reference leg from the index's last
+
+With `reference_price = "LAST"`, the anchored entry (an OPEN or ADD as in "Entry rule") checks the
+index's last, in this order, each refusal a HOLD with its own code and `LEG:REFERENCE`:
+
+| The last | Otherwise |
+|---|---|
+| is LIVE (a delayed, frozen or unavailable value is never used) | `ENTRY_ANCHOR_REFERENCE_LAST_NOT_LIVE`, `QUALITY:<quality>` |
+| is present, finite and positive | `ENTRY_ANCHOR_REFERENCE_LAST_MISSING` |
+| carries an update time (the series' stamp, `updated_at`), with its UTC offset | `ENTRY_ANCHOR_REFERENCE_LAST_TIME_UNKNOWN` |
+| is not more than 0.5 s ahead of the clock (`ANCHOR_QUOTE_FUTURE_TOLERANCE_SECONDS`) | `ENTRY_ANCHOR_REFERENCE_LAST_FUTURE` |
+| is no older than `max_reference_last_age_seconds` (exactly the limit is accepted) | `ENTRY_ANCHOR_REFERENCE_LAST_STALE`, `MAX_AGE:<limit>` |
+
+Under the last rule the per-side check of the reference (`anchor_quote_problem` on the index's bid
+and ask, `LEG:REFERENCE`) is not run: that is what the rule removes. Every other check that applied
+to the reference still applies, so the stricter wins: the reference hours, before it
+(`REFERENCE_SERIES_NOT_UPDATING`); after it, the reference freshness rule at the service-wide
+`[policy] max_quote_age_seconds`, on the quote's receipt time and on the series' update time
+(`REFERENCE_QUOTE_NOT_FRESH` with `REFERENCE_QUOTE_STALE`, or `REFERENCE_QUOTE_CROSSED` for a
+two-sided index quote whose bid is above its ask; a locked quote passes, and no side's own age is
+checked); and the basis cap. The cap's VALUE is set in the fixture where it never binds, but its age
+and skew tests can: each quote no older than `max_basis_age_seconds` (5 s) and the execution quote's
+receipt and the index's update time no more than that apart (`BASIS_QUOTE_UNUSABLE`, with the leg's
+reason or `QUOTES_NOT_SIMULTANEOUS`). Set the policy's quote age and the basis age at least as long
+as the last's own limit, or they refuse first with their existing codes. For an anchored ADD the
+follow-up's existing reference check, at the policy's quote age, comes before the last's own.
+
+**What the last rule does not change.** If a broker ever sends a bid and an ask for the index, two
+existing checks still read them: the stop-already-crossed check at entry (a long's stop against the
+index BID, else the last) and the basis midpoint (bid and ask, else the last). A bid above the last
+could then pass a stop the last has already crossed, while the released exit fires on the last. In
+mock and in the harness the index carries a last only, so this cannot arise there; it is open (not
+in this change).
+
+The stated level R is then compared with the last, never with a bid or an ask, with the family's
+inclusive limits: for a long `R - max_favourable_move <= last <= R + max_adverse_move`
+(`ENTRY_ANCHOR_FAVOURABLE_MOVE`, `ENTRY_ANCHOR_ADVERSE_MOVE` otherwise); the fixture's 0.6 % and
+0.3 % give `0.994 x R <= last <= 1.003 x R`. The plan records the last as `anchor_live` with
+`anchor_series = "REFERENCE"`, and the approval carries `ENTRY_ANCHOR_REFERENCE_LAST`.
+
+**The execution leg, unchanged and separate.** The execution instrument's bid and ask keep the
+per-side rule of "Entry rule" at `max_quote_age_seconds` (LIVE, both sides, on tick, uncrossed, each
+side's own time no older than the limit, `LEG:EXECUTION`), at the gateway and again at the execution
+core before it sends. Under `reference_price = "LAST"` that age governs the execution quote only;
+the index has its own. Before, one age served both legs.
+
+**Everything else of the anchored entry is unchanged:** the single-market and whole-sentence rules
+that make a stated level an anchor, the signal age from publication (`max_signal_age_seconds`, on
+top of the policy's own, which acts first when it is the same 90 s: `SOURCE_STALE_OR_FUTURE`), the
+regular session, the long-only switch, the required protective stop on its protective side and not
+already crossed, the sizing caps, and the order: a LIMIT at the execution instrument's own ask (bid
+for a short), never a market order.
+
+### The stop distance from the live reference
+
+With `max_stop_distance_from = "LIVE_REFERENCE"`, an anchored OPEN's stop is measured from the live
+reference value the entry was decided on (`anchor_live`: the index's last under `reference_price =
+"LAST"`, otherwise the touch it was compared with), not from the stated level. The stated-level check
+(`PROTECTIVE_STOP_TOO_FAR_FROM_ENTRY`) is not applied; the stop must be within `max_stop_distance` of
+the live value, exactly the limit accepted (`PROTECTIVE_STOP_TOO_FAR_FROM_LIMIT`, `MAX:<limit>`,
+`FROM:LIVE_REFERENCE` otherwise). The approval carries `STOP_DISTANCE_FROM_LIVE_REFERENCE`. With
+`"STATED_LEVEL"`, or without the key, an anchored reference-trigger OPEN is measured from BOTH: first
+from the stated level (`PROTECTIVE_STOP_TOO_FAR_FROM_ENTRY`), then from the live value
+(`PROTECTIVE_STOP_TOO_FAR_FROM_LIMIT`, a check that existed before this change); `"LIVE_REFERENCE"`
+removes only the first. Measured
+both ways on the follow harness's invented input: a stop 2.58 % from the live index and 3.07 % from
+R is accepted with `"LIVE_REFERENCE"` and refused with `"STATED_LEVEL"` or without the key
+(`PROTECTIVE_STOP_TOO_FAR_FROM_ENTRY`); the reverse, 3.10 % from the live index and 2.91 % from R,
+is refused under both (`PROTECTIVE_STOP_TOO_FAR_FROM_LIMIT`). Not changed by the key: an explicit
+entry (its stop is measured from its own price), an anchored ADD on a reference trigger (already
+measured from the live value), and the execution core (which never checks a stop held in the
+reference series).
+
+### When the product cancels an unfilled remainder (reported, not changed)
+
+The owner's trial rule cancels an unfilled remainder at the earlier of publication + 90 s and the
+session close; the follow harness enforces that cutoff for fill credit. The product's own rule is
+unchanged by these keys: at every service cycle the execution core cancels an OPEN or ADD that is
+still working once its post is older than its validity, `min(execution.max_intent_age_seconds, the
+anchor's max_signal_age_seconds)`, measured from the publication on the service clock, strictly
+greater (`ExecutionCoordinator._entry_validity_seconds` and `_cancel_expired_entries`;
+`ENTRY_EXPIRED_UNFILLED`). For the fixture that is 90 s only while the runtime's
+`[execution] max_intent_age_seconds` is at least 90 (it is 120 in the mock values and the harness);
+a smaller runtime value would shorten it, and the fixture cannot set it. An explicit entry (no
+anchor) lives `max_intent_age_seconds` itself: 120 s in those values. So an anchored opening is
+cancelled at the first cycle strictly after publication + 90 s: with the 5 s cadence and cycles on
+publication + 5 s steps, at publication + 95 s. There is no cancel at the session close: an opening
+published 80 s before the close is still a working order at 16:00:00 and 16:00:10 (New York) and is
+cancelled at 16:00:15. Its stop and target conditions are cancelled with it. All three times are
+shown by the demonstration below (the simulated broker is told, through its own test control, to
+let the opening rest, since it otherwise fills an ask-priced limit at once).
+
+**Time in force.** The entry is sent as a DAY limit order (`TimeInForce.DAY`), its stop and target
+conditions as `protective_tif` (GTC by default). A real broker ends a DAY order at the end of its
+session whatever the product does; the simulated broker never does so on its own (only through its
+`expire_day_orders` test control), so in simulation the product's own cancel above is what ends an
+unfilled entry.
+
+A cancel at the session close could be had without the execution core: the gateway could record on
+the anchored plan an `anchor_max_signal_age_seconds` no longer than the seconds from the publication
+to the session's end, and the execution core already uses that plan value as the entry's validity
+(and for a never-submitted entry's recovery); the cancel would then land at the first cycle after
+the close. It could not be had from the mapping alone (its signal age is a fixed number, which would
+also shorten the entry window). It is not built: it changes the order path's gate, which needs its
+own decision and review.
+
+### An explicit entry price under the fixture: held
+
+The owner (DECIDED 64): "An explicit publisher limit or future condition retains its original
+meaning. Record it separately if the fixture cannot represent it." And (DECIDED 69): "Hold
+explicit-price entries in the approved fixture. If an open or add specifies an entry price,
+preserve the publisher's instruction and record it separately. It must not become an immediate SPY
+buy at the ask. A stated SPX reference level for an otherwise eligible 'open now' instruction
+still follows the approved anchor rule."
+
+**The key.** `explicit_entries = "HOLD"` (family level, what-if files only, `"HOLD"` its only value;
+listed in `mapping.WHAT_IF_FAMILY_KEYS`, so the what-if lock, the mock-only mode lock and the
+omission from every dump apply to it exactly as to the other three keys). The fixture sets it.
+`MappingPolicy._resolve` checks it right after the long-only check: an OPEN or an ADD whose
+`entry_reference` is set (an explicit entry price, as the interpreter read it) is held at the
+mapping stage with `MAPPING_EXPLICIT_ENTRY_HELD` (mapping status `UNRESOLVED`). The mark reaches
+the gateway as an ambiguity, so the action's outcome is `HOLD` with `SOURCE_AMBIGUITIES,
+MAPPING_EXPLICIT_ENTRY_HELD`: nothing is approved, priced, recorded as an intent or sent, wherever
+the stated price lies against the market (below, at or above it). An instruction that states both
+an explicit price and a reference level ("We are now long $SPX at 4980, 5000 now.") is read with
+the explicit price as its entry (ENTRY 4980, REFERENCE 5000 beside it) and is held the same way;
+the reference level is never used as its anchor.
+
+**Unchanged by the key.** An "open now" instruction that states only a reference level has no
+entry price and still follows the anchored entry exactly as before, every check, code and approval
+marker included; an ADD made by the anchored rule likewise. Exits (REDUCE, CLOSE), stop and target
+changes (MODIFY) and every other action are untouched. A future condition is held by the gateway as
+before (`CONDITIONAL_TRIGGER_NOT_IMPLEMENTED`). Without the key every decision is as before.
+
+**What is recorded of a held instruction.** Exactly what the product keeps of every held action,
+nothing more: the post's identity (source id, post id, revision), its text hash and its times
+(published, received, interpreted, decided) in `signals`; the action's row in `signal_actions`
+(action OPEN or ADD, timing, asset, side, mapping status `UNRESOLVED`, mapping reason
+`MAPPING_EXPLICIT_ENTRY_HELD`, family, status `HOLD`, the reasons, no order reference); an OPEN
+`SIGNAL_HOLD` exception in `runtime_exceptions` (the action id, the reasons, "OPEN not traded" or
+"ADD not traded") until a human resolves it; the replay ledger's outcome
+(`replay_actions.result_json`: `HOLD` and the reasons); and, for an OPEN, the interpreter's own view
+of the publisher's idea in its stored context (`kv` key `interpreter_context`: idea id, asset,
+side, opening time, stop and target, as for any opening it reads; that view has no entry price).
+The post's text and the stated entry price are not stored anywhere (no post text is ever
+journaled; a search of every table of a held run finds the price nowhere), so the instruction
+itself is preserved by its identity and hash, from which it can be found at its source; the follow
+harness records the owner's sealed reading of it separately. A later stop change or close that
+refers to the held idea binds to that view but finds no position (`REFERENCED_ACTIVE_IDEA_NOT_FOUND`)
+and sends nothing, as for any held opening.
+
+**What the product does WITHOUT the key** (kept pinned so that the difference stays visible): an
+OPEN carrying an explicit entry price is decided by the existing explicit path for a reference
+trigger. It is approved when the index (its ask, else its last) is within the policy's
+`max_price_deviation_pct` of the stated price (1 % in the mock values; `ENTRY_PRICE_COLLAR`
+otherwise), the index is fresh by the policy's quote age only, the stop is within
+`max_stop_distance` (3 %) of the STATED price, and the other checks of an explicit entry pass; it
+is then sent at once as a BUY of 2 SPY, a DAY limit at SPY's ask, which the simulator fills at
+once, and resting it would live `max_intent_age_seconds`. None of the approved terms applies (no
+range on the last, no index age of its own, no 3 s per-side check on SPY, the stop not from the
+live index), and "long $SPX at 4980" with the index at 5000 buys at once. Its approval carries
+`PAPER_OPEN` and `MAPPING_REFERENCE_TRIGGER` only.
+
+Pinned by `tests/test_index_last_anchor.py` (`test_an_explicit_open_is_held_wherever_its_price_lies`,
+`test_an_explicit_add_is_held`, `test_an_explicit_price_beside_a_reference_level_is_held`,
+`test_the_anchored_opening_is_not_held`, `test_exits_and_amendments_are_untouched_by_the_hold`,
+`test_the_hold_key_alone_is_locked_like_the_others`, and without the key
+`test_without_the_key_the_same_open_is_supported_as_before` and
+`test_without_the_hold_an_explicit_entry_is_sent_without_the_approved_terms`) and by
+`tests/test_index_last_anchor_demo.py` on the whole service path (the held scenarios, what is
+recorded, the explicit add after an anchored opening, the follow-ups that find no position, and
+the same entry without the key).
+
+### The fixture and the demonstration
+
+`fixtures/what_if/sp500_approved_setup.toml` is the approved setup as a what-if file: SPX (IND,
+CBOE) read by its last at most 5 s old; SPY shares, 2 per signal, at most 2 and 2,000 USD, long
+only; the anchored entry with 0.6 % favourable and 0.3 % adverse, 90 s, SPY sides 3 s; a required
+stop at most 3 % from the live index; the stop and the target index levels, each a market sale of
+SPY released when the index crosses it, no backstop; regular US hours, 09:30 to 16:00 New York,
+Monday to Friday, a fixed window that knows no holiday and no early close (for example, 24 December
+2026 closes at 13:00 and 25 December is closed; the fixture treats both as full days). The anchored
+rule needs a basis cap on a reference-series family; SPY and SPX differ by about 90 % of the index,
+so the fixture sets its value where it never binds (its age and skew tests still can, above). An
+explicit entry price is held (`explicit_entries = "HOLD"`, above). `tests/index_last_demo.py` runs
+it through the whole service path in mock mode on invented posts and simulated quotes, the index
+published as a last price only: `PYTHONPATH=src python tests/index_last_demo.py <empty folder>`. It
+shows the opening executed on a last-only index quote and two life cycles to a flat, reconciled end
+(the publisher's stop move and close; the index crossing the stop); each refusal with its code (the
+last 5.0 s and 5.1 s old, a SPY side 3.0 s and 3.1 s old, the range's two inclusive bounds and one
+tick outside each, the stop distance both ways, 90.0 s and 90.1 s, before the open and at the close,
+a short); the three cancel times above; and an explicit entry price under the fixture: held below,
+at and above the market, beside a reference level and as an ADD after an anchored opening, and,
+without the key, sent at once (above). `tests/test_index_last_anchor_demo.py` asserts every
+scenario. It lives under `tests/` because the scripts never load a what-if file.
+
+### What this does not change, and what a service would need
+
+Not changed: the cancel times (above); fill modelling (the simulator still fills an ask-priced limit
+at once, on the quote it was priced from: the owner's fill credit is the harness's); the dollar-risk
+gate under an owner's `[risk]` table, which still measures a reference-trigger idea from the stated
+level to the stop; the required basis cap; the 90 s source age of every action, a stop change
+included; the explicit-entry path without the key (above); the shipped mapping's entries (only its
+comments mention the keys); shadow mode and paper (the keys are refused there; nothing order-capable
+is touched).
+
+Before any service could use the keys the owner would have to approve, each separately: lifting the
+what-if lock (a code change, reviewed) and the mode lock for shadow; an SPX entry in his own mapping
+file with his approval line; for shadow mode, a change to the read-only quote mapping
+(`execution/shadow_quotes.py`), which today shows an index without a bid and an ask as UNAVAILABLE
+and stamps a last only by the adapter's wall-clock trade time, and the index stream itself (shadow
+mode resolves stocks and ETFs only); for paper, the S&P paper connection that DECIDED 64 left as a
+specification for later approval, and a paper experiment of its own.
+
 ## Level contract rule
 
 A DIRECT future whose levels are a futures series (its own, or `same_series`) is selected
@@ -805,7 +1077,11 @@ Approve the following for each family:
 * For a DIRECT future, whether a level without a month means the front contract (`FRONT_MONTH`).
 
 Then set `approved = true` (the TOML boolean) with `approved_by` and `approved_at`. The shipped file approves only the
-bond ETF. Its other entries are commented templates with placeholder values.
+bond ETF. Its other entries are commented templates with placeholder values. The what-if-only keys
+(`reference_price`, `max_reference_last_age_seconds`, `max_stop_distance_from`,
+`explicit_entries`) cannot be approved
+in this file at all: the loader refuses them outside a what-if file (see "What-if only: an index
+reference by its last price" for what the owner would have to approve first).
 
 ## To verify against the real broker (not done here)
 

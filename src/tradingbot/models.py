@@ -10,7 +10,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_serializer
 
 from tradingbot.risk.policy import RiskPolicy
 
@@ -169,6 +169,11 @@ class LegQuote(StrictModel):
     ask_at: datetime | None = None
 
 
+# WHAT-IF ONLY (DECIDED 66): the MarketTerms fields left out of every dump when unset.
+WHAT_IF_TERMS = ("anchor_reference_price", "anchor_max_reference_last_age_seconds",
+                 "max_stop_distance_from")
+
+
 class MarketTerms(StrictModel):
     """One mapping entry's terms, frozen for one decision, with the selected contract's rules."""
     family: str
@@ -223,6 +228,15 @@ class MarketTerms(StrictModel):
     anchor_max_basis_age_seconds: float | None = None
     # The oldest each side (bid, ask) of the live streaming quote may be at an anchored decision.
     anchor_max_quote_age_seconds: float | None = None
+    # WHAT-IF ONLY (additive; owner, 1 December 2026, DECIDED 66; simulation only): set only from a
+    # mapping file marked what_if. "LAST": the anchored entry reads the reference series by its
+    # timestamped last price, at most ``anchor_max_reference_last_age_seconds`` old by its own
+    # update time, and needs no reference bid or ask (the execution quote keeps the per-side rule
+    # above). ``max_stop_distance_from = "LIVE_REFERENCE"``: an anchored entry's stop is measured
+    # from the live reference value it was decided on instead of the stated level. None: as before.
+    anchor_reference_price: Literal["LAST"] | None = None
+    anchor_max_reference_last_age_seconds: float | None = None
+    max_stop_distance_from: Literal["STATED_LEVEL", "LIVE_REFERENCE"] | None = None
     # Risk gates (additive; tradingbot.risk): the family's own risk fields, read only under an
     # owner's [risk] table. ``multiplier_stated`` is the multiplier the family entry states
     # (None when it relies on the default and the instrument is not a share).
@@ -238,6 +252,17 @@ class MarketTerms(StrictModel):
     reference_scale_ratio: Decimal | None = None  # basis_shift.scale_ratio, as stated
     # Problems found while building these terms (contract unresolved, specification differs).
     problems: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_what_if_terms(self, handler):
+        """A what-if term that is not set is left out of every dump, so terms without them are
+        serialised byte for byte as before the fields existed."""
+        out = handler(self)
+        if isinstance(out, dict):
+            for key in WHAT_IF_TERMS:
+                if getattr(self, key) is None:
+                    out.pop(key, None)
+        return out
 
 
 class MappedQuote(Quote):

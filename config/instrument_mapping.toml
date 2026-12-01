@@ -46,6 +46,17 @@
 #   level_contract_rule = "FRONT_MONTH"  a DIRECT futures level with no month means the front
 #                                        contract of the entry's own list; HOLD in its roll window
 #
+# Four keys exist for WHAT-IF files only (owner, 1 December 2026, DECIDED 66 and 69; simulation
+# only).
+# This file cannot state them: the loader refuses them in any file not marked what_if, and outside
+# mock mode (docs/MULTI_ASSET_MAPPING.md, "What-if only: an index reference by its last price"):
+#   entry_anchor reference_price = "LAST" and max_reference_last_age_seconds   an index reference
+#                                        read by its timestamped last price, no bid or ask needed
+#   max_stop_distance_from               "STATED_LEVEL" or "LIVE_REFERENCE": what an anchored
+#                                        entry's max_stop_distance is measured from
+#   explicit_entries = "HOLD"            an OPEN or ADD carrying an explicit entry price is held
+#                                        (MAPPING_EXPLICIT_ENTRY_HELD), never priced or sent
+#
 # Risk-gate fields (docs/RISK_GATES.md), read only under an owner's [risk] runtime table; none is
 # set here and every value is the owner's:
 #   funding = "OWNER_VALUE"              CASH | MARGIN_BORROWING (stock), FUTURES_MARGIN, OPTION_PREMIUM,

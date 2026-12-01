@@ -48,6 +48,7 @@ from pydantic import (
     StrictStr,
     ValidationError,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -184,10 +185,21 @@ ENTRY_ANCHOR_POST_UNATTRIBUTED_ACTION = "ENTRY_ANCHOR_POST_UNATTRIBUTED_ACTION"
 ENTRY_PRICE_IS_COST_BASIS = "ENTRY_PRICE_IS_COST_BASIS"
 PROTECTIVE_STOP_NOT_UNIQUE = "PROTECTIVE_STOP_NOT_UNIQUE"
 MAPPING_LONG_ONLY = "MAPPING_LONG_ONLY"
+# WHAT-IF ONLY (owner, 1 December 2026, DECIDED 69; simulation only): an OPEN or ADD carrying an
+# explicit entry price in a family with explicit_entries = "HOLD". Held at the mapping stage, never
+# priced or sent; the instruction is kept as every held action is (docs/MULTI_ASSET_MAPPING.md).
+MAPPING_EXPLICIT_ENTRY_HELD = "MAPPING_EXPLICIT_ENTRY_HELD"
 # Runtime modes in which a family may carry entry_rule = REFERENCE_AS_COLLAR: an allow-list, so a
 # future mode never inherits the rule silently. Both modes simulate every order and fill: "mock"
 # on an invented market, "shadow" at read-only real quotes (no order capability).
 ANCHOR_RULE_MODES = ("mock", "shadow")
+# WHAT-IF ONLY (owner, 1 December 2026, DECIDED 66; simulation only): the keys an entry may state
+# only in a mapping file marked what_if (``FamilyMapping.what_if_only_keys``), and the only runtime
+# mode in which such an entry may run: an offline replay on the invented market. A service never
+# loads a what-if file; shadow mode is refused as well.
+WHAT_IF_KEY_MODES = ("mock",)
+WHAT_IF_ANCHOR_KEYS = ("reference_price", "max_reference_last_age_seconds")
+WHAT_IF_FAMILY_KEYS = ("max_stop_distance_from", "explicit_entries")
 # Interpreter flags meaning it did not resolve one instrument.
 _UNRESOLVED_INSTRUMENT_FLAGS = ("ASSET_UNRESOLVED", "MIXED_SERIES_AND_TICKER",
                                 "MULTIPLE_TICKERS_IN_CLAUSE")
@@ -482,6 +494,15 @@ class ReferenceTriggerRules(StrictModel):
 _MOVE = r"^(?:\d+(?:\.\d+)?)%?$"
 
 
+def _omit_unset(model, dumped, keys: tuple[str, ...]):
+    """``dumped`` (a model's own dump) without each of ``keys`` the model does not state."""
+    if isinstance(dumped, dict):
+        for key in keys:
+            if getattr(model, key) is None:
+                dumped.pop(key, None)
+    return dumped
+
+
 class EntryAnchorRules(StrictModel):
     """The limits of entry_rule = REFERENCE_AS_COLLAR. All three are required: there are no
     defaults. A move is a decimal in the anchor's own price units ("2.5") or a percentage of the
@@ -520,6 +541,23 @@ class EntryAnchorRules(StrictModel):
     # or its own stop-and-target sentence, when every own instruction sentence passes the
     # whole-sentence allow-list (docs/MULTI_ASSET_MAPPING.md, "What the level is").
     standalone_level_sentence: StrictBool = False
+    # WHAT-IF ONLY (owner, 1 December 2026, DECIDED 66; simulation only): accepted only in a
+    # mapping file marked what_if (``MappingPolicy`` refuses it elsewhere) and run in mock mode
+    # only. "LAST": the reference index is read by its timestamped LAST price, which must be at
+    # most ``max_reference_last_age_seconds`` old by its own update time (ceiling
+    # validator.ANCHOR_MAX_QUOTE_AGE_CEILING_SECONDS); the anchored entry then needs no reference
+    # bid or ask, and ``max_quote_age_seconds`` governs the execution quote's sides only. Stated
+    # together; a REFERENCE_TRIGGER family whose reference is an index only. Absent: as before.
+    reference_price: Literal["LAST"] | None = None
+    max_reference_last_age_seconds: StrictFloat | StrictInt | None = Field(
+        default=None, gt=0, allow_inf_nan=False)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_what_if_keys(self, handler):
+        """A what-if key that is not stated is left out of every dump, so an entry without it is
+        serialised byte for byte as before the key existed (its recorded copy included)."""
+        return _omit_unset(self, handler(self), WHAT_IF_ANCHOR_KEYS)
+
     @model_validator(mode="before")
     @classmethod
     def _renamed(cls, data):
@@ -559,6 +597,14 @@ class EntryAnchorRules(StrictModel):
         if (self.max_abs_basis is None) != (self.max_basis_age_seconds is None):
             raise ValueError("the anchor's basis cap states max_abs_basis and "
                              "max_basis_age_seconds together")
+        if (self.reference_price is None) != (self.max_reference_last_age_seconds is None):
+            raise ValueError("reference_price = \"LAST\" and max_reference_last_age_seconds are "
+                             "stated together (what-if only)")
+        if self.max_reference_last_age_seconds is not None \
+                and self.max_reference_last_age_seconds > ANCHOR_MAX_QUOTE_AGE_CEILING_SECONDS:
+            raise ValueError(f"max_reference_last_age_seconds "
+                             f"{self.max_reference_last_age_seconds:g} is above its ceiling of "
+                             f"{ANCHOR_MAX_QUOTE_AGE_CEILING_SECONDS} s (a code constant)")
         return self
 
     def absolute_ceiling_problem(self, max_price: Decimal) -> str | None:
@@ -676,6 +722,19 @@ class FamilyMapping(StrictModel):
     # entry_rule = REFERENCE_AS_COLLAR, optional otherwise (absent: today's behaviour). An outer
     # rejection boundary, never a stop the bot sets; it does not bound the loss in a gap.
     max_stop_distance: StrictStr | None = Field(default=None, pattern=r"^\d+(?:\.\d+)?%$")
+    # WHAT-IF ONLY (owner, 1 December 2026, DECIDED 66; simulation only): accepted only in a
+    # mapping file marked what_if, run in mock mode only. What max_stop_distance is measured from
+    # for an anchored entry: "STATED_LEVEL" (today's behaviour, also when absent) or
+    # "LIVE_REFERENCE", the live reference value the entry was decided on (the index's last under
+    # entry_anchor reference_price = "LAST"); LIVE_REFERENCE only for entry_rule =
+    # REFERENCE_AS_COLLAR on a REFERENCE_TRIGGER family. Needs max_stop_distance.
+    max_stop_distance_from: Literal["STATED_LEVEL", "LIVE_REFERENCE"] | None = None
+    # WHAT-IF ONLY (owner, 1 December 2026, DECIDED 69; simulation only): accepted only in a
+    # mapping file marked what_if, run in mock mode only. "HOLD": an OPEN or ADD that carries an
+    # explicit entry price is held at the mapping stage (MAPPING_EXPLICIT_ENTRY_HELD), never priced
+    # or sent; an opening that states only a reference level still follows the entry rule, and
+    # exits and amendments are untouched. Absent: explicit entries are decided as before.
+    explicit_entries: Literal["HOLD"] | None = None
     # Risk gates (docs/RISK_GATES.md). Parsed and validated here; read by tradingbot.risk only
     # under an owner's [risk] table (with none, the cash baseline ignores them). No defaults.
     # funding: how a position in this family is paid for; must fit execution.sec_type (G1, G2).
@@ -693,6 +752,22 @@ class FamilyMapping(StrictModel):
     @classmethod
     def _aliases(cls, v):
         return [_alias(a) for a in v]
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_what_if_keys(self, handler):
+        """A what-if key that is not stated is left out of every dump, so an entry without it is
+        serialised byte for byte as before the key existed (its recorded copy included)."""
+        return _omit_unset(self, handler(self), WHAT_IF_FAMILY_KEYS)
+
+    def what_if_only_keys(self) -> list[str]:
+        """The what-if-only keys this entry states (DECIDED 66): ``MappingPolicy`` refuses an
+        entry with any of them unless the file is marked what_if, and ``check_mode`` outside
+        ``WHAT_IF_KEY_MODES``."""
+        keys = [k for k in WHAT_IF_FAMILY_KEYS if getattr(self, k) is not None]
+        if self.entry_anchor is not None:
+            keys += [f"entry_anchor.{k}" for k in WHAT_IF_ANCHOR_KEYS
+                     if getattr(self.entry_anchor, k) is not None]
+        return keys
 
     @model_validator(mode="after")
     def _consistent(self):
@@ -716,6 +791,13 @@ class FamilyMapping(StrictModel):
                     f"its ceiling of {ANCHOR_MAX_STOP_DISTANCE_PCT_CEILING}% (a code constant)")
         if collar and self.max_stop_distance is None:
             bad("entry_rule = REFERENCE_AS_COLLAR needs max_stop_distance (a family-level key)")
+        if self.max_stop_distance_from is not None and self.max_stop_distance is None:
+            bad("max_stop_distance_from (what-if only) needs max_stop_distance")
+        if self.max_stop_distance_from == "LIVE_REFERENCE" and not (
+                collar and self.basis == "REFERENCE_TRIGGER"):
+            bad("max_stop_distance_from = LIVE_REFERENCE (what-if only) measures an anchored "
+                "entry's stop from the live reference value it was decided on: only for "
+                "entry_rule = REFERENCE_AS_COLLAR on a REFERENCE_TRIGGER family")
         if collar and (self.basis == "UNSUPPORTED" or self.family.endswith(".OPT")):
             bad("entry_rule = REFERENCE_AS_COLLAR applies to a non-option traded family only")
 
@@ -829,6 +911,11 @@ class FamilyMapping(StrictModel):
                     "second one")
         elif rules.max_abs_basis is not None:
             bad("an entry_anchor basis cap is only for a reference-series family")
+        if rules.reference_price is not None and (
+                self.basis != "REFERENCE_TRIGGER" or self.reference.sec_type != "IND"):
+            bad("entry_anchor reference_price = LAST (what-if only) reads an index reference by "
+                "its last price: only for a REFERENCE_TRIGGER family whose reference is an "
+                "index (IND)")
 
     def _check_same_series(self, bad) -> None:
         """same_series joins two futures only (review N1): both FUT, one currency, one root or
@@ -979,6 +1066,11 @@ class FamilyMapping(StrictModel):
             max_stop_distance=self.max_stop_distance,
             anchor_max_quote_age_seconds=self.entry_anchor.max_quote_age_seconds
             if self.entry_anchor else None,
+            anchor_reference_price=self.entry_anchor.reference_price if self.entry_anchor
+            else None,
+            anchor_max_reference_last_age_seconds=self.entry_anchor.max_reference_last_age_seconds
+            if self.entry_anchor else None,
+            max_stop_distance_from=self.max_stop_distance_from,
             funding=self.funding,
             max_risk_per_idea=self.risk.max_risk_per_idea if self.risk else None,
             risk_max_stop_distance=self.risk.max_stop_distance if self.risk else None,
@@ -1924,6 +2016,12 @@ class MappingPolicy:
         for e in entries:
             if e.source_asset in seen:
                 raise ValueError(f"duplicate mapping for source asset {e.source_asset!r}")
+            keys = e.what_if_only_keys() if isinstance(e, FamilyMapping) else []
+            if keys and what_if is None:
+                # Owner, 1 December 2026 (DECIDED 66): simulation only, never a service.
+                raise WhatIfMappingRefused(
+                    f"family {e.source_asset}: {', '.join(keys)} is accepted only in a what-if "
+                    "mapping file (what_if set; simulation only), which no service can load")
             seen[e.source_asset] = e
         self.entries = seen
         # Set only for a what-if analysis file loaded with allow_what_if=True.
@@ -1967,7 +2065,12 @@ class MappingPolicy:
     def check_mode(self, mode: str) -> None:
         """Refuse a runtime mode in which the entry rule may not run (an allow-list,
         ``ANCHOR_RULE_MODES``: the two simulated modes, and a future mode never inherits the rule
-        silently)."""
+        silently). An entry with a what-if-only key runs in ``WHAT_IF_KEY_MODES`` only."""
+        what_if = sorted(f for f, e in self.entries.items()
+                         if isinstance(e, FamilyMapping) and e.what_if_only_keys())
+        if what_if and mode not in WHAT_IF_KEY_MODES:
+            raise ValueError(f"{', '.join(what_if)}: a what-if-only key (DECIDED 66) runs in "
+                             f"runtime mode {WHAT_IF_KEY_MODES} only, not {mode!r}")
         collar = sorted(f for f, e in self.entries.items()
                         if getattr(e, "entry_rule", None) == "REFERENCE_AS_COLLAR")
         if collar and mode not in ANCHOR_RULE_MODES:
@@ -2170,6 +2273,13 @@ class MappingPolicy:
         if getattr(entry, "long_only", False) and action.action in (Action.OPEN, Action.ADD) \
                 and action.position_side == PositionSide.SHORT:
             return MappingDecision(status="UNRESOLVED", reason=MAPPING_LONG_ONLY, **out), None
+        if getattr(entry, "explicit_entries", None) == "HOLD" \
+                and action.action in (Action.OPEN, Action.ADD) \
+                and action.entry_reference is not None:
+            # Owner, 1 December 2026 (DECIDED 69), what-if only: an explicit entry price keeps its
+            # meaning; it never becomes a buy at the live price.
+            return MappingDecision(status="UNRESOLVED", reason=MAPPING_EXPLICIT_ENTRY_HELD,
+                                   **out), None
         if not revoked and getattr(entry, "max_stop_distance", None) \
                 and action.action in (Action.OPEN, Action.ADD):
             problem = _stop_not_unique(action, levels, others, post_text or clause,
