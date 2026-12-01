@@ -861,14 +861,17 @@ anchor's max_signal_age_seconds)`, measured from the publication on the service 
 greater (`ExecutionCoordinator._entry_validity_seconds` and `_cancel_expired_entries`;
 `ENTRY_EXPIRED_UNFILLED`). For the fixture that is 90 s only while the runtime's
 `[execution] max_intent_age_seconds` is at least 90 (it is 120 in the mock values and the harness);
-a smaller runtime value would shorten it, and the fixture cannot set it. An explicit entry (no
-anchor) lives `max_intent_age_seconds` itself: 120 s in those values. So an anchored opening is
+a smaller runtime value would shorten it, and the fixture cannot set it. Without the hold, an
+explicit entry (no anchor) lives `max_intent_age_seconds` itself, 120 s in those values; under the
+fixture such an entry is held and never rests, so that lifetime is not demonstrated here. So an
+anchored opening is
 cancelled at the first cycle strictly after publication + 90 s: with the 5 s cadence and cycles on
 publication + 5 s steps, at publication + 95 s. There is no cancel at the session close: an opening
 published 80 s before the close is still a working order at 16:00:00 and 16:00:10 (New York) and is
-cancelled at 16:00:15. Its stop and target conditions are cancelled with it. All three times are
-shown by the demonstration below (the simulated broker is told, through its own test control, to
-let the opening rest, since it otherwise fills an ask-priced limit at once).
+cancelled at 16:00:15. Its stop and target conditions are cancelled with it. Those two times
+(publication + 95 s, and 16:00:15 for an opening published 80 s before the close) are shown by the
+demonstration below (the simulated broker is told, through its own test control, to let the
+opening rest, since it otherwise fills an ask-priced limit at once).
 
 **Time in force.** The entry is sent as a DAY limit order (`TimeInForce.DAY`), its stop and target
 conditions as `protective_tif` (GTC by default). A real broker ends a DAY order at the end of its
@@ -922,10 +925,13 @@ nothing more: the post's identity (source id, post id, revision), its text hash 
 (`replay_actions.result_json`: `HOLD` and the reasons); and, for an OPEN, the interpreter's own view
 of the publisher's idea in its stored context (`kv` key `interpreter_context`: idea id, asset,
 side, opening time, stop and target, as for any opening it reads; that view has no entry price).
-The post's text and the stated entry price are not stored anywhere (no post text is ever
-journaled; a search of every table of a held run finds the price nowhere), so the instruction
-itself is preserved by its identity and hash, from which it can be found at its source; the follow
-harness records the owner's sealed reading of it separately. A later stop change or close that
+No post text is ever journaled, and a search of every table of a held run's state databases found
+the stated entry price in none of them: a measurement at this commit, not a property a test pins,
+and log files and notifier output were not searched. So the product keeps a pointer to the
+instruction and a fingerprint of its text, not the instruction itself: the hash can verify the
+text but cannot restore it, and finding the post again depends on the source still holding it
+unedited. The stated price itself is kept only outside the product, in the follow harness's sealed
+reading. A later stop change or close that
 refers to the held idea binds to that view but finds no position (`REFERENCED_ACTIVE_IDEA_NOT_FOUND`)
 and sends nothing, as for any held opening.
 
@@ -969,7 +975,7 @@ shows the opening executed on a last-only index quote and two life cycles to a f
 (the publisher's stop move and close; the index crossing the stop); each refusal with its code (the
 last 5.0 s and 5.1 s old, a SPY side 3.0 s and 3.1 s old, the range's two inclusive bounds and one
 tick outside each, the stop distance both ways, 90.0 s and 90.1 s, before the open and at the close,
-a short); the three cancel times above; and an explicit entry price under the fixture: held below,
+a short); the two cancel times above; and an explicit entry price under the fixture: held below,
 at and above the market, beside a reference level and as an ADD after an anchored opening, and,
 without the key, sent at once (above). `tests/test_index_last_anchor_demo.py` asserts every
 scenario. It lives under `tests/` because the scripts never load a what-if file.
