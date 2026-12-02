@@ -49,7 +49,8 @@ from ibapi.protobuf.ConfigRequest_pb2 import ConfigRequest
 from ibapi.protobuf.IdsRequest_pb2 import IdsRequest
 from ibapi.protobuf.PlaceOrderRequest_pb2 import PlaceOrderRequest
 
-from tradingbot.execution.broker import WORKING_STATUSES, OrderStatus
+from tradingbot.execution.broker import WORKING_STATUSES, ContractRef, OrderStatus, QuoteQuality
+from tradingbot.execution.shadow_quotes import map_snapshot
 from tradingbot.ibkr.errors import (
     CONNECTION_CODES,
     AccountIdentityError,
@@ -71,17 +72,28 @@ from tradingbot.ibkr.session import (
     _denied,
     _Wrapper,
 )
-from tradingbot.ibkr_orders.caps import EXPERIMENTS, ExperimentCaps
+from tradingbot.ibkr_orders.caps import EXPERIMENTS, PRICE_CONDITION_TYPE, ExperimentCaps
+from tradingbot.ibkr_orders.conditions import ConditionEcho, condition_from_trigger
 from tradingbot.ibkr_orders.config import PaperOrderConfig
 from tradingbot.ibkr_orders.counter import CounterCorrupt, SubmissionCounter
 from tradingbot.ibkr_orders.guard import (
     ContractFacts,
     GuardContext,
+    IndexFacts,
+    MarketQuote,
     ProposedOrder,
     Refusal,
     RefusalReason,
     WorkingOrder,
+    market_sell_value,
     order_guard,
+)
+from tradingbot.ibkr_orders.index_orders import (
+    echo_presence,
+    place_request,
+    read_echo,
+    sdk_order,
+    wire_conditions,
 )
 from tradingbot.ibkr_orders.mapping import (
     FINAL_STATUSES,
@@ -105,6 +117,7 @@ from tradingbot.ibkr_orders.records import (
     PartialBracket,
 )
 from tradingbot.ibkr_orders.timefmt import parse_broker_time
+from tradingbot.models import AssetClass
 
 # --- the order-mode allowlists ------------------------------------------------------------------
 ORDER_MESSAGES = frozenset({OUT.PLACE_ORDER, OUT.CANCEL_ORDER})  # need a one-shot permit each
@@ -161,6 +174,9 @@ _OWN_ORDER_FIELDS = frozenset({"action", "totalQuantity", "orderType", "lmtPrice
 _DEFAULT_ORDER_FIELDS = {f.name: v for f, v in createOrderProto(Order()).ListFields()}
 _ALLOWED_CONTRACT_FIELDS = frozenset({"conId", "symbol", "secType", "exchange", "currency",
                                       "primaryExch"})
+# paper-test-3 only (caps with an index condition): the condition fields the session sets; each is
+# then checked against the caps and the session-resolved index (``_condition_wire_problems``).
+_CONDITION_ORDER_FIELDS = frozenset({"conditions", "conditionsCancelOrder", "conditionsIgnoreRth"})
 
 
 def _frame_id(msg: bytes) -> tuple[int, bool]:
@@ -169,15 +185,50 @@ def _frame_id(msg: bytes) -> tuple[int, bool]:
     return (mid - PROTOBUF_MSG_ID, True) if mid > PROTOBUF_MSG_ID else (mid, False)
 
 
-def _wire_check(req: PlaceOrderRequest, policy: tuple[str, int, ExperimentCaps]) -> list[str]:
-    """Defence in depth at the wire: the decoded PLACE_ORDER against the caps and SDK defaults."""
-    account, con_id, caps = policy
+def _condition_wire_problems(o, caps: ExperimentCaps, index_con_id: int | None) -> list[str]:
+    """paper-test-3 at the wire: at most the caps' one condition, a price condition on the
+    session-resolved index (exchange and trigger method of the caps), a positive level, the
+    direction present, both flags explicitly False; a market order only as a SELL carrying that
+    condition and no price; a one-cancels-all group only on a SELL child, named from the
+    experiment's prefix, of the caps' type."""
+    ic = caps.index_condition
+    problems = []
+    conds = list(o.conditions)
+    if len(conds) > ic.max_per_order:
+        problems.append("more conditions than the caps allow")
+    for c in conds:
+        if (not c.HasField("type") or c.type != PRICE_CONDITION_TYPE
+                or index_con_id is None or not c.HasField("conId") or c.conId != index_con_id
+                or c.exchange != ic.exchange or not c.HasField("isMore")
+                or not c.HasField("price") or not c.price > 0
+                or not c.HasField("triggerMethod") or c.triggerMethod != ic.trigger_method):
+            problems.append("condition is not the caps' price condition on the resolved index")
+    if conds and not (o.HasField("conditionsCancelOrder") and o.conditionsCancelOrder is False
+                      and o.HasField("conditionsIgnoreRth") and o.conditionsIgnoreRth is False):
+        problems.append("conditionsCancelOrder / conditionsIgnoreRth must be explicitly false")
+    if o.orderType == "MKT" and (o.action != "SELL" or len(conds) != 1
+                                 or o.HasField("lmtPrice") or o.HasField("auxPrice")):
+        problems.append("a market order only as a conditional SELL without a price")
+    if o.ocaGroup and (o.action != "SELL" or not o.parentId or o.ocaType != caps.oca_type
+                       or not o.ocaGroup.startswith(caps.ref_prefix)):
+        problems.append("one-cancels-all group")
+    return problems
+
+
+def _wire_check(req: PlaceOrderRequest, policy: tuple) -> list[str]:
+    """Defence in depth at the wire: the decoded PLACE_ORDER against the caps and SDK defaults.
+    ``policy``: (account, conId, caps) and, once a paper-test-3 session has resolved its index,
+    the index's conId."""
+    account, con_id, caps = policy[:3]
+    index_con_id = policy[3] if len(policy) > 3 else None
     o, c = req.order, req.contract
     problems = []
     if req.attachedOrders.ByteSize():
         problems.append("attached orders")
+    own_fields = (_OWN_ORDER_FIELDS if caps.index_condition is None
+                  else _OWN_ORDER_FIELDS | _CONDITION_ORDER_FIELDS)
     for f, value in o.ListFields():
-        if f.name not in _OWN_ORDER_FIELDS and _DEFAULT_ORDER_FIELDS.get(f.name) != value:
+        if f.name not in own_fields and _DEFAULT_ORDER_FIELDS.get(f.name) != value:
             problems.append(f"order field {f.name} differs from the SDK default")
     for f, _ in c.ListFields():
         if f.name not in _ALLOWED_CONTRACT_FIELDS:
@@ -202,13 +253,15 @@ def _wire_check(req: PlaceOrderRequest, policy: tuple[str, int, ExperimentCaps])
             problems.append("quantity")
     except InvalidOperation:
         problems.append("quantity")
+    if caps.index_condition is not None:
+        problems += _condition_wire_problems(o, caps, index_con_id)
     return problems
 
 
 # --- the guarded connection (module-private registries, see tradingbot.ibkr.session) -------------
 _RAW: dict[int, Any] = {}
 _PERMITS: dict[int, list[tuple[int, bytes]]] = {}
-_POLICY: dict[int, tuple[str, int, ExperimentCaps]] = {}
+_POLICY: dict[int, tuple] = {}
 _TOKENS = itertools.count(1)
 _RAW_METHODS = frozenset({"connect", "disconnect", "isConnected", "recvMsg", "sendMsg"})
 
@@ -230,7 +283,7 @@ def _issue_permit(conn: _OrderGuardedConnection, msg_id: int, body: bytes) -> No
     _PERMITS[conn._token].append((msg_id, body))
 
 
-def _set_policy(conn: _OrderGuardedConnection, policy: tuple[str, int, ExperimentCaps]) -> None:
+def _set_policy(conn: _OrderGuardedConnection, policy: tuple) -> None:
     _POLICY[conn._token] = policy
 
 
@@ -428,6 +481,7 @@ class _Track:
     cancel_error: str = ""
     modify_pending: bool = False
     modify_error: str = ""
+    echo: ConditionEcho | None = None  # paper-test-3: the latest open-order echo, SDK-decoded
     open_seq: int = 0
     event_seq: int = 0
     error_seq: int = 0
@@ -529,6 +583,13 @@ class PaperOrderSession(IbkrSession):
         # every protobuf order message as field presence (evidence; no account in it)
         self.wire_events: list[dict] = []
         self._open_client_absent: dict[int, bool] = {}  # order id -> last OpenOrder lacked it
+        self._index: ResolvedContract | None = None  # paper-test-3: the index of the condition
+        self._echo_presence: dict[int, tuple[str, ...]] = {}  # paper-test-3: order id -> fields
+        self.market_quote_reads: list[dict] = []  # paper-test-3: every quote a market SELL used
+        # paper-test-3: what each guard evaluation of a market SELL valued it at (evidence)
+        self.market_values: list[dict] = []
+        # paper-test-3: every open-order echo of this client's orders, in arrival order (evidence)
+        self.condition_echoes: list[dict] = []
         self.ignored = {"foreign_open_rows": 0, "status_other_client": 0,
                         "status_before_track": 0, "wire_records_dropped": 0,
                         "completed_same_id_other_order": 0}
@@ -563,6 +624,11 @@ class PaperOrderSession(IbkrSession):
         if self._contract is None:
             raise SessionStateError("no contract pinned: session is not in order mode")
         return self._contract
+
+    @property
+    def index(self) -> ResolvedContract | None:
+        """paper-test-3: the index this session resolved for the caps' condition (or None)."""
+        return self._index
 
     @property
     def submissions_used(self) -> int | None:
@@ -674,9 +740,10 @@ class PaperOrderSession(IbkrSession):
             ids = self._allocate_ids(len(specs))
             proposed = self._build(specs, ids)
             parent = proposed[0]
+            extra = self._condition_context(proposed)  # paper-test-3 only; else nothing
             for i, p in enumerate(proposed):  # the whole bracket first: nothing sent on a refusal
                 decision = self._evaluate(p, facts, position, working, len(proposed) - 1 - i,
-                                          parent=parent if i else None)
+                                          parent=parent if i else None, **extra)
                 if not decision:
                     raise OrderRefused(decision)
             sent: list[ProposedOrder] = []
@@ -685,7 +752,7 @@ class PaperOrderSession(IbkrSession):
                     kind = "SINGLE" if len(proposed) == 1 else ("PARENT" if i == 0 else "CHILD")
                     self._send_place(p, kind, lambda p=p, i=i: self._evaluate(
                         p, facts, position, working, len(proposed) - 1 - i,
-                        parent=parent if i else None))
+                        parent=parent if i else None, **extra))
                     sent.append(p)
             except BaseException as exc:
                 if not sent:
@@ -737,6 +804,106 @@ class PaperOrderSession(IbkrSession):
                 raise OrderOutcomeUnknown(f"amendment of order {order_id}: no acknowledgement in "
                                           f"{self._ack_timeout:.1f}s", orders=(self._snap(t),))
             return self._snap(t)
+
+    def modify_condition(self, order_id: int, *, level: Decimal) -> OrderSnapshot:
+        """paper-test-3: re-place a working conditional order of THIS session under its own id
+        with only its one condition's level changed (counts as one submission). Succeeds only
+        when the broker's open-order echo shows the new level; an error gives ``AmendRejected``
+        (the original stands), no such echo in the acknowledgement wait ``OrderOutcomeUnknown``
+        (never re-sent). The guard refuses any other change (``CONDITIONAL_MODIFICATION_INVALID``)."""
+        with self._order_lock:
+            self._require_order_mode()
+            t = self._own_working(order_id)
+            original = t.proposed
+            if original is None or len(original.conditions) != 1:
+                raise OrderRefused(Refusal(RefusalReason.CONDITIONAL_MODIFICATION_INVALID,
+                                           f"order {order_id} is not a conditional order placed "
+                                           "by this session"))
+            new = replace(original, transmit=True,
+                          conditions=(replace(original.conditions[0], price=level),))
+            facts, position, working = self._fresh_state()
+            t = self._own_working(order_id)
+            extra = self._condition_context([new], bracket=False,
+                                            parent_limit=self._parent_limit(original))
+
+            def evaluate() -> object:
+                return self._evaluate(new, facts, position, working, 0, original=original,
+                                      **extra)
+
+            decision = evaluate()
+            if not decision:
+                raise OrderRefused(decision)
+            with self._cond:
+                before_open, before_err = t.open_seq, t.error_seq
+                t.modify_pending, t.modify_error = True, ""
+            try:
+                self._send_place(new, "MODIFY", evaluate)
+                with self._cond:
+                    self._wait(lambda: t.error_seq > before_err or (
+                        t.open_seq > before_open and self._echo_level(t, new)), self._ack_timeout)
+                    error, matched = t.modify_error, t.open_seq > before_open \
+                        and self._echo_level(t, new)
+            finally:
+                with self._cond:
+                    t.modify_pending = False
+            if error and not matched:
+                raise AmendRejected(f"amendment of order {order_id} rejected: {error}")
+            if not matched:
+                raise OrderOutcomeUnknown(f"amendment of order {order_id}: no open-order echo of "
+                                          f"the new level in {self._ack_timeout:.1f}s",
+                                          orders=(self._snap(t),))
+            return self._snap(t)
+
+    def resolve_index(self) -> ResolvedContract:
+        """paper-test-3: resolve the index of the caps' one allowed condition (its symbol,
+        IND, its exchange, its currency) with the session's own contract lookup: exactly one
+        match (``AmbiguousContract`` / ``ContractNotFound`` otherwise), the right symbol, type
+        and currency, a positive conId and min tick. Pinned for the guard and the wire check.
+        Reads only."""
+        ic = self._caps.index_condition
+        if ic is None:
+            raise SessionStateError(f"{self._caps.name} allows no condition: no index to resolve")
+        self._require_ready()
+        r = self.resolve_contract(ContractQuery(symbol=ic.symbol, sec_type=ic.sec_type,
+                                                exchange=ic.exchange, currency=ic.currency))
+        if ((r.symbol, r.sec_type, r.currency) != (ic.symbol, ic.sec_type, ic.currency)
+                or r.con_id <= 0 or not r.min_tick or r.min_tick <= 0):
+            raise ExperimentContractMismatch(f"resolved index {r.symbol}/{r.sec_type} does not "
+                                             f"fit {self._caps.name}")
+        with self._cond:
+            self._index = r
+            _set_policy(self._client.conn, (self._cfg.account, self.contract.con_id, self._caps,
+                                            r.con_id))
+        return r
+
+    def market_quote(self) -> tuple[MarketQuote, dict]:
+        """paper-test-3: ONE bounded read of the experiment's contract at market-data type 1
+        (reads only), its sides dated by the shadow mode's own mapping (``map_snapshot``: each
+        side's age on the adapter's monotonic clock, subtracted from the session time taken
+        BEFORE the read, rounded up). ``live``: labelled LIVE with type 1 delivered. Returns the
+        guard's record and the evidence (prices, ages, label, problems)."""
+        c = self.contract
+        at = self._now()
+        report = self.quote(c, market_data_type=1)
+        attempts = list(report.attempts)
+        if not attempts:  # no attempt at all: no quote (never an IndexError)
+            return (MarketQuote(bid=None, ask=None, bid_at=None, ask_at=None, live=False),
+                    {"read_at": at.isoformat(), "live": False,
+                     "problem": "the quote report has no attempt"})
+        best = next((a for a in reversed(attempts) if a.two_sided_valid), attempts[-1])
+        ref = ContractRef(symbol=c.symbol, asset_class=AssetClass.ETF, sec_type=c.sec_type,
+                          exchange=c.exchange or "SMART", currency=c.currency,
+                          primary_exchange=c.primary_exchange or None, con_id=c.con_id)
+        q, evidence = map_snapshot(best, ref, at=at)
+        live = q.quality == QuoteQuality.LIVE and best.market_data_type == 1
+        mq = MarketQuote(bid=q.bid, ask=q.ask, bid_at=q.bid_at, ask_at=q.ask_at, live=live)
+        rec = {"read_at": at.isoformat(), "bid": None if q.bid is None else str(q.bid),
+               "ask": None if q.ask is None else str(q.ask),
+               "bid_at": None if q.bid_at is None else q.bid_at.isoformat(),
+               "ask_at": None if q.ask_at is None else q.ask_at.isoformat(),
+               "quality": q.quality.value, "market_data_type": best.market_data_type,
+               "live": live, **evidence.as_dict()}
+        return mq, rec
 
     def cancel(self, order_id: int) -> OrderSnapshot:
         """Cancel one order this client placed. Cancels never count against the submission cap
@@ -1026,32 +1193,118 @@ class PaperOrderSession(IbkrSession):
     def _build(self, specs: list[OrderSpec], ids: list[int]) -> list[ProposedOrder]:
         c = self.contract
         oca = f"{specs[0].order_ref}.OCA" if len(specs) > 2 else ""
+        ic = self._caps.index_condition
+        if ic is not None and oca:  # paper-test-3: the group is named from the experiment prefix
+            oca = self._caps.ref_prefix + oca
+        idx = self._index
         out = []
         for i, (s, oid) in enumerate(zip(specs, ids, strict=True)):
+            # every trigger becomes one wire condition, never dropped: the guard decides
+            conditions = tuple(condition_from_trigger(
+                t, con_id=idx.con_id if idx is not None else 0,
+                exchange=ic.exchange if ic is not None else "",
+                trigger_method=ic.trigger_method if ic is not None else 0)
+                for t in getattr(s, "index_triggers", ()))
             out.append(ProposedOrder(
                 order_id=oid, order_ref=s.order_ref, account=self._cfg.account, con_id=c.con_id,
                 symbol=c.symbol, sec_type=c.sec_type, currency=c.currency, action=s.action,
                 quantity=Decimal(s.quantity), order_type=s.order_type,
                 limit_price=s.limit_price, stop_price=s.stop_price, tif=s.tif, outside_rth=False,
                 parent_id=ids[0] if i else 0, transmit=(i == len(specs) - 1),
-                oca_group=oca if i else ""))
+                oca_group=oca if i else "", conditions=conditions,
+                oca_type=self._caps.oca_type if (ic is not None and oca and i) else 0))
         return out
+
+    def _condition_context(self, proposed: Sequence[ProposedOrder], *, bracket: bool = True,
+                           parent_limit: Decimal | None = None) -> dict:
+        """paper-test-3 only (an experiment without an index condition gets nothing, and nothing
+        is read): the resolved index, the bracket being placed, and, when a market order is
+        among them, what its value is judged at (``guard.market_sell_value``): a fresh LIVE quote
+        of the contract (``market_quote``; a read that fails is recorded and counts as no
+        quote), the parent's limit of an amended child, this experiment's entry fill price."""
+        if self._caps.index_condition is None:
+            return {}
+        idx = self._index
+        out: dict[str, Any] = {"index": None if idx is None else IndexFacts(
+            con_id=idx.con_id, symbol=idx.symbol, sec_type=idx.sec_type, currency=idx.currency,
+            min_tick=_dec(idx.min_tick))}
+        if bracket:
+            out["bracket"] = tuple(proposed)
+        if any(p.order_type == "MKT" for p in proposed):
+            try:
+                mq, rec = self.market_quote()
+            except Exception as exc:  # noqa: BLE001 - no quote: the guard decides without one
+                mq, rec = None, {"read_at": self._now().isoformat(), "live": False,
+                                 "error": redact_accounts(f"{type(exc).__name__}: {exc}")}
+            with self._cond:
+                self.market_quote_reads.append(rec)
+            out["market_quote"] = mq
+            out["parent_limit"] = parent_limit
+            out["entry_fill_price"] = self._entry_fill_price()
+        return out
+
+    def _parent_limit(self, order: ProposedOrder | None) -> Decimal | None:
+        """paper-test-3: the limit of ``order``'s BUY parent as this session sent it (None when
+        it has no parent this session placed as a BUY limit)."""
+        if order is None or not order.parent_id:
+            return None
+        with self._cond:
+            t = self._tracks.get(order.parent_id)
+            p = t.proposed if t is not None and t.own else None
+        if p is None or p.action != "BUY" or p.order_type != "LMT":
+            return None
+        return p.limit_price
+
+    def _entry_fill_price(self) -> Decimal | None:
+        """paper-test-3: the highest price at which a BUY of this experiment filled in the
+        contract, from its executions as this session received them (today's, read at connect,
+        and every one since), counted as ``_implied_position`` counts them (the experiment's
+        reference prefix, or this client's order placed here or in the journal). None: none."""
+        with self._cond:
+            con_id = self.contract.con_id
+            here = {t.order_id for t in self._tracks.values() if t.own and t.placed_here}
+            journal = {e["order_id"] for e in self._counter.entries}
+            prices = [r.price for r in self._execs.values()
+                      if r.con_id == con_id and r.side == "BUY" and r.price > 0 and (
+                          r.experiment or (r.client_id == self._cfg.client_id
+                                           and (r.order_id in here or r.order_id in journal)))]
+        return max(prices, default=None)
 
     def _evaluate(self, p: ProposedOrder, facts: ContractFacts,
                   position: tuple[Decimal | None, Decimal | None], working: list[WorkingOrder], still: int, *, parent: ProposedOrder | None = None,
-                  original: ProposedOrder | None = None, ahead_seconds: int = 0) -> object:
-        return order_guard(p, GuardContext(
+                  original: ProposedOrder | None = None, ahead_seconds: int = 0,
+                  index: IndexFacts | None = None, market_quote: MarketQuote | None = None,
+                  bracket: tuple[ProposedOrder, ...] = (), parent_limit: Decimal | None = None,
+                  entry_fill_price: Decimal | None = None) -> object:
+        ctx = GuardContext(
             caps=self._caps, submissions_used=self._counter.used,
             broker_submissions=self._broker_count, contract=facts,
             expected_account=self._cfg.account, position=position[0], working=tuple(working),
             now=self._now() + timedelta(seconds=ahead_seconds), implied_position=position[1],
-            still_to_send=still, parent=parent, original=original))
+            still_to_send=still, parent=parent, original=original, index=index,
+            market_quote=market_quote, bracket=bracket, parent_limit=parent_limit,
+            entry_fill_price=entry_fill_price)
+        decision = order_guard(p, ctx)
+        if self._caps.index_condition is not None and p.order_type == "MKT":
+            # paper-test-3 evidence: what this evaluation (the guard's, then the re-check just
+            # before the frame) valued the market SELL at
+            value = market_sell_value(p, ctx)
+            with self._cond:
+                self.market_values.append({
+                    "order_id": p.order_id, "order_ref": p.order_ref, "at": ctx.now.isoformat(),
+                    "valued_at": value.reason.value if isinstance(value, Refusal) else value[0],
+                    "price": None if isinstance(value, Refusal) else str(value[1]),
+                    "decision": repr(decision)})
+        return decision
 
     def _proto(self, p: ProposedOrder) -> PlaceOrderRequest:
         c = Contract()
         c.conId, c.symbol, c.secType, c.currency = p.con_id, p.symbol, p.sec_type, p.currency
         c.exchange = "SMART"
         c.primaryExchange = self.contract.primary_exchange
+        if self._caps.index_condition is not None:  # paper-test-3: the seam builds every order
+            return place_request(p.order_id, c, sdk_order(p, self._caps.ref_prefix + p.order_ref),
+                                 transmit=p.transmit, outside_rth=p.outside_rth)
         o = Order()
         o.action, o.totalQuantity, o.orderType, o.tif = p.action, p.quantity, p.order_type, p.tif
         o.account, o.orderRef, o.parentId = p.account, self._caps.ref_prefix + p.order_ref, \
@@ -1133,6 +1386,18 @@ class PaperOrderSession(IbkrSession):
                     or t.status == OrderStatus.PENDING_CANCEL or not t.order_type):
                 raise OrderNotWorking(f"order {order_id} is not a working order of this client")
             return t
+
+    @staticmethod
+    def _echo_level(t: _Track, p: ProposedOrder) -> bool:
+        """Caller holds the lock. The latest open-order echo shows ``p``'s condition levels."""
+        e = t.echo
+        if e is None or len(e.conditions) != len(p.conditions):
+            return False
+        try:
+            return all(x.price is not None and Decimal(x.price) == c.price
+                       for x, c in zip(e.conditions, p.conditions, strict=True))
+        except (InvalidOperation, TypeError):
+            return False
 
     @staticmethod
     def _matches(t: _Track, p: ProposedOrder) -> bool:
@@ -1258,6 +1523,12 @@ class PaperOrderSession(IbkrSession):
                                     "raw_status": t.raw_status, "own": t.own,
                                     "errors": [[c, redact_accounts(m), k] for c, m, k in t.errors]}
                            for i, t in self._tracks.items()},
+                # paper-test-3 only: every echo and every quote a market SELL was valued at
+                **({"condition_echoes": [{k: v for k, v in e.items() if k != "mono"}
+                                         for e in self.condition_echoes],
+                    "market_quote_reads": [dict(r) for r in self.market_quote_reads],
+                    "market_values": [dict(r) for r in self.market_values]}
+                   if self._caps.index_condition is not None else {}),
             }
 
     # ------------------------------------------------------------------ snapshots
@@ -1320,6 +1591,12 @@ class PaperOrderSession(IbkrSession):
                 t.fill_from_order(contract, order, state.status, self._caps.ref_prefix)
                 if adopted:
                     t.client_id = self._cfg.client_id
+                if self._caps.index_condition is not None:  # paper-test-3: the echo, recorded
+                    t.echo = read_echo(oid, order, self._echo_presence.pop(oid, ()))
+                    self.condition_echoes.append({
+                        "at": datetime.now(UTC).isoformat(timespec="microseconds"),
+                        "mono": time.monotonic(), "order_id": oid, "status": state.status,
+                        "lookup": self._open_lookup_pending(), "echo": t.echo.as_dict()})
                 if cached is not None:
                     self._apply_status(t, *cached)
                 t.open_seq += 1
@@ -1396,9 +1673,14 @@ class PaperOrderSession(IbkrSession):
                            for f in ("lmtPrice", "auxPrice", "totalQuantity", "tif",
                                      "ocaGroup", "ocaType", "parentPermId", "transmit")
                            if o.HasField(f)} if o is not None else {}))
+            if self._caps.index_condition is not None and o is not None:
+                # paper-test-3: the conditions and their flags exactly as the message carried them
+                rec.update(conditions=wire_conditions(o), present=list(echo_presence(o)))
             if kind == "openOrder" and oid is not None:
                 with self._cond:
                     self._open_client_absent[int(oid)] = o is not None and not has_cid
+                    if self._caps.index_condition is not None and o is not None:
+                        self._echo_presence[int(oid)] = echo_presence(o)
         with self._cond:
             if len(self.wire_events) < WIRE_RECORD_LIMIT:
                 self.wire_events.append(rec)
