@@ -126,6 +126,17 @@ class IntentState(str, Enum):
 UNRESOLVED_STATES = frozenset({IntentState.RECORDED, IntentState.UNRESOLVED})
 # An exit fill larger than the follower position: the broker account went through flat.
 LEDGER_REVERSAL = "LEDGER_REVERSAL"
+# The states of a declared fill (review F10) that still count some of it: DECLARED (no broker
+# execution of its order yet), PARTIAL (the executions cover part of it, the rest still counts),
+# KEPT (the order is over with fewer executions than declared and the broker's confirmed position
+# agrees with the declaration: the rest still counts, decided once). REPLACED: nothing counts.
+DECLARED_COUNTING_STATES = ("DECLARED", "PARTIAL", "KEPT")
+# The mark (``exec_fills.declared_rule``) on every declared fill this version writes or re-bases:
+# its ``declared_quantity`` is the operator's TOTAL for the order and each broker execution of the
+# order replaces it as it is applied (``apply_fill``). A declared row without it was written by an
+# earlier version (which kept the declared PART and applied the executions on top): while it is
+# not finished it is never processed (``ExecutionCoordinator._earlier_declarations``).
+DECLARED_RULE = "ORDER_TOTAL"
 
 
 class Role(str, Enum):
@@ -289,9 +300,12 @@ class ExecutionStore:
                     c.execute(f"ALTER TABLE exec_orders ADD COLUMN {col} TEXT")
             # Review F10: a fill an operator declared (not broker evidence). declared_quantity is
             # what was declared; quantity is the part not yet replaced by broker executions;
-            # declared_state DECLARED | PARTIAL | REPLACED.
+            # declared_state DECLARED | PARTIAL | KEPT | REPLACED.
+            # Correction 1 of the counted-once fix: declared_rule marks the rows this version
+            # writes (DECLARED_RULE); a row an earlier version wrote has none.
             fcols = {r["name"] for r in c.execute("PRAGMA table_info(exec_fills)")}
-            for col, kind in (("declared_quantity", "INTEGER"), ("declared_state", "TEXT")):
+            for col, kind in (("declared_quantity", "INTEGER"), ("declared_state", "TEXT"),
+                              ("declared_rule", "TEXT")):
                 if col not in fcols:
                     c.execute(f"ALTER TABLE exec_fills ADD COLUMN {col} {kind}")
 
@@ -361,21 +375,26 @@ class ExecutionStore:
         broker_status: str | None = None,
         reasons: list[str] | None = None,
         attempts_delta: int = 0,
+        c: sqlite3.Connection | None = None,
     ) -> None:
-        with self.tx() as c:
-            c.execute(
-                """UPDATE exec_intents SET state=?, broker_status=COALESCE(?, broker_status),
-                reasons=COALESCE(?, reasons), attempts=attempts+?, updated_at=?
-                WHERE order_ref=?""",
-                (
-                    state.value,
-                    broker_status,
-                    json.dumps(reasons) if reasons is not None else None,
-                    attempts_delta,
-                    at.isoformat(),
-                    order_ref,
-                ),
-            )
+        if c is None:
+            with self.tx() as conn:
+                self.set_state(order_ref, state, at, broker_status=broker_status,
+                               reasons=reasons, attempts_delta=attempts_delta, c=conn)
+            return
+        c.execute(
+            """UPDATE exec_intents SET state=?, broker_status=COALESCE(?, broker_status),
+            reasons=COALESCE(?, reasons), attempts=attempts+?, updated_at=?
+            WHERE order_ref=?""",
+            (
+                state.value,
+                broker_status,
+                json.dumps(reasons) if reasons is not None else None,
+                attempts_delta,
+                at.isoformat(),
+                order_ref,
+            ),
+        )
 
     def committed_exit_quantity(self, idea_id: str, *, exclude_ref: str | None = None) -> int:
         """Quantity of the idea already committed to exits that may be live at the broker: every
@@ -485,20 +504,60 @@ class ExecutionStore:
         at: datetime,
         c: sqlite3.Connection | None = None,
         declared: bool = False,
+        declared_total: int | None = None,
+        replacements: list | None = None,
     ) -> LedgerPosition | None:
         """The only writer of follower quantities: one broker execution, applied exactly once.
         An exit fill larger than the position is recorded as it happened; the ledger stops at zero,
         the idea becomes REVERSED and a LEDGER_REVERSAL exception is opened in the same
         transaction (safety review R2). With ``c`` it runs inside the caller's transaction (an
-        operator settlement applies its declared fill and its journal entry atomically)."""
+        operator settlement applies its declared fill and its journal entry atomically).
+
+        ``declared``: an operator's declared fill (review F10); ``declared_total`` the operator's
+        TOTAL for the order (the broker's executions applied before it included), kept as its
+        ``declared_quantity``. A broker execution of an order whose declared fill still counts is ONE
+        fill with
+        it, whichever arrives first. In the same transaction it first replaces that counted
+        declared quantity (the declaration's ``quantity`` falls by it), and only what exceeds it
+        moves the order and the position. Before, it was applied on top of the declaration, and
+        the declaration was then dropped with an entry's sign: an exit's position was reduced
+        twice (3 held, a reduce of 1 settled FILLED: 3, 2, 0 while the broker held 2), a full
+        close opened a false LEDGER_REVERSAL, and an entry's ledger held both for a moment.
+
+        ``replacements``: when given, (declared exec id, quantity) is appended for each counted
+        declaration this execution replaced (the caller's FILL row says what moved and what was
+        replaced). When something was replaced, a LEDGER_REVERSAL's text and journal row give
+        the quantity that moved and the one replaced, with the declared row's id (before, the
+        execution's whole quantity, which a reader would take as what went through flat). When
+        nothing moved, the position's protection is kept, as ``set_declared_remainder`` keeps it
+        when its change is 0 (correction 1)."""
         if c is None:
             with self.tx() as conn:
                 return self.apply_fill(
                     exec_id=exec_id, order=order, quantity=quantity, price=price,
                     executed_at=executed_at, at=at, c=conn, declared=declared,
+                    declared_total=declared_total, replacements=replacements,
                 )
         if c.execute("SELECT 1 FROM exec_fills WHERE exec_id=?", (exec_id,)).fetchone():
             return None
+        replaced = 0  # the counted declared quantity this broker execution replaces
+        taken: list[tuple[str, int]] = []
+        if not declared:
+            for d in c.execute(
+                "SELECT exec_id, quantity FROM exec_fills WHERE order_ref=? AND "
+                "declared_quantity IS NOT NULL AND declared_state IN ('DECLARED','PARTIAL','KEPT') "
+                "AND declared_rule IS NOT NULL AND quantity>0 ORDER BY rowid", (order.order_ref,),
+            ).fetchall():
+                take = min(quantity - replaced, d["quantity"])
+                if take <= 0:
+                    break
+                c.execute("UPDATE exec_fills SET quantity=quantity-? WHERE exec_id=?",
+                          (take, d["exec_id"]))
+                replaced += take
+                taken.append((d["exec_id"], take))
+        if replacements is not None:
+            replacements.extend(taken)
+        moved = quantity - replaced
         c.execute(
             """INSERT INTO exec_fills
             (exec_id,order_ref,idea_id,role,side,quantity,price,executed_at)
@@ -516,13 +575,15 @@ class ExecutionStore:
         )
         if declared:
             c.execute(
-                "UPDATE exec_fills SET declared_quantity=?, declared_state='DECLARED' "
-                "WHERE exec_id=?", (quantity, exec_id),
+                "UPDATE exec_fills SET declared_quantity=?, declared_state='DECLARED', "
+                "declared_rule=? WHERE exec_id=?",
+                (declared_total if declared_total is not None else quantity, DECLARED_RULE,
+                 exec_id),
             )
         c.execute(
             "UPDATE exec_orders SET filled_quantity=filled_quantity+?, updated_at=? "
             "WHERE order_ref=?",
-            (quantity, at.isoformat(), order.order_ref),
+            (moved, at.isoformat(), order.order_ref),
         )
         pos = c.execute(
             "SELECT * FROM exec_positions WHERE idea_id=?", (order.idea_id,)
@@ -533,16 +594,24 @@ class ExecutionStore:
         avg = Decimal(pos["avg_price"]) if pos["avg_price"] else None
         excess = 0
         if order.role == Role.ENTRY:
-            new_qty = qty + quantity
-            avg = ((avg or Decimal(0)) * qty + price * quantity) / new_qty
+            new_qty = qty + moved
+            if replaced:  # the average of the entry fills still counted
+                avg = self._counted_entry_average(c, order.idea_id) or avg
+            else:
+                avg = ((avg or Decimal(0)) * qty + price * quantity) / new_qty
         else:
-            new_qty = qty - quantity
+            new_qty = qty - moved
             if new_qty < 0:
                 excess, new_qty = -new_qty, 0
         status = "OPEN" if new_qty > 0 else ("REVERSED" if excess else "CLOSED")
+        if moved == 0:
+            status = pos["status"]  # wholly a declared fill already counted
         if excess:
+            of = (f", of which {replaced} replaced the declared fill "
+                  f"{', '.join(i for i, _ in taken)} still counted and {moved} moved the ledger"
+                  if replaced else "")
             detail = (
-                f"{order.role.value} {order.side} {quantity} @ {price} ({exec_id}) against a "
+                f"{order.role.value} {order.side} {quantity} @ {price} ({exec_id}){of} against a "
                 f"follower position of {qty}: the account went through flat by {excess}. "
                 "New exposure in this instrument is blocked until a human resolves this."
             )
@@ -558,17 +627,21 @@ class ExecutionStore:
                 idea_id=order.idea_id,
                 c=c,
                 exec_id=exec_id,
-                fill_quantity=quantity,
+                fill_quantity=moved,
                 ledger_before=qty,
                 excess=excess,
+                **({"execution_quantity": quantity, "replaced": replaced,
+                    "declared_exec_ids": [i for i, _ in taken]} if replaced else {}),
             )
         c.execute(
             "UPDATE exec_positions SET quantity=?, avg_price=?, status=?, "
-            "protection='UNKNOWN', updated_at=? WHERE idea_id=?",
+            "protection=CASE WHEN ?=0 THEN protection ELSE 'UNKNOWN' END, updated_at=? "
+            "WHERE idea_id=?",
             (
                 new_qty,
                 str(avg.quantize(Decimal("0.0001"))) if avg is not None else None,
                 status,
+                moved,
                 at.isoformat(),
                 order.idea_id,
             ),
@@ -686,6 +759,28 @@ class ExecutionStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def order_fill_mismatches(self) -> list[tuple[str, str, int, int]]:
+        """(order ref, idea, filled_quantity, the sum of its fills) for every order row whose
+        fills do not sum to its filled quantity (correction 1's startup invariant)."""
+        with self.tx() as c:
+            rows = c.execute(
+                "SELECT o.order_ref, o.idea_id, o.filled_quantity, "
+                "COALESCE(SUM(f.quantity),0) AS fills FROM exec_orders o LEFT JOIN exec_fills f "
+                "ON f.order_ref=o.order_ref GROUP BY o.order_ref "
+                "HAVING o.filled_quantity != COALESCE(SUM(f.quantity),0) ORDER BY o.rowid",
+            ).fetchall()
+        return [(r["order_ref"], r["idea_id"], r["filled_quantity"], r["fills"]) for r in rows]
+
+    def earlier_declared_fills(self) -> list[dict]:
+        """The declared fills an earlier version wrote (no ``declared_rule``) that are not
+        finished (DECLARED or PARTIAL): never processed until the operator has dealt with them."""
+        with self.tx() as c:
+            rows = c.execute(
+                "SELECT * FROM exec_fills WHERE declared_quantity IS NOT NULL AND "
+                "declared_rule IS NULL AND declared_state IN ('DECLARED','PARTIAL') ORDER BY rowid",
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def declared_fill(self, order_ref: str) -> dict | None:
         with self.tx() as c:
             row = c.execute(
@@ -703,44 +798,121 @@ class ExecutionStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    @staticmethod
+    def _counted_entry_average(c: sqlite3.Connection, idea_id: str) -> Decimal | None:
+        """The idea's average entry price from its fills still counted (declared ones for what
+        they still count), or None when no entry counts. The fills are replayed in the order
+        they were executed (broker time, then the order they were applied) with the rule
+        ``apply_fill`` uses as they come: an entry is averaged in by its quantity, an exit
+        leaves the average and lowers the quantity it weighs. Before correction 1 every entry
+        fill was averaged and exits were ignored, so an entry after a partial exit was weighed
+        against shares already sold (the review's example: 4 at 50, 2 sold, 2 at 52 gave 50.67
+        where the incremental average is 51). The average feeds the risk gates (an add's held
+        risk, the portfolio's exposure at cost)."""
+        rows = c.execute(
+            "SELECT role, quantity, price FROM exec_fills WHERE idea_id=? AND quantity>0 "
+            "ORDER BY executed_at, rowid", (idea_id,),
+        ).fetchall()
+        held, cost, avg = 0, Decimal(0), None
+        for r in rows:
+            q, p = r["quantity"], Decimal(r["price"])
+            if r["role"] == Role.ENTRY.value:
+                held, cost = held + q, cost + p * q
+                avg = cost / held
+            elif held:
+                held = max(held - q, 0)
+                cost = avg * held
+        return avg
+
     def set_declared_remainder(self, exec_id: str, remainder: int, state: str, at: datetime, *,
                                declared_quantity: int | None = None,
-                               price: str | None = None) -> int:
+                               price: str | None = None,
+                               rule: str | None = None,
+                               c: sqlite3.Connection | None = None) -> int:
         """Replace (part of) a declared fill by broker evidence: its counted quantity becomes
-        ``remainder`` and the order row and the idea's position move by the difference; the
-        position's average is recomputed from the fills still counted. Returns the change."""
-        with self.tx() as c:
-            f = c.execute("SELECT * FROM exec_fills WHERE exec_id=?", (exec_id,)).fetchone()
-            delta = remainder - f["quantity"]
+        ``remainder`` and the order row and the idea's position move by the difference, with
+        the order's own sign (an exit's declared fill no longer counted gives its shares
+        back; before, it was taken a second time, as if it were an entry's); the position's
+        average is recomputed from the fills still counted. Returns the change. With ``c``
+        inside the caller's transaction (the evidence pass writes the row, its record and its
+        journal row in one). ``rule``: re-bases the row under this version's rule (its mark,
+        ``DECLARED_RULE``)."""
+        if c is None:
+            with self.tx() as conn:
+                return self.set_declared_remainder(exec_id, remainder, state, at,
+                                                   declared_quantity=declared_quantity,
+                                                   price=price, rule=rule, c=conn)
+        f = c.execute("SELECT * FROM exec_fills WHERE exec_id=?", (exec_id,)).fetchone()
+        delta = remainder - f["quantity"]
+        c.execute(
+            "UPDATE exec_fills SET quantity=?, declared_state=?, "
+            "declared_quantity=COALESCE(?, declared_quantity), price=COALESCE(?, price), "
+            "declared_rule=COALESCE(?, declared_rule) WHERE exec_id=?",
+            (remainder, state, declared_quantity, price, rule, exec_id),
+        )
+        c.execute(
+            "UPDATE exec_orders SET filled_quantity=filled_quantity+?, updated_at=? "
+            "WHERE order_ref=?", (delta, at.isoformat(), f["order_ref"]),
+        )
+        pos = c.execute(
+            "SELECT quantity, status FROM exec_positions WHERE idea_id=?", (f["idea_id"],)
+        ).fetchone()
+        avg = self._counted_entry_average(c, f["idea_id"])
+        sign = 1 if f["role"] == Role.ENTRY.value else -1
+        raw = pos["quantity"] + sign * delta
+        qty, excess = max(raw, 0), max(-raw, 0)
+        status = pos["status"] if qty > 0 or pos["status"] != "OPEN" else "CLOSED"
+        if excess:
+            # Correction 1 (the review's floor): the change takes the idea through zero. Before,
+            # the ledger stopped at zero silently; now as in apply_fill (safety review R2): the
+            # idea is REVERSED and LEDGER_REVERSAL opens in the same transaction. (An entry whose
+            # executions show less than declared after exits of the idea; settlement refuses an
+            # exit's correction that would do it.)
+            status = "REVERSED"
             c.execute(
-                "UPDATE exec_fills SET quantity=?, declared_state=?, "
-                "declared_quantity=COALESCE(?, declared_quantity), price=COALESCE(?, price) "
-                "WHERE exec_id=?", (remainder, state, declared_quantity, price, exec_id),
+                "INSERT INTO exec_exceptions (at,kind,idea_id,order_ref,detail) "
+                "VALUES (?,?,?,?,?)",
+                (at.isoformat(), LEDGER_REVERSAL, f["idea_id"], f["order_ref"],
+                 (f"the declared fill {exec_id} of {f['order_ref']} ({f['role']}) now counts "
+                  f"{remainder} instead of {f['quantity']} against a follower position of "
+                  f"{pos['quantity']}: the account went through flat by {excess}. New exposure "
+                  "in this instrument is blocked until a human resolves this.")),
             )
-            c.execute(
-                "UPDATE exec_orders SET filled_quantity=filled_quantity+?, updated_at=? "
-                "WHERE order_ref=?", (delta, at.isoformat(), f["order_ref"]),
-            )
-            pos = c.execute(
-                "SELECT quantity, status FROM exec_positions WHERE idea_id=?", (f["idea_id"],)
-            ).fetchone()
-            entries = c.execute(
-                "SELECT quantity, price FROM exec_fills WHERE idea_id=? AND role=? AND "
-                "quantity>0", (f["idea_id"], Role.ENTRY.value),
-            ).fetchall()
-            total = sum(r["quantity"] for r in entries)
-            avg = (sum(Decimal(r["price"]) * r["quantity"] for r in entries) / total
-                   if total else None)
-            qty = max(pos["quantity"] + delta, 0)
-            status = pos["status"] if qty > 0 or pos["status"] != "OPEN" else "CLOSED"
-            c.execute(
-                "UPDATE exec_positions SET quantity=?, avg_price=COALESCE(?, avg_price), "
-                "status=?, protection=CASE WHEN ?=0 THEN protection ELSE 'UNKNOWN' END, "
-                "updated_at=? WHERE idea_id=?",
-                (qty, str(avg.quantize(Decimal("0.0001"))) if avg is not None else None,
-                 "OPEN" if qty > 0 else status, delta, at.isoformat(), f["idea_id"]),
-            )
+            self.log(at, LEDGER_REVERSAL, order_ref=f["order_ref"], idea_id=f["idea_id"], c=c,
+                     exec_id=exec_id, counted_before=f["quantity"], counted=remainder,
+                     ledger_before=pos["quantity"], excess=excess)
+        c.execute(
+            "UPDATE exec_positions SET quantity=?, avg_price=COALESCE(?, avg_price), "
+            "status=?, protection=CASE WHEN ?=0 THEN protection ELSE 'UNKNOWN' END, "
+            "updated_at=? WHERE idea_id=?",
+            (qty, str(avg.quantize(Decimal("0.0001"))) if avg is not None else None,
+             "OPEN" if qty > 0 else status, delta, at.isoformat(), f["idea_id"]),
+        )
         return delta
+
+    def adopt_earlier_declaration(self, exec_id: str, waiting: int, at: datetime,
+                                  c: sqlite3.Connection) -> tuple[int, int]:
+        """Correction 1, item 4: a verified clear of DECLARED_FILL_FROM_EARLIER_VERSION. The
+        contract reconciled clean as it stands, so the ledger is kept and the earlier version's
+        row is re-based under this version's rule without moving the position: it counts the
+        larger of what it counted and the broker's executions of its order held meanwhile
+        (``waiting``), which then replace it, and its total becomes the order's executions applied
+        plus that. Inside the caller's transaction. Returns (counted, total)."""
+        f = c.execute("SELECT * FROM exec_fills WHERE exec_id=?", (exec_id,)).fetchone()
+        got = c.execute(
+            "SELECT COALESCE(SUM(quantity),0) FROM exec_fills WHERE order_ref=? AND "
+            "declared_quantity IS NULL", (f["order_ref"],),
+        ).fetchone()[0]
+        counted = max(f["quantity"], waiting)
+        c.execute(
+            "UPDATE exec_fills SET quantity=?, declared_quantity=?, declared_state='PARTIAL', "
+            "declared_rule=? WHERE exec_id=?", (counted, got + counted, DECLARED_RULE, exec_id),
+        )
+        c.execute(
+            "UPDATE exec_orders SET filled_quantity=filled_quantity+?, updated_at=? "
+            "WHERE order_ref=?", (counted - f["quantity"], at.isoformat(), f["order_ref"]),
+        )
+        return counted, got + counted
 
     def insert_position(self, c: sqlite3.Connection, pos: LedgerPosition) -> None:
         d = pos.model_dump(mode="json")
@@ -861,27 +1033,33 @@ class ExecutionStore:
         *,
         idea_id: str | None = None,
         order_ref: str | None = None,
+        c: sqlite3.Connection | None = None,
     ) -> bool:
-        """Open an exception record unless the same kind is already open for this idea/order."""
-        with self.tx() as c:
-            open_ = c.execute(
-                "SELECT 1 FROM exec_exceptions WHERE kind=? AND idea_id IS ? AND order_ref IS ? "
-                "AND resolved_at IS NULL",
-                (kind, idea_id, order_ref),
-            ).fetchone()
-            if open_:
-                return False
-            c.execute(
-                "INSERT INTO exec_exceptions (at,kind,idea_id,order_ref,detail) VALUES (?,?,?,?,?)",
-                (at.isoformat(), kind, idea_id, order_ref, detail),
-            )
+        """Open an exception record unless the same kind is already open for this idea/order.
+        With ``c`` inside the caller's transaction."""
+        if c is None:
+            with self.tx() as conn:
+                return self.raise_exception(at, kind, detail, idea_id=idea_id,
+                                            order_ref=order_ref, c=conn)
+        open_ = c.execute(
+            "SELECT 1 FROM exec_exceptions WHERE kind=? AND idea_id IS ? AND order_ref IS ? "
+            "AND resolved_at IS NULL",
+            (kind, idea_id, order_ref),
+        ).fetchone()
+        if open_:
+            return False
+        c.execute(
+            "INSERT INTO exec_exceptions (at,kind,idea_id,order_ref,detail) VALUES (?,?,?,?,?)",
+            (at.isoformat(), kind, idea_id, order_ref, detail),
+        )
         return True
 
     def resolve_exceptions(
-        self, at: datetime, kind: str, *, idea_id: str | None = None, order_ref: str | None = None
+        self, at: datetime, kind: str, *, idea_id: str | None = None, order_ref: str | None = None,
+        c: sqlite3.Connection | None = None,
     ) -> int:
         """Resolve the open exceptions of ``kind`` for ``idea_id`` (and, when given, only those
-        recorded against ``order_ref``)."""
+        recorded against ``order_ref``). With ``c`` inside the caller's transaction."""
         sql = (
             "UPDATE exec_exceptions SET resolved_at=? WHERE kind=? AND idea_id IS ? "
             "AND resolved_at IS NULL"
@@ -890,8 +1068,10 @@ class ExecutionStore:
         if order_ref is not None:
             sql += " AND order_ref=?"
             args.append(order_ref)
-        with self.tx() as c:
+        if c is not None:
             return c.execute(sql, args).rowcount
+        with self.tx() as conn:
+            return conn.execute(sql, args).rowcount
 
     def open_exception_refs(self, kinds: tuple[str, ...]) -> list[tuple[str, str | None, str | None]]:
         """(kind, idea_id, order_ref) of every open record of these kinds, in one query."""
@@ -906,15 +1086,20 @@ class ExecutionStore:
         return [(r["kind"], r["idea_id"], r["order_ref"]) for r in rows]
 
     def update_exception_detail(self, kind: str, detail: str, *, idea_id: str | None = None,
-                                order_ref: str | None = None) -> bool:
+                                order_ref: str | None = None,
+                                c: sqlite3.Connection | None = None) -> bool:
         """Replace the text of the open record of ``kind`` for this idea/order (True when it
-        changed). Used only where a record's text must follow its condition."""
-        with self.tx() as c:
-            return c.execute(
-                "UPDATE exec_exceptions SET detail=? WHERE kind=? AND idea_id IS ? AND "
-                "order_ref IS ? AND resolved_at IS NULL AND detail != ?",
-                (detail, kind, idea_id, order_ref, detail),
-            ).rowcount > 0
+        changed). Used only where a record's text must follow its condition. With ``c`` inside
+        the caller's transaction."""
+        if c is None:
+            with self.tx() as conn:
+                return self.update_exception_detail(kind, detail, idea_id=idea_id,
+                                                    order_ref=order_ref, c=conn)
+        return c.execute(
+            "UPDATE exec_exceptions SET detail=? WHERE kind=? AND idea_id IS ? AND "
+            "order_ref IS ? AND resolved_at IS NULL AND detail != ?",
+            (detail, kind, idea_id, order_ref, detail),
+        ).rowcount > 0
 
     def exceptions(self, *, open_only: bool = False) -> list[ExceptionRecord]:
         with self.tx() as c:

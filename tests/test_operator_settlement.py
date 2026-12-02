@@ -550,6 +550,8 @@ def test_every_exception_kind_has_an_operator_class():
         # Rule R (DECIDED 61, 62): the replacement not sent, and the one alert for held shares
         # without a working stop.
         C.EXIT_REPLACEMENT_NOT_SENT, C.HELD_WITHOUT_WORKING_STOP,
+        # Correction 1 of the counted-once fix: an earlier version's unfinished declaration.
+        C.DECLARED_FILL_FROM_EARLIER_VERSION, C.ORDER_FILLS_DISAGREE,
     }
     assert opened <= kinds
     assert opened == set(cat.EXCEPTION_ACTIONS)

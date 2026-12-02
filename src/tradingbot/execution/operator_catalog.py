@@ -206,6 +206,23 @@ EXCEPTION_ACTIONS: dict[str, tuple[str, str]] = {
     "SETTLEMENT_DIFFERS_FROM_BROKER": (
         CLEAR, ("the broker's executions differ from your FILLED declaration: check the position "
                 "at the broker, then clear (verified by reconciliation)")),
+    # Correction 1 of the counted-once fix: an order row whose filled quantity differs from the sum
+    # of the store's fills for it (checked at each start).
+    "ORDER_FILLS_DISAGREE": (
+        CLEAR, ("the store was changed outside the bot or damaged: compare the idea's ledger with "
+                "the broker's executions of the order and its position, fix the account at the "
+                "broker if needed, then clear (verified by reconciliation; it opens again at the "
+                "next start while the two differ)")),
+    # Correction 1 of the counted-once fix: a FILLED declaration an earlier version recorded and
+    # did not finish; its quantities and its order's executions wait until you deal with it.
+    "DECLARED_FILL_FROM_EARLIER_VERSION": (
+        CLEAR, ("compare the idea's ledger with the broker's position and every execution of the "
+                "order at the broker (all clients); then either settle the order's total "
+                "(SETTLE <ref> FILLED <total> @ <price>, executions reported before your "
+                "declaration included: accepted only if the ledger then agrees with the broker), "
+                "or, once the contract reconciles clean as it stands (the executions held for the "
+                "row aside; trade any difference at the broker by hand first), clear it: the "
+                "ledger is kept and the held executions replace the declaration")),
     "SETTLED_INTENT_CONTRADICTED": (
         CLEAR, ("the broker shows the settled order after all: review the extra position at "
                 "the broker, then clear (verified by reconciliation)")),

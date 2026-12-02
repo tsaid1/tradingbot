@@ -898,7 +898,84 @@ not even protective upkeep, which the next normal sync does. It reads first
 contradicts (the order or its fills visible, a fill outside the limit, off tick or increment, or a
 resulting follower position the broker's cannot equal, allowing only for other intents of unknown
 outcome in the contract). A declared fill goes through `apply_fill` (`exec_id = OPERATOR:<request>`)
-so protection must then be confirmed at the broker like any fill. The settlement opens
+so protection must then be confirmed at the broker like any fill. **A declared fill and the
+broker's report of it are one fill**, whichever arrives first (before this
+change the two were added together). The declaration keeps the operator's total for
+the order (`declared_quantity`; executions the broker reported before it count towards that
+total and never replace any of it). Each broker execution of that order, when `apply_fill`
+applies it, first replaces the declared quantity still counted, in the same transaction; only
+what exceeds it moves the order and the position. While the executions cover only part of the
+declaration and the order is not over, the rest still counts (`DECLARED_FILL_PARTIAL`); once they
+cover it, or the order's completed row shows it over, the ledger holds exactly the broker's
+executions (`DECLARED_FILL_REPLACED`), and a declared remainder no longer counted moves the
+position back with the order's own sign. For an EXIT that give-back is gated
+(`_give_back_gate`): the shares come back only when the broker's position in the contract,
+every idea in it counted and confirmed over the reconciliation window (the same value on
+`exit_no_trace_lookups` spaced reads over `settle_seconds`; a restart or a failed read starts it
+again), holds what the ledger would then hold with every other intent of unknown outcome in the
+contract counted as not filled: when shares come back, such an intent counts only as possibly
+filled, never as filled (correction 2; before, the allowance the settlement's own check makes for
+those intents could decide a give-back and, with a declared rest of two or more, leave the ledger
+above the broker for good when that intent never filled); `SETTLEMENT_DIFFERS_FROM_BROKER`
+(`QUANTITY_DIFFERS`) then says so, and that the position is the whole contract's, so what it
+holds may be another difference in the contract. When that position agrees with the declaration, the rest
+stays counted for good (`KEPT`, journal `DECLARED_FILL_KEPT`) and
+`SETTLEMENT_DIFFERS_FROM_BROKER` says that the operator declared N, the broker's executions show
+M and the order over, and the broker's position agrees with the declaration (blocking,
+CLEAR-class; a later execution of that order replaces the kept rest, and the record closes).
+Unconfirmed, agreeing with neither, unable to tell the two apart beside orders of unknown
+outcome, or holding the given-back ledger only if such an order has filled (`AMBIGUOUS`), the rest
+stays counted, `OPERATOR_SETTLEMENT_UNVERIFIED` says why and blocks (journal
+`DECLARED_FILL_HELD`, once per change of its text), and every sync looks again; when the ledger is
+thus kept below the broker's position, the record says that a share the broker holds beyond it may
+be without a stop of the bot's (a partial give-back is not built). A correction that gives an
+exit's declared shares back follows the same rule on its one position read: refused
+(`BROKER_POSITION_HOLDS_IT_ONLY_IF_FILLED`, naming the intents) when only such an intent's fill
+would make the position hold them. So a give-back never takes the contract's ledger above the
+broker's position as confirmed over the window (or, for a correction, as read). That is what the
+rule guarantees, and no more: the position is the broker's as read, and reads that agree while
+all are stale (a fill missed by both the execution list and the position read) look like a true
+position; and the allowance still decides between keeping a declaration (`KEPT`) and holding it,
+so a position that fits the declaration only if another intent of unknown outcome filled is taken
+as agreeing with it. A kept declaration moves nothing, and its record blocks the contract, but if
+that intent never fills the ledger stays off the broker's position (above it when that intent was
+a sale for a long idea, or a buy for a short one) while the `KEPT` record says the position
+agrees, and `KEPT` is not looked at again. The operator's first settlement is checked on one read
+with the allowance, as before. An entry's rest still goes at once: the ledger then falls to the broker's
+executions, below the broker's position if the operator was right, never above it. While held,
+the record names any of the idea's own protective orders working for more than the broker
+holds: such an order is left working, with `UNPROTECTED_POSITION` open, until the lower position
+is confirmed over the window, then resized to it (cancelled when nothing is left to cover), as
+the protection check does for any position read (a read alone never lowers protection). Each
+row's writes, its record and its journal rows are one transaction. A settled exit's executions
+arrive only under its own order reference, in both exit modes, so a broker report can replace
+only that exit's own declaration, recorded by this version, and is never counted on top of it (a
+declaration an earlier version recorded is deliberately never replaced; below): an exit intent
+has one order row, written ahead under the intent's ref (`_record`;
+an exit has no child), and every execution is applied to the row of its own ref (`sync`); a
+resend rebuilds exactly the recorded refs (`_rebuild`); the bounded mode never sends a submitted
+exit again (`_exit_not_resent`) nor an expired one (`_cancel_expired_exits`), and the publisher's
+exit sent again after an expiry is a new action under its own ref (`order_ref_for`), settled by
+its own ref; rule R's replacement (`<ref>.R1`, its own intent and row) exists only in the default
+mode and is never sent for an exit the operator settled `FILLED` (`OPERATOR_SATISFIED`). Before, the broker's
+execution was applied on top of the declaration and the declaration was then dropped with an
+entry's sign: an exit's position was reduced twice (3 held, a reduce of 1 settled FILLED: 3, 2,
+then 0 while the broker held 2; the bot's stop cancelled; no record), a full close opened a false
+`LEDGER_REVERSAL`, and an entry's ledger held both for a moment inside the sync (its `FILL`
+row). This is the store's own rule, in both exit modes. Every declared row this version writes or
+re-bases carries a mark (`exec_fills.declared_rule = ORDER_TOTAL`). A declared row an earlier
+version wrote has none: that version kept the declared part, not the order's total, applied the
+broker's executions on top and moved a remainder with an entry's sign, so such a row cannot be
+read with this rule. From the first sync after the upgrade, every one of them that is not finished
+(`DECLARED` or `PARTIAL`) is named by a blocking `DECLARED_FILL_FROM_EARLIER_VERSION`
+(`_earlier_declarations`, CLEAR-class): its quantities are left alone (the evidence pass and
+`apply_fill` pass it by) and the broker's executions of its order wait, unapplied, while it is
+open. The operator ends it either with the order's total (`settle <ref> FILLED`, accepted only if
+the follower position, every execution of the order applied, then agrees with the broker's; it
+re-bases the row and resolves the record in one transaction) or with a clear once the contract
+reconciles clean as it stands, the waiting executions aside (the ledger is kept; the row is
+re-based so that they replace it and move nothing). A row an earlier version finished
+(`REPLACED`) is not touched. When an execution replaced part of a declaration, its `FILL` row says what moved the ledger and what was replaced (and which declared row), and a `LEDGER_REVERSAL` it opens gives the quantity that moved, the one replaced and the declared row; a fill that moves nothing keeps the position's protection. A declared remainder whose change would take the idea through zero opens `LEDGER_REVERSAL` (`REVERSED`) as `apply_fill` does, never a silent zero, and a correction that would take an exit through zero is refused (`EXIT_FILL_EXCEEDS_FOLLOWER_POSITION`). The average price is replayed from the fills still counted in the order they were executed (an exit lowers the quantity it weighs), as `apply_fill` builds it fill by fill; it feeds the risk gates. At its first sync each process checks that every order row's filled quantity equals the sum of the store's fills for it; an order where they differ opens `ORDER_FILLS_DISAGREE` (blocking, CLEAR-class). The settlement opens
 `OPERATOR_SETTLEMENT_UNVERIFIED`, a blocking kind that only `lift_verified_blocks` resolves, never
 in the call that records the settlement, after a full successful sync and a reconciliation with no
 blocking discrepancy in that contract. After `NOT_AT_BROKER` or `CANCELLED` it also needs the

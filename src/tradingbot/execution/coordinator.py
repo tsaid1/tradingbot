@@ -60,8 +60,9 @@ from tradingbot.execution.broker import (
     broker_environment,
     supports_price_conditions,
 )
-from tradingbot.execution.operator_catalog import attribute_hint, release_phrase
+from tradingbot.execution.operator_catalog import attribute_hint, release_phrase, settle_phrase
 from tradingbot.execution.store import (
+    DECLARED_COUNTING_STATES,
     LEDGER_REVERSAL,
     UNRESOLVED_STATES,
     ExecutionStore,
@@ -332,6 +333,31 @@ SETTLED_INTENT_CONTRADICTED = "SETTLED_INTENT_CONTRADICTED"
 # quantity differs (its detail then starts QUANTITY_DIFFERS); CLEAR-class.
 SETTLEMENT_DIFFERS_FROM_BROKER = "SETTLEMENT_DIFFERS_FROM_BROKER"
 QUANTITY_DIFFERS = "QUANTITY_DIFFERS"
+# The gate on an exit's declared remainder once its order is over with fewer executions than
+# declared (the lead's decision on the review of e26e2c6, item 2; the owner's DECIDED 78, point
+# 2): the broker's position in the contract, confirmed over the reconciliation window, holds the
+# shares the ledger would hold with them given back, with every other order of unknown outcome
+# counted as not filled (GIVE_BACK; correction 2), holds what the ledger holds with the
+# declaration (DECLARATION: kept), or is unconfirmed, agrees with neither, or cannot tell the two
+# apart beside orders of unknown outcome, or holds the given-back ledger only if such an order
+# filled (AMBIGUOUS; held: still counted, blocked, reconsidered at every sync). Journal:
+# DECLARED_FILL_KEPT, DECLARED_FILL_HELD (once per change of its text).
+GIVE_BACK, DECLARATION = "GIVE_BACK", "DECLARATION"
+UNCONFIRMED, NEITHER, AMBIGUOUS = "UNCONFIRMED", "NEITHER", "AMBIGUOUS"
+DECLARED_FILL_KEPT, DECLARED_FILL_HELD = "DECLARED_FILL_KEPT", "DECLARED_FILL_HELD"
+# Correction 1, item 4: a FILLED declaration an earlier version recorded (no ``declared_rule``
+# mark) and did not finish. That version kept the declared PART as its total and applied the
+# broker's executions on top, so this version never processes such a row: it leaves its
+# quantities alone, applies none of that order's executions while this blocking record is open,
+# and names the row. The operator ends it with the order's total (``settle <ref> FILLED``), which
+# re-bases the row under this version's rule only if the broker's position then agrees, or with a
+# CLEAR once the contract reconciles clean as it stands (the ledger kept, the row re-based so that
+# the held executions replace it). Journal: EARLIER_DECLARATION_REBASED once it is.
+DECLARED_FILL_FROM_EARLIER_VERSION = "DECLARED_FILL_FROM_EARLIER_VERSION"
+EARLIER_DECLARATION_REBASED = "EARLIER_DECLARATION_REBASED"
+# Correction 1 (the review's startup invariant): an order row whose filled quantity differs from
+# the sum of the store's fills for it (``_check_order_fills``). Blocking, CLEAR-class.
+ORDER_FILLS_DISAGREE = "ORDER_FILLS_DISAGREE"
 # The intent reasons an operator settlement that declared no (further) fill leaves behind.
 SETTLED_WITHOUT_FILL_REASONS = ("OPERATOR_SETTLED_NOT_AT_BROKER", "OPERATOR_SETTLED_CANCELLED")
 # The owner's decision 61, point 3 (default exit mode): the two operator releases
@@ -383,6 +409,8 @@ INSTRUMENT_BLOCKING_KINDS = (
     OPERATOR_SETTLEMENT_UNVERIFIED,
     SETTLED_INTENT_CONTRADICTED,
     SETTLEMENT_DIFFERS_FROM_BROKER,  # only with QUANTITY_DIFFERS (see _instrument_block)
+    DECLARED_FILL_FROM_EARLIER_VERSION,  # an earlier version's unfinished declaration (item 4)
+    ORDER_FILLS_DISAGREE,  # the store's per-order invariant broken (correction 1)
     UNKNOWN_OUTCOME_EXIT_NOT_RESENT,  # default exit mode only (review S2)
     SURPLUS_EXIT_CANCEL_UNCONFIRMED,  # default exit mode only (review S2, round 2 S1)
     EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT,  # default exit mode only (owner, review c20a)
@@ -811,6 +839,12 @@ class ExecutionCoordinator:
         # position reads of one same value, as (time, net), whatever the ledger says (in memory:
         # a different value, a failed read or a restart starts it again).
         self._held_runs: dict[str, list[tuple[datetime, int]]] = {}
+        # Correction 1, item 4: the order refs of the unfinished declarations an earlier version
+        # wrote (``_earlier_declarations``, every sync): their executions are not applied.
+        self._held_declared: set[str] = set()
+        # Correction 1: the store's per-order invariant is checked once per process, at its
+        # first sync (``_check_order_fills``).
+        self._fills_checked = False
         # Review S2 (default mode): the exit refs whose last surplus cancel is not confirmed yet
         # (derived from the marks, so rebuilt after a start).
         self._surplus_unconfirmed: set[str] = set()
@@ -1016,6 +1050,8 @@ class ExecutionCoordinator:
         cancels are left to the next normal sync (an operator settlement uses this)."""
         now = self.clock()
         self._due_replacements = []  # proven again by this sync, or not at all
+        if not self._fills_checked:
+            self._check_order_fills(now)
         try:
             fills = self.broker.executions()
             open_orders = self.broker.open_orders()
@@ -1037,10 +1073,13 @@ class ExecutionCoordinator:
                                      if p.contract.contract_key == key), now)
         ours = {o.order_ref: o for o in self.store.orders()}
         touched: set[str] = set()
+        # An earlier version's unfinished declaration: its order's executions wait (item 4).
+        self._held_declared = self._earlier_declarations(fills, open_orders, positions_read, now)
         for f in fills:
             row = ours.get(f.order_ref)
-            if row is None or self.store.has_fill(f.exec_id):
+            if row is None or self.store.has_fill(f.exec_id) or f.order_ref in self._held_declared:
                 continue
+            replaced: list[tuple[str, int]] = []
             pos = self.store.apply_fill(
                 exec_id=f.exec_id,
                 order=row,
@@ -1048,9 +1087,13 @@ class ExecutionCoordinator:
                 price=f.price,
                 executed_at=f.executed_at,
                 at=now,
+                replacements=replaced,
             )
             if pos is not None:
                 touched.add(row.idea_id)
+                # Correction 1: when the execution replaced a declaration still counted, the row
+                # says what moved the ledger and what was replaced (and which declaration).
+                part = sum(q for _, q in replaced)
                 self.store.log(
                     now,
                     "FILL",
@@ -1062,12 +1105,14 @@ class ExecutionCoordinator:
                     price=str(f.price),
                     exec_id=f.exec_id,
                     ledger_quantity=pos.quantity,
+                    **({"moved": f.quantity - part, "replaced": part,
+                        "declared_exec_ids": [i for i, _ in replaced]} if replaced else {}),
                 )
         self._refresh_orders(open_orders, now, completed)
         touched |= self._ended_exits_seen_working(open_orders, now)
         self._lift_exit_while_entry_unknown(now)
         touched |= self._settlement_contradictions(open_orders, fills, completed, now)
-        touched |= self._declared_fill_evidence(completed, now)
+        touched |= self._declared_fill_evidence(completed, now, open_orders, positions_read)
         if record_only:
             return True
         asked = self._cancel_stopped_out_entries(open_orders)
@@ -2674,7 +2719,104 @@ class ExecutionCoordinator:
                 out.add(idea)
         return out
 
-    def _declared_fill_evidence(self, completed, now) -> set[str]:
+    def _check_order_fills(self, now: datetime) -> None:
+        """Correction 1 (the review's startup invariant): for every order row, the fills the
+        store holds for it sum to its ``filled_quantity`` (``apply_fill``,
+        ``set_declared_remainder`` and an earlier version's re-base keep the two equal). A row
+        where they differ (a store changed outside the bot, or damaged) opens a blocking
+        ORDER_FILLS_DISAGREE naming the order and both numbers (CLEAR-class; raised again at the
+        next start while they differ). Once per process, at its first sync."""
+        self._fills_checked = True
+        for ref, idea, filled, rows in self.store.order_fill_mismatches():
+            detail = (f"{ref} ({idea}): its order row says {filled} filled, but the fills the "
+                      f"store holds for it sum to {rows}. Every change of the ledger keeps the "
+                      "two equal, so the store was changed outside the bot or damaged. New "
+                      "exposure in this contract is blocked. Compare the idea's ledger with the "
+                      "broker's executions of the order and its position, then clear this once "
+                      "reconciliation is clean (it opens again at the next start while the two "
+                      "differ).")
+            if self.store.raise_exception(now, ORDER_FILLS_DISAGREE, detail, idea_id=idea,
+                                          order_ref=ref):
+                self.store.log(now, ORDER_FILLS_DISAGREE, order_ref=ref, idea_id=idea,
+                               filled_quantity=filled, fills_sum=rows)
+
+    def _earlier_declarations(self, fills, open_orders, positions_read, now) -> set[str]:
+        """Correction 1, item 4: every FILLED declaration an earlier version recorded (no
+        ``declared_rule`` mark) and did not finish is identified by a blocking
+        DECLARED_FILL_FROM_EARLIER_VERSION naming the row, from the first sync after the upgrade.
+        That version kept the declared PART as ``declared_quantity`` and applied the broker's
+        executions on top, so its row cannot be read with this version's rule: its quantities are
+        left alone (the evidence pass and ``apply_fill`` pass it by) and the broker's executions
+        of its order are held, not applied, while it is open (the record says how many). The
+        record's text follows the condition (journaled once per change) and names any protective
+        order of the idea working for more than the broker holds. It resolves once the operator
+        has re-based the row with the order's total (``settlement._correct_declaration``), which
+        is accepted only if the broker's position then agrees (EARLIER_DECLARATION_REBASED).
+        Returns the order refs held."""
+        rows = self.store.earlier_declared_fills()
+        held_refs = {d["order_ref"] for d in rows}
+        for kind, idea, ref in self.store.open_exception_refs(
+                (DECLARED_FILL_FROM_EARLIER_VERSION,)):
+            if ref not in held_refs and self.store.resolve_exceptions(
+                    now, DECLARED_FILL_FROM_EARLIER_VERSION, idea_id=idea, order_ref=ref):
+                self.store.log(now, EARLIER_DECLARATION_REBASED, order_ref=ref, idea_id=idea,
+                               rule="the operator's total re-based the earlier version's "
+                               "declaration under this version's rule")
+        for d in rows:
+            ref, idea = d["order_ref"], d["idea_id"]
+            waiting = sorted(f.exec_id for f in fills
+                             if f.order_ref == ref and not self.store.has_fill(f.exec_id))
+            pos = self.store.position(idea)
+            held = None
+            if pos is not None:
+                key = self._key_of(pos.symbol, pos.asset_class, pos.contract_key)
+                held = sum(p.quantity for p in positions_read if p.contract.contract_key == key)
+            detail = (
+                f"{d['exec_id']}: a FILLED declaration for {ref} ({idea}) that an earlier version "
+                f"of the bot recorded and did not finish ({d['declared_state']}: "
+                f"{d['quantity']} still counted, declared {d['declared_quantity']}). That version "
+                "kept the declared part, not the order's total, and applied the broker's "
+                "executions on top, so this version leaves the row's quantities as they are and "
+                f"applies none of the broker's executions of {ref} while this record is open "
+                f"({len(waiting)} reported and waiting"
+                + (f": {', '.join(waiting)}" if waiting else "") + "). New exposure in this "
+                f"contract is blocked. Compare the idea's ledger ({pos.quantity if pos else '?'}) "
+                f"with the broker's position in the contract ({held}) and with every execution of "
+                f"{ref} at the broker (all clients). Then either settle the order's total "
+                f"({settle_phrase(ref, 'FILLED', '<total>', '<price>')}), accepted only if the "
+                "ledger, with every execution of the order applied, then agrees with the broker's "
+                "position; or, once the contract reconciles clean as it stands (these executions "
+                "aside), clear this record: the ledger is kept and the held executions replace "
+                "the declaration. If neither is possible, the earlier version left the ledger "
+                "wrong: trade the difference at the broker by hand first.")
+            beyond = self._protective_beyond(pos, open_orders, held) \
+                if pos is not None and held is not None else []
+            if beyond:
+                detail += (f" The bot's {', '.join(beyond)} work(s) for more than the broker's "
+                           "position: left working, with UNPROTECTED_POSITION open (a position "
+                           "read alone never lowers protection), until the lower position is "
+                           "confirmed over the reconciliation window; then resized to it, or "
+                           "cancelled when nothing is left to cover.")
+            with self.store.tx() as c:  # the record and its journal row together (correction 2)
+                if self.store.raise_exception(now, DECLARED_FILL_FROM_EARLIER_VERSION, detail,
+                                              idea_id=idea, order_ref=ref, c=c):
+                    event = DECLARED_FILL_FROM_EARLIER_VERSION
+                elif self.store.update_exception_detail(DECLARED_FILL_FROM_EARLIER_VERSION,
+                                                        detail, idea_id=idea, order_ref=ref, c=c):
+                    event = f"{DECLARED_FILL_FROM_EARLIER_VERSION}_CHANGED"
+                else:
+                    continue
+                self.store.log(now, event, order_ref=ref, idea_id=idea, c=c, exec_id=d["exec_id"],
+                               state=d["declared_state"], still_counted=d["quantity"],
+                               declared=d["declared_quantity"], waiting=waiting,
+                               broker_held=held, protective=beyond,
+                               rule="an earlier version's unfinished declaration is never "
+                               "processed silently: its quantities are left alone until the "
+                               "operator re-bases it")
+        return held_refs
+
+    def _declared_fill_evidence(self, completed, now, open_orders=(),
+                                positions_read=None) -> set[str]:
         """Review F10: broker executions for an intent an operator settled FILLED replace the
         declaration, never add to it. While they cover only part of it and the order is not over,
         the declared remainder still counts (the ledger holds the larger of declared and
@@ -2682,10 +2824,38 @@ class ExecutionCoordinator:
         shows the order over, the ledger holds exactly the broker's fills; a quantity or average
         price that differs from the declaration opens SETTLEMENT_DIFFERS_FROM_BROKER (blocking
         only for a quantity), otherwise the verification block closes on that evidence. Returns
-        the ideas touched."""
+        the ideas touched.
+
+        Each broker execution already replaced the declared quantity it covers when it was
+        applied (``ExecutionStore.apply_fill``), so the remainder set here equals what still
+        counts and moves nothing; dropping what is left once the order is over moves the
+        position with the order's own sign. ``declared_quantity`` is the operator's total for
+        the order, so executions reported before the declaration count towards it and never
+        replace it.
+
+        An EXIT's remainder is given back (its shares counted again) only through the gate
+        (``_give_back_gate``; the lead's decision on the review of e26e2c6, item 2): when the
+        broker's position in the contract, confirmed over the reconciliation window, holds the
+        shares the ledger would then hold, every other order of unknown outcome counted as not
+        filled (correction 2). When it agrees with the declaration the remainder stays counted
+        for good (KEPT; SETTLEMENT_DIFFERS_FROM_BROKER says so and blocks); when it is
+        unconfirmed, agrees with neither, cannot tell them apart, or holds the shares only if
+        another order of unknown outcome filled, the remainder stays counted,
+        OPERATOR_SETTLEMENT_UNVERIFIED says why and blocks, and the next sync looks again. A
+        give-back therefore never takes the contract's ledger above the broker's confirmed
+        position, and no stop is sized from it for a share the confirmed position does not
+        hold. What the gate cannot see: reads that agree while all are stale, and a difference
+        elsewhere in the contract that the same numbers fit; kept below the broker, the ledger
+        may leave a share there without a stop (the record says so). An ENTRY's
+        remainder still goes at once: the ledger then holds less than the broker, never more, so
+        the bot's own orders can never sell more than is held. Each row's writes, its record and
+        its journal rows are one transaction: a crash leaves the row as it was, and the next sync
+        does it again (before, a crash after REPLACED lost QUANTITY_DIFFERS for good)."""
         touched: set[str] = set()
         done = {o.order_ref for o in completed}
-        for d in self.store.declared_fills():
+        for d in self.store.declared_fills(DECLARED_COUNTING_STATES):
+            if d["declared_rule"] is None:
+                continue  # an earlier version's row: never processed (_earlier_declarations)
             ref = d["order_ref"]
             evidence = self.store.evidenced_fills(ref)
             got = sum(f["quantity"] for f in evidence)
@@ -2694,52 +2864,253 @@ class ExecutionCoordinator:
             declared, price = int(d["declared_quantity"]), Decimal(d["price"])
             intent = self.store.intent(ref)
             idea = d["idea_id"]
-            if got < declared and ref not in done:
-                remainder = declared - got
-                if d["declared_state"] != "PARTIAL" or d["quantity"] != remainder:
-                    self.store.set_declared_remainder(d["exec_id"], remainder, "PARTIAL", now)
-                    self.store.raise_exception(
-                        now, OPERATOR_SETTLEMENT_UNVERIFIED,
-                        f"the broker shows {got} of the {declared} declared for {ref}; the "
-                        f"remaining {remainder} stays counted and the contract blocked until it "
-                        "is evidenced or the settlement corrected", idea_id=idea, order_ref=ref,
-                    )
-                    self.store.log(
-                        now, "DECLARED_FILL_PARTIAL", order_ref=ref, idea_id=idea,
-                        declared=declared, evidenced=got, still_counted=remainder,
-                        exec_ids=[f["exec_id"] for f in evidence],
-                        rule="evidenced part replaces the declaration; the rest stays counted",
-                    )
-                    touched.add(idea)
-                continue
+            exec_ids = [f["exec_id"] for f in evidence]
             avg = sum(Decimal(f["price"]) * f["quantity"] for f in evidence) / got
-            self.store.set_declared_remainder(d["exec_id"], 0, "REPLACED", now)
-            self.store.log(
-                now, "DECLARED_FILL_REPLACED", order_ref=ref, idea_id=idea, declared=declared,
-                declared_price=str(price), broker_quantity=got,
-                broker_avg_price=str(avg.quantize(Decimal("0.0001"))),
-                exec_ids=[f["exec_id"] for f in evidence],
-                rule="the broker's executions replace the operator's declaration",
-            )
-            if self.store.resolve_exceptions(now, OPERATOR_SETTLEMENT_UNVERIFIED, idea_id=idea,
-                                             order_ref=ref):
-                self.store.log(now, "OPERATOR_SETTLEMENT_VERIFIED", order_ref=ref, idea_id=idea,
-                               rule="the broker's own executions for the settled intent")
-            if got != declared or avg != price:
-                what = QUANTITY_DIFFERS if got != declared else "PRICE_DIFFERS"
-                self.store.raise_exception(
-                    now, SETTLEMENT_DIFFERS_FROM_BROKER,
-                    f"{what}: operator declared {declared} @ {price} for {ref}; the broker's "
-                    f"executions show {got} @ {avg.quantize(Decimal('0.0001'))}. The ledger now "
-                    "holds the broker's fills" + (
-                        "; new exposure in this contract is blocked until cleared"
-                        if got != declared else ""),
-                    idea_id=idea, order_ref=ref,
+            gate = None
+            if got < declared:
+                if d["declared_state"] == "KEPT":
+                    continue  # decided: it waits for the executions, a correction or a clear
+                if ref not in done:
+                    remainder = declared - got
+                    if d["declared_state"] != "PARTIAL" or d["quantity"] != remainder:
+                        with self.store.tx() as c:
+                            self.store.set_declared_remainder(d["exec_id"], remainder, "PARTIAL",
+                                                              now, c=c)
+                            self.store.raise_exception(
+                                now, OPERATOR_SETTLEMENT_UNVERIFIED,
+                                f"the broker shows {got} of the {declared} declared for {ref}; "
+                                f"the remaining {remainder} stays counted and the contract "
+                                "blocked until it is evidenced or the settlement corrected",
+                                idea_id=idea, order_ref=ref, c=c,
+                            )
+                            self.store.log(
+                                now, "DECLARED_FILL_PARTIAL", order_ref=ref, idea_id=idea, c=c,
+                                declared=declared, evidenced=got, still_counted=remainder,
+                                exec_ids=exec_ids,
+                                rule="evidenced part replaces the declaration; the rest stays "
+                                "counted",
+                            )
+                        touched.add(idea)
+                    continue
+                if d["role"] != Role.ENTRY.value and d["quantity"] > 0:
+                    gate = self._give_back_gate(d, open_orders, positions_read, now)
+                    if gate["verdict"] != GIVE_BACK:
+                        if self._keep_declared(d, got, avg, exec_ids, gate, now):
+                            touched.add(idea)
+                        continue
+            with self.store.tx() as c:
+                self.store.set_declared_remainder(d["exec_id"], 0, "REPLACED", now, c=c)
+                self.store.log(
+                    now, "DECLARED_FILL_REPLACED", order_ref=ref, idea_id=idea, c=c,
+                    declared=declared, declared_price=str(price), broker_quantity=got,
+                    broker_avg_price=str(avg.quantize(Decimal("0.0001"))), exec_ids=exec_ids,
+                    rule="the broker's executions replace the operator's declaration",
+                    **({"given_back": d["quantity"], "broker_held": gate["held"]} if gate else {}),
                 )
-            if intent is not None and got < intent.quantity and intent.state == IntentState.FILLED:
-                self.store.set_state(ref, IntentState.CANCELLED, now)
+                if self.store.resolve_exceptions(now, OPERATOR_SETTLEMENT_UNVERIFIED,
+                                                 idea_id=idea, order_ref=ref, c=c):
+                    self.store.log(now, "OPERATOR_SETTLEMENT_VERIFIED", order_ref=ref,
+                                   idea_id=idea, c=c,
+                                   rule="the broker's own executions for the settled intent")
+                if d["declared_state"] == "KEPT":
+                    # The executions the broker had not shown have come: the record that kept
+                    # the declaration describes a difference that is gone.
+                    self.store.resolve_exceptions(now, SETTLEMENT_DIFFERS_FROM_BROKER,
+                                                  idea_id=idea, order_ref=ref, c=c)
+                if got != declared or avg != price:
+                    what = QUANTITY_DIFFERS if got != declared else "PRICE_DIFFERS"
+                    detail = (
+                        f"{what}: operator declared {declared} @ {price} for {ref}; the broker's "
+                        f"executions show {got} @ {avg.quantize(Decimal('0.0001'))}. The ledger "
+                        "now holds the broker's fills" + (
+                            "; new exposure in this contract is blocked until cleared"
+                            if got != declared else ""))
+                    if gate is not None:
+                        detail += (
+                            f". The order is over and the broker's position in the contract "
+                            f"({gate['held']}, the same on {gate['window'][0]} reads over "
+                            f"{gate['window'][1]:g} s) holds the {d['quantity']} declared and "
+                            "not executed: they count again. That position is the whole "
+                            "contract's: what it holds may be them, or another difference in "
+                            "the contract (another idea's, or a trade not attributed)")
+                    self.store.raise_exception(now, SETTLEMENT_DIFFERS_FROM_BROKER, detail,
+                                               idea_id=idea, order_ref=ref, c=c)
+                if intent is not None and got < intent.quantity \
+                        and intent.state == IntentState.FILLED:
+                    self.store.set_state(ref, IntentState.CANCELLED, now, c=c)
             touched.add(idea)
         return touched
+
+    def _give_back_gate(self, d: dict, open_orders, positions_read, now: datetime) -> dict:
+        """The gate on an exit's declared remainder ``d['quantity']`` once its order is over with
+        fewer executions than declared. The broker's position in the idea's contract (this sync's
+        read, every idea in the contract counted) is compared with the ledger's net position with
+        the remainder counted and with it given back, allowing, as the settlement's own check
+        does (``settlement._position_contradiction``), for the other intents of unknown outcome
+        in the contract. The position must be confirmed over the reconciliation window
+        (``_corroborated``: the same value on ``exit_no_trace_lookups`` spaced reads over
+        ``settle_seconds``; a restart, a failed read or another value starts it again).
+        Correction 2 (the review of 602dfc3): when shares come back, such an order that would
+        explain a position short of the given-back ledger counts only as possibly filled, never
+        as filled: GIVE_BACK needs the confirmed position to hold the given-back ledger without
+        it (a long idea: ``held - given_back >= 0``; a short one: ``<= 0``), otherwise AMBIGUOUS.
+        Returns the verdict and its numbers."""
+        pos = self.store.position(d["idea_id"])
+        key = self._key_of(pos.symbol, pos.asset_class, pos.contract_key)
+        long = pos.position_side == PositionSide.LONG
+        with_declaration = self._ledger_net(key)
+        given_back = with_declaration + (1 if long else -1) * d["quantity"]
+        out = {"key": key, "held": None, "window": None, "with_declaration": with_declaration,
+               "given_back": given_back, "band": (0, 0), "protective": []}
+        if positions_read is None:
+            return {**out, "verdict": UNCONFIRMED}
+        held = sum(p.quantity for p in positions_read if p.contract.contract_key == key)
+        self._note_held(key, held, now)  # the window runs for this contract from now on
+        lo, hi = self._unknown_outcome_band(key, d["order_ref"])
+        window = self._corroborated(self._held_runs.get(key), held)
+        out.update(held=held, window=window, band=(lo, hi),
+                   protective=self._protective_beyond(pos, open_orders, held))
+        fits_given, fits_kept = (lo <= held - x <= hi for x in (given_back, with_declaration))
+        holds_given = (held - given_back) * (1 if long else -1) >= 0  # the band never decides
+        if window is None:
+            verdict = UNCONFIRMED
+        elif fits_given and holds_given and not fits_kept:
+            verdict = GIVE_BACK
+        elif fits_kept and not fits_given:
+            verdict = DECLARATION
+        else:
+            verdict = AMBIGUOUS if fits_given else NEITHER
+        return {**out, "verdict": verdict, "fits_kept": fits_kept}
+
+    def _unknown_outcome_band(self, key: str, exclude_ref: str) -> tuple[int, int]:
+        """How far the other intents of unknown outcome in the contract could still move the
+        broker's position from the ledger's, as (lowest, highest) signed quantity: the band the
+        settlement allows for (``settlement._position_contradiction``)."""
+        lo = hi = 0
+        for other in self.store.intents(UNRESOLVED_STATES):
+            if other.order_ref == exclude_ref or other.action == Action.MODIFY:
+                continue
+            p = self.store.position(other.idea_id)
+            okey = other.contract_key or (self._key_of(p.symbol, p.asset_class, p.contract_key)
+                                          if p is not None else f"SYMBOL:{other.symbol}")
+            if okey != key:
+                continue
+            left = max(other.quantity - self.store.filled_quantity(other.order_ref), 0)
+            signed = (1 if other.side == OrderSide.BUY.value else -1) * left
+            lo, hi = lo + min(0, signed), hi + max(0, signed)
+        return lo, hi
+
+    @staticmethod
+    def _protective_beyond(pos: LedgerPosition, open_orders, held: int) -> list[str]:
+        """The idea's own protective orders listed working for more than the broker's position
+        on the idea's side (``held``, the contract's signed position), as ``<role> <ref> for
+        <quantity>``."""
+        long = pos.position_side == PositionSide.LONG
+        side = OrderSide.SELL if long else OrderSide.BUY
+        room = max(held if long else -held, 0)
+        listed = {o.order_ref: o for o in open_orders}
+        out = []
+        for role, ref in (("stop", pos.stop_ref), ("target", pos.target_ref),
+                          ("backstop", pos.backstop_ref)):
+            o = listed.get(ref) if ref else None
+            if o is not None and o.working and o.side == side and o.remaining > room:
+                out.append(f"{role} {ref} for {o.remaining}")
+        return out
+
+    def _keep_declared(self, d: dict, got: int, avg: Decimal, exec_ids: list[str], gate: dict,
+                       now: datetime) -> bool:
+        """The gate did not give an exit's declared remainder back: it stays counted. KEPT (the
+        confirmed position agrees with the declaration): SETTLEMENT_DIFFERS_FROM_BROKER, blocking,
+        says that the operator declared N, the broker's executions show M and the order over, and
+        the broker's position agrees with the declaration; the verification block closes on that
+        evidence; decided once. Otherwise (held): the row stays PARTIAL and
+        OPERATOR_SETTLEMENT_UNVERIFIED, blocking, says why and names any protective order of the
+        idea working for more than the broker holds, and, when the ledger is kept below the
+        broker's position, that a share beyond it may be without a stop; its text follows the
+        condition (journaled once per change). One transaction. Returns True when something was
+        written."""
+        ref, idea = d["order_ref"], d["idea_id"]
+        declared, price, q = int(d["declared_quantity"]), Decimal(d["price"]), d["quantity"]
+        held, kept, given = gate["held"], gate["with_declaration"], gate["given_back"]
+        facts = {"declared": declared, "evidenced": got, "still_counted": q,
+                 "exec_ids": exec_ids, "broker_held": held, "ledger_with_declaration": kept,
+                 "ledger_given_back": given}
+        if gate["verdict"] == DECLARATION:
+            reads, span = gate["window"]
+            detail = (
+                f"{QUANTITY_DIFFERS}: operator declared {declared} @ {price} for {ref}; the "
+                f"broker's executions show {got} @ {avg.quantize(Decimal('0.0001'))} and the "
+                f"order over; the broker's position in the contract ({held}, the same on {reads} "
+                f"reads over {span:g} s) agrees with the declaration, so the {q} declared and not "
+                "executed stay counted: the ledger holds the declaration, not the executions. New "
+                "exposure in this contract is blocked until cleared")
+            with self.store.tx() as c:
+                self.store.set_declared_remainder(d["exec_id"], q, "KEPT", now, c=c)
+                self.store.log(now, DECLARED_FILL_KEPT, order_ref=ref, idea_id=idea, c=c,
+                               **facts, reads=reads, seconds=span,
+                               rule="the order is over with fewer executions than declared and "
+                               "the broker's confirmed position agrees with the declaration: "
+                               "the declared rest stays counted")
+                if self.store.resolve_exceptions(now, OPERATOR_SETTLEMENT_UNVERIFIED,
+                                                 idea_id=idea, order_ref=ref, c=c):
+                    self.store.log(now, "OPERATOR_SETTLEMENT_VERIFIED", order_ref=ref,
+                                   idea_id=idea, c=c,
+                                   rule="the broker's confirmed position agrees with the "
+                                   "declaration")
+                self.store.raise_exception(now, SETTLEMENT_DIFFERS_FROM_BROKER, detail,
+                                           idea_id=idea, order_ref=ref, c=c)
+            return True
+        lead = (f"{ref}: the operator declared {declared}; the broker's executions show {got} and "
+                f"the order over. The {q} declared and not executed stay counted and new "
+                "exposure in this contract is blocked: an exit's declared shares come back to the "
+                "ledger only when the broker's confirmed position holds them. ")
+        if held is None:
+            why = "The broker's position was not read."
+        elif gate["verdict"] == UNCONFIRMED:
+            why = (f"The broker's position in the contract ({held}) is being confirmed over the "
+                   f"reconciliation window: the shares come back if it holds {given}, they stay "
+                   f"counted if it holds {kept}.")
+        else:
+            lo, hi = gate["band"]
+            if gate["verdict"] == NEITHER:
+                how = (f"agrees neither with the ledger with the declaration ({kept}) nor with "
+                       f"the shares given back ({given})")
+            elif gate["fits_kept"]:
+                how = (f"cannot tell the ledger with the declaration ({kept}) from the shares "
+                       f"given back ({given}) while other orders of unknown outcome in the "
+                       f"contract may still move it ({lo:+d} to {hi:+d})")
+            else:  # correction 2: such an order counts only as possibly filled
+                how = (f"would hold the shares given back ({given}) only if another order of "
+                       "unknown outcome in the contract has filled, and such orders may still "
+                       f"move it ({lo:+d} to {hi:+d}): shares come back only when the position "
+                       "holds them with every such order counted as not filled")
+            why = (f"The broker's position in the contract ({held}, confirmed over the "
+                   f"reconciliation window) {how}: check the position and every execution of "
+                   f"{ref} at the broker (all clients), then correct the settlement "
+                   f"({settle_phrase(ref, 'FILLED', '<total>', '<price>')}) or fix the account.")
+        if held is not None and (held - kept) * (given - kept) > 0:  # beyond it, the idea's side
+            why += (" The ledger is kept below the broker's position: a share the broker holds "
+                    "beyond it may be without a stop of the bot's.")
+        if gate["protective"]:
+            why += (f" The bot's {', '.join(gate['protective'])} work(s) for more than the "
+                    "broker's position: left working, with UNPROTECTED_POSITION open (a position "
+                    "read alone never lowers protection), until the lower position is confirmed "
+                    "over the reconciliation window; then resized to it, or cancelled when "
+                    "nothing is left to cover.")
+        detail = lead + why
+        with self.store.tx() as c:
+            if d["declared_state"] != "PARTIAL":
+                self.store.set_declared_remainder(d["exec_id"], q, "PARTIAL", now, c=c)
+            changed = self.store.raise_exception(
+                now, OPERATOR_SETTLEMENT_UNVERIFIED, detail, idea_id=idea, order_ref=ref, c=c,
+            ) or self.store.update_exception_detail(OPERATOR_SETTLEMENT_UNVERIFIED, detail,
+                                                    idea_id=idea, order_ref=ref, c=c)
+            if changed:
+                self.store.log(now, DECLARED_FILL_HELD, order_ref=ref, idea_id=idea, c=c,
+                               **facts, verdict=gate["verdict"], protective=gate["protective"],
+                               rule="an exit's declared shares come back only when the broker's "
+                               "confirmed position holds them")
+        return changed or d["declared_state"] != "PARTIAL"
 
     def _broker_state_unknown(self) -> bool:
         return any(
@@ -5413,7 +5784,10 @@ class ExecutionCoordinator:
             return
         # CONFIRMED needs the fills read after the working orders: a fill the ledger has not applied
         # yet means the working-orders view may describe a position that no longer exists (F1).
-        mine = {r.order_ref for r in self.store.orders() if r.idea_id == idea_id}
+        # The executions held for an earlier version's unfinished declaration are not late: they
+        # wait on purpose, and DECLARED_FILL_FROM_EARLIER_VERSION (blocking) names them.
+        mine = {r.order_ref for r in self.store.orders() if r.idea_id == idea_id} \
+            - self._held_declared
         try:
             late = [
                 f.exec_id
