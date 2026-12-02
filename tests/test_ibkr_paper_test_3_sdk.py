@@ -407,6 +407,42 @@ def test_a_condition_level_amendment_is_echoed_and_counted(tws, tmp_path):
         s.disconnect()
 
 
+def test_no_amendment_frame_once_a_sibling_exit_has_reported_a_fill(tws, tmp_path, monkeypatch):
+    """The review's hardening of the trigger: between the guard's evaluation of an amendment (its
+    reads: the state, a quote) and the re-check immediately before the frame, the target exit
+    fills and the broker does NOT cancel the stop exit. The re-check (under the lock the fill
+    callbacks need) refuses: no frame, nothing counted, the guard not even asked again."""
+    s = make(tmp_path)
+    try:
+        tws.oca_broker_cancels = False
+        snaps = s.place(bracket_specs())
+        entry, low, high = (x.order_id for x in snaps)
+        tws.fill(entry, 1, tws.ask)
+        assert _until(lambda: s._tracks[entry].filled == 1)
+        real, calls = s._evaluate, []
+
+        def evaluate(*args, **kwargs):
+            decision = real(*args, **kwargs)
+            calls.append(repr(decision))
+            if len(calls) == 1:  # the guard allowed it; the target sells before the frame
+                tws.fill(high, 1, tws.bid)
+                assert _until(lambda: any(e.order_id == high for e in s._execs.values()))
+            return decision
+
+        monkeypatch.setattr(s, "_evaluate", evaluate)
+        used, frames = s.submissions_used, tws.count("PLACE_ORDER")
+        with pytest.raises(OrderRefused) as exc:
+            s.modify_condition(low, level=D("6606.24"))
+        assert exc.value.refusal.reason == R.CONDITIONAL_MODIFICATION_INVALID
+        assert f"order {high}, a sibling of order {low}" in exc.value.refusal.detail
+        assert calls == ["ALLOW"]  # the re-check refused before the guard's second evaluation
+        assert s.submissions_used == used and tws.count("PLACE_ORDER") == frames
+        assert s._sibling_fill(s._tracks[low].proposed) == high
+        assert s._sibling_fill(s._tracks[entry].proposed) is None  # no parent: no sibling
+    finally:
+        s.disconnect()
+
+
 def test_an_amendment_the_broker_refuses_leaves_the_original(tws, tmp_path):
     s = make(tmp_path)
     try:

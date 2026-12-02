@@ -134,6 +134,9 @@ class WorkingOrder:
     remaining: Decimal
     parent_id: int = 0
     parent_working: bool = False  # the parent is itself still working (child not yet active)
+    # its one-cancels-all group, the later of this session's send and the broker's echo; "" =
+    # none or unknown (an order of another client or of an earlier session's journal)
+    oca_group: str = ""
 
 
 @dataclass(frozen=True)
@@ -272,16 +275,25 @@ def _in_hours(now: datetime, facts: ContractFacts) -> Refusal | None:
 
 
 def _other_working_sells(ctx: GuardContext, order: ProposedOrder) -> Decimal:
-    """Working sells in the contract other than this order. One-cancels-other siblings (children
-    of the same parent) count once, at the larger remaining; this order's own siblings do not count
-    against it (they are the same protection)."""
+    """Working sells in the contract other than this order. One-cancels-other siblings count
+    once, at the larger remaining; this order's own siblings do not count against it (they are
+    the same protection). Siblings are children of the same parent; where the caps define a
+    one-cancels-all type (``caps.oca_type``: paper-test-3) they must ALSO be in the same
+    non-empty group (the independent review: only a confirmed one-cancels-all group justifies
+    netting), else each counts on its own. The earlier experiments' caps define none: the same
+    parent, exactly as before."""
+    grouped = bool(ctx.caps.oca_type)
     groups: dict[object, Decimal] = {}
     for w in ctx.working:
         if w.order_id == order.order_id or w.action != "SELL" or w.con_id != order.con_id:
             continue
-        if order.parent_id and w.parent_id == order.parent_id:
+        if order.parent_id and w.parent_id == order.parent_id and (
+                not grouped or (order.oca_group and w.oca_group == order.oca_group)):
             continue  # an OCA sibling of this order
-        key = ("p", w.parent_id) if w.parent_id else ("o", w.order_id)
+        if w.parent_id and (not grouped or w.oca_group):
+            key = ("p", w.parent_id, w.oca_group if grouped else "")
+        else:
+            key = ("o", w.order_id)
         groups[key] = max(groups.get(key, Decimal(0)), w.remaining)
     return sum(groups.values(), Decimal(0))
 

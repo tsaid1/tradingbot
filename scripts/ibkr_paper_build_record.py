@@ -13,15 +13,17 @@ docs/IBKR_PAPER_ORDERS.md, the paper-test-3 runbook, says where the log and the 
 
 ``record`` (this script's own checkout is the one recorded): refuses unless the checkout is clean
 (``current_build``: no tracked change, no untracked file, and no ignored file under ``src`` or
-``scripts``, from git's porcelain listing with ignored files), and the SDK imports with the
-suite's environment. Then it RUNS the full suite itself (``SUITE_ARGS`` with this interpreter, in
-the checkout, ``TRADINGBOT_BLOCK_IBAPI`` removed from the environment, ``PYTHONPATH`` the
+``scripts`` nor an ignored ``*.py`` at the root, from git's NUL-separated porcelain listing with
+ignored files), and the SDK imports with the suite's environment. Then it RUNS the full suite
+itself (``SUITE_ARGS`` with this interpreter, in the checkout, ``TRADINGBOT_BLOCK_IBAPI``,
+``PYTEST_ADDOPTS`` and ``PYTEST_PLUGINS`` removed from the environment, ``PYTHONPATH`` the
 checkout's ``src``, no bytecode written), its output into LOG (a new file outside the checkout),
 and checks the checkout again: clean, same commit and tree. A run that did not exit 0, whose last
-line reports a failure, an error or no passed test, or after which the checkout changed, is not
-recorded. RECORD (a new file, never over an existing one) holds the commit, its tree, the
-checkout, the Python and ``ibapi`` versions, where ``tradingbot`` was imported from, the command,
-the exact last line, the counts, the log's SHA-256, and when the suite started and completed.
+line reports a failure, an error, a deselected test or no passed test, or after which the
+checkout changed, is not recorded. RECORD (a new file, never over an existing one) holds the
+commit, its tree, the checkout, the Python and ``ibapi`` versions, where ``tradingbot`` was
+imported from, the command, the exact last line, the counts, the log's SHA-256, and when the
+suite started and completed.
 
 ``check``: exit 0 and "BUILD OK ..." only when RECORD reads and ``check_record`` finds nothing:
 this checkout is the recorded one, clean (as above), at the recorded commit and tree; the log is
@@ -55,6 +57,9 @@ SUITE_ARGS = ("-m", "pytest", "tests", "docs/research/g0_x_probe", "-o", "addopt
               "-p", "no:cacheprovider")
 SDK_MODULE = "ibapi"  # the broker SDK whose version is recorded and checked
 BLOCK_SDK = "TRADINGBOT_BLOCK_IBAPI"  # tests/conftest.py: makes the SDK unimportable in the suite
+# pytest reads these from the environment (``-o addopts=`` does not neutralise them): an exported
+# "-k ..." or "--deselect ..." would make a partial run look like the full suite
+PYTEST_ENV = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 CODE_DIRS = ("src/", "scripts/")  # an ignored file here could be imported by a stage: refused
 _COUNT = re.compile(r"\b(\d+) (passed|failed|skipped|errors?|xfailed|xpassed|warnings?|"
                     r"deselected|rerun)\b")
@@ -79,20 +84,31 @@ def _git(repo: Path, *args: str) -> str:
     return out.stdout
 
 
+def _code_path(path: str) -> bool:
+    """An ignored path that counts: under ``src`` or ``scripts``, or a ``*.py`` file at the
+    repository's root (a ``conftest.py`` there changes the suite's own result)."""
+    return path.startswith(CODE_DIRS) or ("/" not in path and path.endswith(".py"))
+
+
 def current_build(repo: Path) -> dict:
     """The checkout as git reports it: commit, tree, and every path that is not clean. The
-    porcelain listing includes ignored files (``--ignored``); an ignored path under ``src`` or
-    ``scripts`` counts (a bytecode cache, an extension module or a stray ``.pyc`` there can be
-    imported instead of the reviewed source); an ignored path elsewhere does not."""
+    porcelain listing includes ignored files (``--ignored``) and is read NUL-separated (``-z``:
+    a path is never quoted, so an unusual name cannot hide); an ignored path counts when
+    ``_code_path`` says so (a bytecode cache, an extension module or a stray ``.pyc`` under
+    ``src`` or ``scripts`` can be imported instead of the reviewed source); an ignored path
+    elsewhere does not."""
     dirty = []
-    for line in _git(repo, "status", "--porcelain", "--ignored",
-                     "--untracked-files=all").splitlines():
-        if not line.strip():
+    entries = iter(_git(repo, "status", "--porcelain", "-z", "--ignored",
+                        "--untracked-files=all").split("\0"))
+    for entry in entries:
+        if not entry:
             continue
-        path = line[3:]
-        if line.startswith("!! ") and not path.startswith(CODE_DIRS):
+        status, path = entry[:2], entry[3:]
+        if set(status) & {"R", "C"}:  # a rename or a copy: its original path is the next field
+            entry += f" (from {next(entries, '')})"
+        if status == "!!" and not _code_path(path):
             continue
-        dirty.append(line)
+        dirty.append(entry)
     return {"commit": _git(repo, "rev-parse", "HEAD").strip(),
             "tree": _git(repo, "rev-parse", "HEAD^{tree}").strip(), "dirty": dirty}
 
@@ -112,22 +128,27 @@ def suite_counts(line: str) -> dict[str, int]:
 
 
 def suite_passed(line: str) -> bool:
+    """A full suite that passed: at least one passed test, no failure or error, and no test
+    deselected (a deselected test means the run was not the full suite)."""
     counts = suite_counts(line)
     return (counts.get("passed", 0) > 0 and not counts.get("failed")
-            and not counts.get("errors") and not _BAD.search(line or ""))
+            and not counts.get("errors") and not counts.get("deselected")
+            and not _BAD.search(line or ""))
 
 
 def suite_env(repo: Path) -> dict[str, str]:
-    """The suite's environment: this one, with the SDK block removed, the checkout's ``src``
-    as the only ``PYTHONPATH``, and no bytecode written (the checkout stays clean)."""
-    env = {k: v for k, v in os.environ.items() if k != BLOCK_SDK}
+    """The suite's environment: this one, with the SDK block and ``PYTEST_ENV`` removed, the
+    checkout's ``src`` as the only ``PYTHONPATH``, and no bytecode written (the checkout stays
+    clean)."""
+    env = {k: v for k, v in os.environ.items() if k != BLOCK_SDK and k not in PYTEST_ENV}
     env["PYTHONPATH"] = str(repo / "src")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
 def suite_command(repo: Path) -> str:
-    return (f"cd {repo} && env -u {BLOCK_SDK} PYTHONPATH={repo / 'src'} "
+    unset = " ".join(f"-u {k}" for k in (BLOCK_SDK, *PYTEST_ENV))
+    return (f"cd {repo} && env {unset} PYTHONPATH={repo / 'src'} "
             f"PYTHONDONTWRITEBYTECODE=1 {sys.executable} {' '.join(SUITE_ARGS)}")
 
 

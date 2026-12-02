@@ -226,6 +226,33 @@ def test_stage2_passes_with_the_condition_echoed_and_the_cancel_confirmed(tws, p
         X.run_stage(S2, p3)
 
 
+def test_stage2_buys_a_fifth_under_the_bid_and_stage3s_parent_a_tenth(tws, p3):
+    """The review's recommendation, adopted: stage 2's BUY limit is 80% of the bid, rounded down
+    to the tick, through a constant of this experiment only; stage 3's parent (no condition)
+    stays at the shared 90%, which paper-test-2 uses and which is unchanged."""
+    from decimal import ROUND_FLOOR
+    assert P3.STAGE2_LIMIT_FRACTION == D("0.80") and X.UNFILLABLE_FRACTION == D("0.90")
+    tws.bid, tws.ask = 680.13, 680.15  # 80%: 544.104 -> 544.10; 90%: 612.117 -> 612.11
+
+    def floor(x):
+        return (x / D("0.01")).to_integral_value(rounding=ROUND_FLOOR) * D("0.01")
+
+    through(tws, p3, S2)
+    ev = run(S2, p3)
+    assert ev["passed"], ev.get("why_failed")
+    sent = tws.placed()[0].order
+    assert D(str(sent.lmtPrice)) == floor(D("680.13") * D("0.80")) == D("544.10")
+    assert ev["order"]["buy_limit"] == "544.10" and ev["order"]["bid"] == "680.13"
+    assert ev["order"]["buy_limit_fraction_of_bid"] == "0.80"
+    assert ev["capabilities"]["C2"]["proof"]["order"] == ev["order"]
+    ev3 = run(S3, p3)
+    assert ev3["passed"], ev3.get("why_failed")
+    parent = tws.placed()[-3].order
+    assert parent.action == "BUY" and not len(parent.conditions)
+    assert D(str(parent.lmtPrice)) == floor(D("680.13") * D("0.90")) == D("612.11")
+    assert ev3["bracket"]["buy_limit"] == "612.11"
+
+
 def _edit(field):
     def edit(order_id, o: OrderProto):
         if not len(o.conditions):
@@ -1184,3 +1211,181 @@ def test_b1_a_bracket_of_unknown_outcome_whose_exit_sold_runs_the_hazard(tws, p3
     assert ev["sibling_hazard"][-1]["confirmed_by_read"]
     assert ev["sibling_hazard"][-1]["cancelled_by"] == "broker"
     assert position(tws) == 0 and no_working(tws)
+
+
+# --- an interruption (Ctrl-C, SystemExit) of stage 4: printed and written before it propagates ----
+def _evidence(p3, stage):
+    import json
+    return json.loads(X.evidence_path(load_order_config(p3), stage).read_text())
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, SystemExit])
+def test_an_interruption_prints_and_writes_its_halt_from_reads_before_it_propagates(
+        tws, p3, monkeypatch, capsys, interruption):
+    """The review's B1 residual: the runner catches only Exception, so a Ctrl-C left no evidence
+    and no message. Now the same STAGE4_INTERRUPTED halt, built from fresh reads, is printed at
+    once and written as the stage's evidence (diagnostics included), then the interruption
+    propagates."""
+    start4(tws, p3)
+    tws.ticking = False
+
+    def interrupt(lc):  # during the hold: the share is held, both exits work
+        raise interruption()
+
+    _hold_hook(monkeypatch, interrupt)
+    with pytest.raises(interruption):
+        X.run_stage(S4, p3)
+    err = capsys.readouterr().err
+    ev = _evidence(p3, S4)
+    assert ev["result"] == "STAGE4_INTERRUPTED" and ev["passed"] is False
+    assert ev["interrupted"] == interruption.__name__
+    assert ev["error"].startswith(interruption.__name__)
+    assert interruption.__name__ in ev["why_failed"]
+    assert "this script reads a SPY position of 1" in ev["why_failed"]  # fresh reads
+    assert "Index exit(s) working as the broker shows them" in ev["why_failed"]
+    assert "Reconcile by hand in TWS" in ev["why_failed"]
+    assert ev["session_diagnostics"]["order_events"] and ev["submissions_after"] == 4 + 3
+    printed = err.index(f"{S4}: FAILED - {ev['why_failed']}")  # the same message, printed
+    assert printed < err.index("evidence: ") and str(X.evidence_path(
+        load_order_config(p3), S4)) in err
+    stop, target = exits(tws)
+    assert stop.working and target.working and position(tws) == 1  # nothing touched
+
+
+def test_an_interruption_after_an_exit_filled_secures_the_sibling_first(tws, p3, monkeypatch,
+                                                                        capsys):
+    """A Ctrl-C when an exit has reported a fill and the broker does not cancel the sibling: the
+    runner cancels it (confirmed) BEFORE the halt, which is printed and written, then the
+    interruption propagates."""
+    start4(tws, p3, oca_broker_cancels=False)
+    real = P3._Lifecycle.protection
+    calls = {"n": 0}
+
+    def protection(self, since, deadline):
+        calls["n"] += 1
+        got = real(self, since, deadline)
+        if calls["n"] == 2:  # after the hold: the target fires, then the owner presses Ctrl-C
+            tws.set_index(9999.0)
+            assert _until_true(lambda: self.exit_fill() is not None)
+            raise KeyboardInterrupt
+        return got
+
+    monkeypatch.setattr(P3._Lifecycle, "protection", protection)
+    with pytest.raises(KeyboardInterrupt):
+        X.run_stage(S4, p3)
+    ev = _evidence(p3, S4)
+    assert ev["result"] == "STAGE4_INTERRUPTED", ev.get("why_failed")
+    assert "sold the share and its sibling is confirmed cancelled" in ev["why_failed"]
+    assert ev["sibling_hazard"][-1]["cancelled_by"] == "runner"
+    assert ev["why_failed"] in capsys.readouterr().err
+    stop, target = exits(tws)
+    assert target.status == "Filled" and stop.status == "Cancelled"
+    assert position(tws) == 0 and no_working(tws)
+
+
+# --- abort: a failed read of the open orders is a halt, never a bare error ------------------------
+def test_abort_with_an_unreadable_order_book_halts_and_cancels_nothing(tws, p3, monkeypatch):
+    """The review's (c): abort's read of the open orders was unguarded and ended with a bare
+    error. Now a failed read is a HALT with the manual reconciliation: nothing is cancelled, the
+    message is built from the reads abort made before it, no exception."""
+    through(tws, p3, S2)
+    s = OfflineTestSession(load_order_config(p3))
+    s.connect()
+    try:
+        s.resolve_index()
+        from tradingbot.ibkr_orders.conditions import ABOVE, IndexTrigger
+        s.place([OrderSpec("TB-A", "BUY", 1, "LMT", limit_price=D("600.00"),
+                           index_triggers=(IndexTrigger(ABOVE, D("9000.00")),))])
+    finally:
+        s.disconnect()
+    real_state = P3._position_state
+
+    def position_state(sess):  # the reads before work; abort's own read of the orders fails
+        state = real_state(sess)
+
+        def fail(*args, **kwargs):
+            raise E.IbkrTimeout("open orders: no answer (invented)")
+
+        monkeypatch.setattr(sess, "open_orders", fail)
+        return state
+
+    monkeypatch.setattr(P3, "_position_state", position_state)
+    cancels = tws.count("CANCEL_ORDER")
+    ev = run("abort", p3)
+    assert ev["result"] == "ABORT_ORDERS_NOT_READ" and not ev["passed"], ev
+    assert "error" not in ev and "IbkrTimeout" in ev["open_orders_error"]
+    assert "could not read this client's working orders" in ev["why_failed"]
+    assert "this script reads a SPY position of 0" in ev["why_failed"]
+    assert "Reconcile by hand in TWS" in ev["why_failed"]
+    assert tws.count("CANCEL_ORDER") == cancels  # nothing was cancelled
+    assert [o.order.action for o in tws.orders.values() if o.working] == ["BUY"]
+
+
+# --- the trigger's re-check immediately before its frame: no sibling fill -------------------------
+def test_the_trigger_is_not_sent_when_the_target_fills_after_its_guard_and_before_its_frame(
+        tws, p3, monkeypatch):
+    """The review's inherent race, hardened: after amend's look and the guard's evaluation of the
+    trigger (its reads), the target exit sells the share and the broker does NOT cancel the stop
+    exit. The session's re-check before the frame refuses (a sibling has reported a fill): the
+    trigger never leaves, the runner cancels the stop exit (confirmed), and the stage ends as a
+    sale before the trigger was sent (C6 not shown)."""
+    start4(tws, p3, oca_broker_cancels=False)
+    real = OfflineTestSession._evaluate
+    amendments = []
+
+    def evaluate(self, p, *args, **kwargs):
+        decision = real(self, p, *args, **kwargs)
+        if kwargs.get("original") is not None:
+            amendments.append(repr(decision))
+            if len(amendments) == 3:  # the trigger's guard (the raise had its guard and re-check)
+                tws.set_index(9999.0)  # the target fires
+                assert _until_true(lambda: any(P3._filled(self, k) > 0 for k in self._tracks
+                                               if k != p.order_id and self._tracks[k].own
+                                               and self._tracks[k].parent_id == p.parent_id))
+        return decision
+
+    monkeypatch.setattr(OfflineTestSession, "_evaluate", evaluate)
+    ev = run(S4, p3)
+    assert ev["result"] == "STAGE4_EXIT_FILLED_UNEXPECTEDLY", (ev["result"], ev.get("why_failed"))
+    assert "before the trigger amendment was sent" in ev["why_failed"]
+    assert amendments == ["ALLOW"] * 3  # the trigger's re-check refused before the guard
+    raise_, trig = ev["amendments"]
+    assert raise_["outcome"] == "applied" and trig["sent"] is False
+    assert trig["outcome"] == "refused" and "a sibling of order" in trig["error"]
+    assert tws.count("PLACE_ORDER") == 4 + 3 + 1  # the bracket and the raise; no trigger frame
+    stop, target = exits(tws)
+    assert target.status == "Filled" and stop.status == "Cancelled"
+    assert ev["sibling_hazard"][-1]["cancelled_by"] == "runner"
+    assert ev["capabilities"]["C6"]["verdict"] == "NOT SHOWN"
+    assert position(tws) == 0 and no_working(tws)
+
+
+# --- the review's wording points and stage 2's wire refusal ---------------------------------------
+def test_the_manual_texts_point_forward_and_name_any_short():
+    """The review's B4 wording nits: the halt's reconciliation points FORWARD to the two
+    manual-sale rules ("mind both of these" read as pointing back), and step (4) handles -1
+    whatever caused it (an exit firing plus the owner's own sale can also give it)."""
+    halt = P3.HALT_RECONCILE
+    assert "mind both of these" not in halt
+    assert halt.index("both of the next two rules apply") < halt.index(P3.MANUAL_SALE)
+    assert "If it shows -1 (for any reason): cancel every working order" in P3.TWS_PROCEDURE
+    assert "both exits sold" not in P3.TWS_PROCEDURE
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "IBKR_PAPER_ORDERS.md").read_text()
+    assert "> (for any reason): cancel every working order of this experiment there" in doc
+
+
+def test_stage2_refused_at_the_wire_leaves_its_evidence_and_halts(tws, p3, monkeypatch):
+    """The review's (c): a refusal at the wire is a BaseException (OrderModeViolation) that the
+    runner's except Exception never records, so stage 2 left no evidence. Now its evidence is
+    written: a halt with the error named, no frame reached the broker, the submission counted."""
+    from tradingbot.ibkr_orders import session as S
+    through(tws, p3, S2)
+    monkeypatch.setattr(S, "_wire_check", lambda req, policy: ["invented wire refusal"])
+    ev = run(S2, p3)  # returns: the evidence file is written and read back
+    assert ev["result"] == "STAGE2_WIRE_REFUSED" and not ev["passed"], ev.get("why_failed")
+    assert ev["error"].startswith("OrderModeViolation") and "invented wire refusal" in ev["error"]
+    assert "OrderModeViolation" in ev["why_failed"]
+    assert "Reconcile by hand in TWS" in ev["why_failed"]
+    assert tws.count("PLACE_ORDER") == 0 and ev["submissions_after"] == 1
+    again = run(S2, p3)  # counted: stage 2 never runs again
+    assert not again["passed"] and "starts from 0" in again["why_failed"]

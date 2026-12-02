@@ -7,10 +7,11 @@ stage                           what it does                                   s
 =============================== ============================================== ===========
 ``stage0-refusal``              Read-Only ON: order mode must refuse to start          0
 ``stage1-lookups``              reads only: SPY 0, no SPY order, LIVE SPY, LIVE SPX    0
-``stage2-conditional-single``   BUY 1 SPY LMT at 90% of the bid, released only when    1
+``stage2-conditional-single``   BUY 1 SPY LMT at 80% of the bid, released only when    1
                                 SPX <= -10%: acknowledged, echoed, cancelled
-``stage3-conditional-bracket``  the same BUY as a parent with two index exits in one   3
-                                group (SPX <= -3%, SPX >= +3%); the parent cancelled,
+``stage3-conditional-bracket``  BUY 1 SPY LMT at 90% of the bid as a parent with two   3
+                                index exits in one group (SPX <= -3%, >= +3%);
+                                the parent cancelled,
                                 5 s of watching what TWS does to the exits
 ``stage4-index-lifecycle``      BUY 1 at the ask with two index exits (-1.5% / +1.5%), at most 9
                                 protection confirmed, the stop exit raised 10 points,
@@ -28,6 +29,7 @@ cancel, unexpected fill or position disagreement ends the stage; nothing is re-s
 """
 from __future__ import annotations
 
+import sys
 import time
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
@@ -59,6 +61,12 @@ from tradingbot.ibkr_orders.records import (
 # the direction (isMore false) whose echo TWS might omit, probed here with no exposure because
 # stage 3, where it is first needed, cannot be repeated (the lead's change; the owner's to accept)
 FAR_BELOW = Decimal("0.90")
+# stage 2: the BUY limit a FIFTH under the bid (80%, rounded down to the tick; the independent
+# review's recommendation, adopted by the lead; the owner's to accept at merge). Under BELOW the
+# index falling would also move SPY towards the limit: a fill would then need a fall beyond the
+# level at which trading closes for the day. Stage 3's parent (no condition) stays at
+# experiment.UNFILLABLE_FRACTION (a tenth under), which paper-test-2 shares and is not changed.
+STAGE2_LIMIT_FRACTION = Decimal("0.80")
 BRACKET_DISTANCE = Decimal("0.03")  # stage 3: the exits 3% under and over the live SPX last
 LIFECYCLE_DISTANCE = Decimal("0.015")  # stage 4: the exits 1.5% under and over the live SPX last
 STOP_RAISE_POINTS = Decimal(10)  # stage 4: the stop exit's level raised by 10 index points
@@ -80,7 +88,7 @@ ENDINGS = frozenset({
     "STAGE1_QUOTE_NOT_USABLE", "STAGE1_INDEX_NOT_RESOLVED", "STAGE1_NOT_FLAT",
     "STAGE2_NO_USABLE_QUOTE", "STAGE2_REFUSED", "STAGE2_ACK_UNKNOWN_HALTED", "STAGE2_REJECTED",
     "STAGE2_UNEXPECTED_FILL", "STAGE2_CANCEL_NOT_CONFIRMED_BY_READ", "STAGE2_ACK_NOT_BY_CALLBACK",
-    "STAGE2_ECHO_MISMATCH", "STAGE2_FAILED",
+    "STAGE2_ECHO_MISMATCH", "STAGE2_FAILED", "STAGE2_WIRE_REFUSED",
     "STAGE3_NO_USABLE_QUOTE", "STAGE3_REFUSED", "STAGE3_PARTIAL_BRACKET_PARENT_CANCEL_REQUESTED",
     "STAGE3_ACK_UNKNOWN_HALTED", "STAGE3_UNEXPECTED_FILL", "STAGE3_PARENT_NOT_CONFIRMED_CANCELLED",
     "STAGE3_CANCEL_NOT_CONFIRMED_BY_READ", "STAGE3_ACK_NOT_BY_CALLBACK", "STAGE3_ECHO_MISMATCH",
@@ -99,7 +107,8 @@ ENDINGS = frozenset({
     "STAGE4_PROTECTION_CANCEL_NOT_CONFIRMED", "STAGE4_CLOSE_REFUSED",
     "STAGE4_CLOSE_OUTCOME_UNKNOWN", "STAGE4_CLOSE_NOT_FILLED", "STAGE4_PROTECTION_NOT_RESTORED",
     "STAGE4_INTERRUPTED",
-    "ABORT_EXIT_LEFT_WORKING", "ABORT_NOT_FLAT_NO_EXIT", "ABORT_SHORT_POSITION"})
+    "ABORT_EXIT_LEFT_WORKING", "ABORT_NOT_FLAT_NO_EXIT", "ABORT_SHORT_POSITION",
+    "ABORT_ORDERS_NOT_READ"})
 
 
 # --- reads ------------------------------------------------------------------------------------------
@@ -257,7 +266,7 @@ TWS_PROCEDURE = (
     + " (4) Look at the SPY position in the TWS window. If it shows 0: do NOT sell, and cancel "
     "at once every SPY index exit of this experiment still working there. Only if it shows 1 "
     "(and step (2) found no sale): sell 1 there with a limit at the bid (lower it a tick at a "
-    "time until it fills). " + MANUAL_SALE + " If it shows -1 (both exits sold): cancel every "
+    "time until it fills). " + MANUAL_SALE + " If it shows -1 (for any reason): cancel every "
     "working order of this experiment there, then buy 1 with a limit at the ask (raise it a tick "
     "at a time until it fills) and wait until it shows 0. (5) Only then run abort, to check: it "
     "re-reads and cancels this client's orders only when it reads the account flat; if it "
@@ -268,7 +277,8 @@ HALT_RECONCILE = (
     "the TWS window and settle them there yourself; this script cancels nothing more. If a SPY "
     "exit shows Filled while its sibling exit still shows working, cancel that sibling at once. "
     "If TWS shows SPY 0 while an index exit of this experiment still works, cancel that exit at "
-    "once. If you sell the share there by hand while an index exit works, mind both of these. "
+    "once. If you sell the share there by hand while an index exit works, both of the next two "
+    "rules apply. "
     + MANUAL_SALE
     + " Afterwards, only if you choose to, abort can cancel this client's orders that are still "
     "working (it re-reads first and never cancels an index exit while a share is held).")
@@ -748,13 +758,13 @@ def _close_stream(s, stream, ev: dict) -> None:
 
 # --- stage 2 ----------------------------------------------------------------------------------------
 def stage2(cfg, ev: dict) -> None:
-    """ONE BUY 1 SPY LMT at 90% of the bid carrying ONE price condition: released only when the
-    SPX index trades at or BELOW its live last - 10% (false and far away; the direction whose
-    false ``isMore`` TWS might omit from its echo). Passes only if it is
-    acknowledged BY CALLBACK (openOrder and orderStatus naming this client) within the wait, the
-    broker's own open-order message echoes the condition exactly as sent (index contract, level,
-    direction, trigger, the cancel-order and outside-hours flags), its cancel is confirmed by a
-    later read, nothing executed and SPY is 0. 1 submission."""
+    """ONE BUY 1 SPY LMT at 80% of the bid (``STAGE2_LIMIT_FRACTION``) carrying ONE price
+    condition: released only when the SPX index trades at or BELOW its live last - 10% (false
+    and far away; the direction whose false ``isMore`` TWS might omit from its echo). Passes only
+    if it is acknowledged BY CALLBACK (openOrder and orderStatus naming this client) within the
+    wait, the broker's own open-order message echoes the condition exactly as sent (index
+    contract, level, direction, trigger, the cancel-order and outside-hours flags), its cancel is
+    confirmed by a later read, nothing executed and SPY is 0. 1 submission."""
     plan, st, s = _start(cfg, ev, X.INDEX_SINGLE)
     stream = None
     try:
@@ -768,9 +778,10 @@ def stage2(cfg, ev: dict) -> None:
                   "stage 2 may run again")
             return
         tick, itick = Decimal(str(s.contract.min_tick)), Decimal(str(s.index.min_tick))
-        limit = _snap(q.bid * X.UNFILLABLE_FRACTION, tick, ROUND_FLOOR)
+        limit = _snap(q.bid * STAGE2_LIMIT_FRACTION, tick, ROUND_FLOOR)
         level = _snap(last * FAR_BELOW, itick, ROUND_FLOOR)  # away from the market: down
         ev["order"] = {"buy_limit": str(limit), "bid": str(q.bid), "ask": str(q.ask),
+                       "buy_limit_fraction_of_bid": str(STAGE2_LIMIT_FRACTION),
                        "index_last": str(last), "condition": f"SPX at or below {level}"}
         ref = f"TB-{cfg.experiment.name}-stage2"
         try:
@@ -779,6 +790,13 @@ def stage2(cfg, ev: dict) -> None:
         except OrderRefused as exc:
             _fail(s, ev, "STAGE2_REFUSED", f"the guard refused the order ({exc}); nothing was "
                   "sent")
+            return
+        except ReadOnlyViolation as exc:  # refused at the wire: a BaseException the runner
+            ev["error"] = redact_accounts(f"{type(exc).__name__}: {exc}")  # would not record
+            _fail(s, ev, "STAGE2_WIRE_REFUSED", f"the order was refused at the wire after the "
+                  f"guard allowed it ({ev['error']}): the wire check refuses before writing, so "
+                  "its frame never left, but it counts as this stage's submission; nothing more "
+                  "was sent", halt=True)
             return
         except OrderOutcomeUnknown as exc:
             ev["reconciliation"] = {str(k): v for k, v in sorted((exc.reconciliation or {})
@@ -819,7 +837,7 @@ def stage2(cfg, ev: dict) -> None:
         ev["passed"] = (by_callback and echo["ok"] and confirmed and not filled and position == 0
                         and s.submissions_used == plan.before(st) + 1)
         _capabilities(ev, {"C2": ("SHOWN" if by_callback and echo["ok"] else "FAILED", {
-            "callback_ack": ev["callback_ack"], "echo": echo})})
+            "callback_ack": ev["callback_ack"], "echo": echo, "order": ev["order"]})})
         if ev["passed"]:
             ev["result"] = "STAGE2_PASSED"
             return
@@ -854,7 +872,8 @@ def stage2(cfg, ev: dict) -> None:
 
 # --- stage 3 ----------------------------------------------------------------------------------------
 def stage3(cfg, ev: dict) -> None:
-    """The same unfillable BUY as a parent with two index exits in one one-cancels-all group:
+    """An unfillable BUY (a limit at 90% of the bid, ``experiment.UNFILLABLE_FRACTION``; stage
+    2's is at 80%) as a parent with two index exits in one one-cancels-all group:
     SELL 1 SPY at market when SPX trades at or below its live last - 3%, and when at or above
     + 3%. Passes only if all three are acknowledged BY CALLBACK, both exits echo their condition
     and their group, the parent's cancel is confirmed; THEN the runner waits
@@ -1165,8 +1184,10 @@ class _Lifecycle:
         """The steps; any exception they raise goes through ``escaped`` first. An ``Exception``
         is then re-raised (the runner records it beside the halt); a refusal at the wire
         (``ReadOnlyViolation``, which no ``except Exception`` catches) is recorded as the error
-        and the halt is the ending, so its message is written; an interruption (Ctrl-C) is
-        re-raised."""
+        and the halt is the ending, so its message is written; an interruption
+        (``KeyboardInterrupt``, ``SystemExit``: the runner catches neither) is recorded as the
+        error, its message PRINTED at once, the evidence written by ``stage4`` before it
+        propagates (``interrupted``), and then re-raised."""
         try:
             self._run(q, last)
         except BaseException as exc:
@@ -1176,7 +1197,23 @@ class _Lifecycle:
             if isinstance(exc, ReadOnlyViolation):
                 self.ev["error"] = redact_accounts(f"{type(exc).__name__}: {exc}")
                 return
+            if not isinstance(exc, Exception):
+                self.interrupted(exc)
             raise
+
+    def interrupted(self, exc: BaseException) -> None:
+        """An interruption that ``escaped`` has ended (the sibling secured first, after a fill;
+        the message built from fresh reads where a read was possible): the error recorded and
+        the message printed now, before anything else can fail; ``stage4`` writes the
+        evidence."""
+        ev = self.ev
+        ev["error"] = redact_accounts(f"{type(exc).__name__}: {exc}")
+        ev["interrupted"] = type(exc).__name__
+        try:
+            print(f"{self.st}: FAILED - {ev.get('why_failed')} - {ev['error']}",
+                  file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001, S110 - no terminal: the evidence holds the message
+            pass
 
     def _run(self, q, last: Decimal) -> None:
         s, ev, cfg = self.s, self.ev, self.cfg
@@ -1448,7 +1485,9 @@ class _Lifecycle:
                                 "wait_seconds": TRIGGER_WAIT_SECONDS}
         before = time.monotonic()
         outcome, rec = self.amend(self.stop, level, "trigger")
-        if outcome == "filled" and not rec.get("sent"):
+        # nothing sent and an exit sold: amend's look before it, or the session's re-check
+        # immediately before the frame (a sibling's fill refuses it)
+        if not rec.get("sent") and self.exit_fill() is not None:
             return self.sold_early(self.exit_fill(), "before the trigger amendment was sent")
         # the 20 s run from the amendment's own PLACE_ORDER frame (the guard's reads before it,
         # a fresh quote among them, are not counted)
@@ -1845,9 +1884,32 @@ def stage4(cfg, ev: dict) -> None:
             return
         _Lifecycle(cfg, ev, plan, st, s, stream).run(q, last)
     finally:
-        _close_stream(s, stream, ev)
-        X._diagnose(s, ev)
-        s.disconnect()
+        try:
+            _close_stream(s, stream, ev)
+            X._diagnose(s, ev)
+            s.disconnect()
+        finally:
+            if ev.get("interrupted"):  # the runner catches no interruption: written here
+                _write_interrupted(cfg, st, ev)
+
+
+def _write_interrupted(cfg, stage: str, ev: dict) -> None:
+    """An interruption of stage 4 passes the runner (``run_stage`` catches ``Exception`` only):
+    its evidence, the ``STAGE4_INTERRUPTED`` message included, is written here as the runner
+    writes it, before the interruption propagates. A failed write is said on stderr."""
+    try:
+        ev["submissions_after"] = X._journal_used(cfg)
+        ev["finished_at"] = datetime.now(UTC).isoformat()
+        try:
+            path = X._write(cfg, stage, ev)
+        except (TypeError, ValueError) as exc:  # the diagnostics must never cost the evidence
+            ev["session_diagnostics"] = {"error": redact_accounts(
+                f"diagnostics not serialisable: {type(exc).__name__}: {exc}")}
+            path = X._write(cfg, stage, ev)
+        print(f"evidence: {path}", file=sys.stderr, flush=True)
+    except Exception as exc:  # noqa: BLE001 - the interruption still propagates; said so
+        print("the evidence could not be written: "
+              + redact_accounts(f"{type(exc).__name__}: {exc}"), file=sys.stderr, flush=True)
 
 
 # --- abort ----------------------------------------------------------------------------------------
@@ -1856,7 +1918,9 @@ def abort(cfg, ev: dict) -> None:
     a short: an exit can only deepen it) abort cancels every working order of THIS client by its
     own order id (children first). Otherwise (a share held, a disagreement, a failed read) it
     never cancels an index exit nor the entry of one: only this client's other working orders.
-    Never a global cancel. Works even when the journal is unknown."""
+    Never a global cancel. Works even when the journal is unknown. Its read of the open orders
+    failing is a HALT (``ABORT_ORDERS_NOT_READ``, the manual reconciliation): nothing is
+    cancelled."""
     s = X._session(cfg)
     try:
         s.connect()
@@ -1864,7 +1928,14 @@ def abort(cfg, ev: dict) -> None:
         flat = (state["agree"] and Decimal(state["held"]) <= 0
                 and state["own_working"] is not None)
         ev["flat"] = flat
-        mine = [o for o in s.open_orders() if o.own]
+        try:
+            mine = [o for o in s.open_orders() if o.own]
+        except Exception as exc:  # noqa: BLE001 - a failed read is a halt, never a bare error
+            ev["open_orders_error"] = why = redact_accounts(f"{type(exc).__name__}: {exc}")
+            ev.update(passed=False, result="ABORT_ORDERS_NOT_READ", why_failed=_halt(
+                "ABORT_ORDERS_NOT_READ", f"abort could not read this client's working orders "
+                f"({why}), so it cancelled nothing", state))
+            return
         ev["found"] = [X._row(o) for o in mine]
         guarded = {o.parent_id for o in mine if _protective(o) and o.parent_id}
         targets = mine if flat else [o for o in mine if not _protective(o)

@@ -114,6 +114,32 @@ def test_a_failing_or_empty_suite_is_never_recorded(repo, tmp_path):
         record(repo, tmp_path, name="empty.log")
 
 
+def test_pytest_options_from_the_environment_never_shorten_the_recorded_suite(
+        repo, tmp_path, monkeypatch):
+    """The review's B3 residual: an exported PYTEST_ADDOPTS ("--deselect", "-k") or
+    PYTEST_PLUGINS is removed from the suite's environment (``-o addopts=`` does not neutralise
+    them), so the full suite runs; and a run whose summary shows a deselected test is neither
+    recorded nor accepted by check."""
+    (repo / "tests" / "test_two.py").write_text("def test_two():\n    pass\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "two")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--deselect tests/test_two.py::test_two")
+    monkeypatch.setenv("PYTEST_PLUGINS", "no_such_plugin_for_this_test")  # would stop pytest
+    env = B.suite_env(repo)
+    assert "PYTEST_ADDOPTS" not in env and "PYTEST_PLUGINS" not in env
+    rec = record(repo, tmp_path)
+    assert rec["suite_counts"] == {"passed": 2}, rec["suite_last_line"]
+    assert "-u PYTEST_ADDOPTS -u PYTEST_PLUGINS" in rec["suite_command"]
+    # a run that deselected a test is not the full suite: not recorded, not accepted
+    monkeypatch.setattr(B, "SUITE_ARGS",
+                        (*B.SUITE_ARGS, "--deselect", "tests/test_two.py::test_two"))
+    with pytest.raises(B.BuildRefused, match="did not pass.*1 deselected"):
+        record(repo, tmp_path, name="deselected.log")
+    assert not B.suite_passed("1 passed, 1 deselected in 0.01s")
+    assert B.check_record({**rec, "suite_last_line": "2 passed, 1 deselected in 0.02s"}, repo,
+                          BEFORE_OPEN, runtime(repo))
+
+
 def test_a_suite_that_cannot_import_the_sdk_is_never_run(repo, tmp_path, monkeypatch):
     monkeypatch.setattr(B, "SDK_MODULE", "absent_sdk_for_this_test")
     with pytest.raises(B.BuildRefused, match="cannot be imported"):
@@ -136,7 +162,35 @@ def test_a_dirty_checkout_is_neither_recorded_nor_checked(repo, tmp_path, where)
         record(repo, tmp_path, name="again.log")
 
 
+@pytest.mark.parametrize("path", [
+    "src/tradingbot/my speedup.cpython-312-darwin.so",  # porcelain v1 would quote these names
+    "src/tradingbot/naïve.so", 'scripts/odd"name.pyc',
+    "conftest.py", "sitecustomize.py"])  # an ignored *.py at the root: it can alter the suite
+def test_an_ignored_code_file_counts_whatever_its_name_and_at_the_root(repo, tmp_path, path):
+    """The review's B3 minor points: git's porcelain listing is read with -z (a quoted path no
+    longer slips past the src/scripts test), and an ignored *.py at the repository's root (a
+    conftest.py there changes the suite's own result) counts like one under src or scripts."""
+    (repo / ".gitignore").write_text((repo / ".gitignore").read_text() + "/*.py\n")
+    _git(repo, "commit", "-q", "-am", "root python files ignored")
+    rec = record(repo, tmp_path)
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text("changed\n")
+    build = B.current_build(repo)
+    assert build["dirty"] == [f"!! {path}"], build["dirty"]
+    assert any("not clean" in p for p in B.check_record(rec, repo, BEFORE_OPEN, runtime(repo)))
+    with pytest.raises(B.BuildRefused, match="not clean before"):
+        record(repo, tmp_path, name="again.log")
+
+
+def test_a_rename_is_dirty_and_names_both_paths(repo):
+    _git(repo, "mv", "tests/test_ok.py", "tests/test ok.py")
+    assert B.current_build(repo)["dirty"] == ["R  tests/test ok.py (from tests/test_ok.py)"]
+
+
 def test_an_ignored_file_outside_the_code_does_not_count(repo, tmp_path):
+    (repo / "notes.log").write_text("x\n")  # ignored, at the root, not Python
+    (repo / ".gitignore").write_text((repo / ".gitignore").read_text() + "*.log\n")
+    _git(repo, "commit", "-q", "-am", "logs ignored")
     (repo / ".cache").mkdir()
     (repo / ".cache" / "x").write_text("x\n")
     rec = record(repo, tmp_path)

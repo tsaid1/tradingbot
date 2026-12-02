@@ -556,16 +556,19 @@ def test_every_echo_difference_is_named(what):
 
 
 # --- what a second SELL is netted against (_other_working_sells) -----------------------------------
+GROUP = "paper-test-3:TB-3.OCA"  # the group of exit_()'s bracket
+
+
 def test_only_a_working_sell_of_the_same_parent_is_netted_when_a_second_sell_is_judged():
     """The review asked: position 1, a grouped exit working, a stand-alone conditional SELL placed
     -> SELL_EXCEEDS_POSITION. ``_other_working_sells`` leaves out (nets) only working SELLs that
-    are children of the SAME parent as the order judged (its one-cancels-all sibling; it does not
-    read the group's name, and in paper-test-3 the group rule makes the two the same); every
-    other working SELL in the contract counts, the children of one parent once at the larger."""
+    are children of the SAME parent as the order judged and in its same group (its one-cancels-all
+    sibling; the group requirement: the next test); every other working SELL in the contract
+    counts, the children of one parent in one group once at the larger."""
     grouped = (WorkingOrder(order_id=101, con_id=SPY, action="SELL", remaining=D(1),
-                            parent_id=100),
+                            parent_id=100, oca_group=GROUP),
                WorkingOrder(order_id=102, con_id=SPY, action="SELL", remaining=D(1),
-                            parent_id=100))
+                            parent_id=100, oca_group=GROUP))
     alone = exit_(105, **STANDALONE)
     assert refused(alone, ctx(position=D(1), working=grouped[:1])) == R.SELL_EXCEEDS_POSITION
     assert refused(alone, ctx(position=D(1), working=grouped)) == R.SELL_EXCEEDS_POSITION
@@ -575,7 +578,7 @@ def test_only_a_working_sell_of_the_same_parent_is_netted_when_a_second_sell_is_
             ctx(position=D(1), working=grouped[1:], original=orig))
     # a working SELL child of ANOTHER parent counts against it
     other = (WorkingOrder(order_id=202, con_id=SPY, action="SELL", remaining=D(1),
-                          parent_id=200),)
+                          parent_id=200, oca_group="paper-test-3:TB-OTHER.OCA"),)
     assert refused(replace(orig, conditions=(cond(BELOW, "6708.25"),)),
                    ctx(position=D(1), working=grouped[1:] + other, original=orig)) == \
         R.SELL_EXCEEDS_POSITION
@@ -584,3 +587,42 @@ def test_only_a_working_sell_of_the_same_parent_is_netted_when_a_second_sell_is_
     from tradingbot.ibkr_orders.guard import _other_working_sells
     assert _other_working_sells(ctx(working=grouped + other), alone) == D(2)
     assert _other_working_sells(ctx(working=grouped + other), orig) == D(1)
+
+
+def test_netting_needs_the_same_parent_and_the_same_non_empty_group():
+    """The review's section 4, before the runtime reuses it: a working SELL is netted against a
+    second SELL only when it is a child of the SAME parent AND in the SAME NON-EMPTY one-cancels-all
+    group (paper-test-3's caps define a group type); and only such a pair counts once. Anything
+    else counts on its own. The earlier experiments (no group type in their caps) keep "the same
+    parent", exactly as before (their own test: test_oca_siblings_count_once_and_not_...)."""
+    from tradingbot.ibkr_orders.guard import _other_working_sells
+
+    def sib(order_id=102, parent_id=100, oca_group=GROUP):
+        return WorkingOrder(order_id=order_id, con_id=SPY, action="SELL", remaining=D(1),
+                            parent_id=parent_id, oca_group=oca_group)
+
+    orig = exit_(101)
+    amended = replace(orig, conditions=(cond(BELOW, "6708.25"),))
+    allowed(amended, ctx(position=D(1), working=(sib(),), original=orig))  # the same pair
+    for other in (sib(oca_group=""), sib(oca_group="paper-test-3:TB-OTHER.OCA"),
+                  sib(parent_id=200)):
+        assert refused(amended, ctx(position=D(1), working=(other,), original=orig)) == \
+            R.SELL_EXCEEDS_POSITION, other
+    # an order with no group nets nothing, not even a child of its own parent
+    bare = exit_(101, oca_group="", oca_type=0)
+    assert refused(replace(bare, conditions=(cond(BELOW, "6708.25"),)),
+                   ctx(position=D(1), working=(sib(oca_group=""),), original=bare)) == \
+        R.SELL_EXCEEDS_POSITION
+    # counted once only as one group of one parent; without the group, each on its own
+    alone = exit_(105, **STANDALONE)
+    two = (sib(101), sib(102))
+    assert _other_working_sells(ctx(working=two), alone) == D(1)
+    assert _other_working_sells(ctx(working=(sib(101, oca_group=""), sib(102, oca_group=""))),
+                                alone) == D(2)
+    assert _other_working_sells(ctx(working=(sib(101), sib(102, oca_group="paper-test-3:X.OCA"))),
+                                alone) == D(2)
+    # the earlier experiments' caps: the same parent alone, exactly as before
+    for caps in (C.PAPER_TEST_1, C.PAPER_TEST_2):
+        bare_two = (sib(101, oca_group=""), sib(102, oca_group=""))
+        assert _other_working_sells(ctx(caps=caps, working=bare_two), alone) == D(1)
+        assert _other_working_sells(ctx(caps=caps, working=bare_two[1:]), bare) == D(0)

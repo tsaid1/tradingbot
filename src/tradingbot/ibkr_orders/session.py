@@ -827,6 +827,13 @@ class PaperOrderSession(IbkrSession):
                                             parent_limit=self._parent_limit(original))
 
             def evaluate() -> object:
+                # the guard's evaluation and its re-check immediately before the frame (under the
+                # lock the fill callbacks need): never once a sibling exit has reported a fill
+                sold = self._sibling_fill(new)
+                if sold is not None:
+                    return Refusal(RefusalReason.CONDITIONAL_MODIFICATION_INVALID,
+                                   f"order {sold}, a sibling of order {order_id} (the same "
+                                   "parent), has reported a fill: it is not amended")
                 return self._evaluate(new, facts, position, working, 0, original=original,
                                       **extra)
 
@@ -1091,11 +1098,14 @@ class PaperOrderSession(IbkrSession):
                       if t.own and t.proposed is not None and t.order_id not in seen
                       and not t.rejected and t.status not in FINAL_STATUSES]
         working_ids = {(s.client_id, s.order_id) for s in snaps}
+        with self._cond:  # an own order's group: the later of its send and the broker's echo
+            groups = {oid: t.oca_group for oid, t in self._tracks.items() if t.own}
         # another client's order ids are not ours: give them ids that cannot collide (< 0)
         working = [WorkingOrder(order_id=s.order_id if s.own else -(n + 1),
                                 con_id=s.con_id, action=s.action, remaining=s.remaining,
                                 parent_id=s.parent_id if s.own else 0,
-                                parent_working=(s.client_id, s.parent_id) in working_ids)
+                                parent_working=(s.client_id, s.parent_id) in working_ids,
+                                oca_group=groups.get(s.order_id, "") if s.own else "")
                    for n, s in enumerate(snaps)]
         journal = self._journal_working({s.order_id for s in snaps if s.own})
         ids = {w.order_id for w in working} | {w.order_id for w in journal}
@@ -1242,6 +1252,22 @@ class PaperOrderSession(IbkrSession):
             out["parent_limit"] = parent_limit
             out["entry_fill_price"] = self._entry_fill_price()
         return out
+
+    def _sibling_fill(self, p: ProposedOrder) -> int | None:
+        """paper-test-3: the id of an order of this client with ``p``'s parent (an exit's
+        sibling; the group is not required here, which only refuses more) that has reported a
+        fill, by its status or by an execution of this client; None when none has (or ``p`` has
+        no parent)."""
+        if not p.parent_id:
+            return None
+        with self._cond:
+            for oid, t in self._tracks.items():
+                if oid == p.order_id or not t.own or t.parent_id != p.parent_id:
+                    continue
+                if t.filled > 0 or any(e.order_id == oid and e.client_id == self._cfg.client_id
+                                       and e.shares > 0 for e in self._execs.values()):
+                    return oid
+        return None
 
     def _parent_limit(self, order: ProposedOrder | None) -> Decimal | None:
         """paper-test-3: the limit of ``order``'s BUY parent as this session sent it (None when
