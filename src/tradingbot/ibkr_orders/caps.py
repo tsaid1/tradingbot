@@ -124,6 +124,21 @@ PAPER_TEST_3 = ExperimentCaps(
     market_quote_max_age_seconds=3,
 )
 
+# paper-runtime-1 (DECIDED 72; NOT authorized): the RUNTIME's one paper experiment, every rule of
+# paper-test-3 (one share of SPY, LMT entry, the index-fired exits as the conditional market SELLs
+# of one one-cancels-all group, DAY, regular hours, 1,000 USD per order) with its own name, journal,
+# order-reference prefix and submission cap. It has no stage plan (the stage scripts refuse it):
+# only the runtime service in mode "paper" places its orders, from an instruction the gateway
+# approved (tradingbot.runtime.paper). The cap is the owner's to accept: the end-to-end test's
+# worst case is 5 = 3 (the entry and its two exits) + 1 (a stop amendment) + 1 (the publisher's
+# closing limit; the bounded exit mode places no protection again after an unfilled close when the
+# idea has a target, it reports the position unprotected), plus ONE spare for a second amendment or
+# a second close: 6. The cap alone does NOT keep the journal to one sequence: after an index-fired
+# exit or an unfilled entry (3 used) a second bracket of 3 would fit. One sequence per journal is
+# the runtime binding's own rule (runtime_binding.ONE_OPENING): a second opening is refused,
+# whatever the count. Cancels are never counted.
+PAPER_RUNTIME_1 = replace(PAPER_TEST_3, name="paper-runtime-1", max_submissions=6)
+
 # Hard ceiling of the owner's OPTIONAL stage-3 entry allowance (``stage3_entry_allowance_ticks``
 # in the private order config): stage 3 states its entry as the ask plus at most this many min
 # ticks. A code constant on purpose; the config can choose 0..this, never more.
@@ -131,4 +146,5 @@ MAX_STAGE3_ENTRY_ALLOWANCE_TICKS = 5
 
 # Read-only mapping: the registry cannot be extended at run time through this name.
 EXPERIMENTS = MappingProxyType({PAPER_TEST_1.name: PAPER_TEST_1, PAPER_TEST_2.name: PAPER_TEST_2,
-                                PAPER_TEST_3.name: PAPER_TEST_3})
+                                PAPER_TEST_3.name: PAPER_TEST_3,
+                                PAPER_RUNTIME_1.name: PAPER_RUNTIME_1})

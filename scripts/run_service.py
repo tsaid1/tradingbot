@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Run the TradingBot runtime service. Every order, fill and position is simulated in both modes:
+"""Run the TradingBot runtime service. Every order, fill and position is simulated in two modes:
 ``mode = "mock"`` (an invented market) or ``mode = "shadow"`` (real read-only IBKR paper quotes;
 nothing is ever sent to a broker but the read-only adapter's market-data and read requests).
+``mode = "paper"`` (NOT authorized to run; the owner approves each session) places the orders of
+ONE named paper experiment, paper-runtime-1, on the paper account (docs/RUNTIME.md).
 
     PYTHONPATH=src python scripts/run_service.py --config path/to/runtime.toml
-    PYTHONPATH=src python scripts/run_service.py --config runtime.toml --once
+    PYTHONPATH=src python scripts/run_service.py --config runtime.toml --once  # not paper
     PYTHONPATH=src python scripts/run_service.py --config runtime.toml --source replay:posts.jsonl
     PYTHONPATH=src python scripts/run_service.py --config replay.toml --source replay:posts.jsonl \
         --allow-candidate-lexicon      # an offline replay with a CANDIDATE lexicon (docs/RUNTIME.md)
@@ -19,6 +21,10 @@ import argparse
 import json
 import signal
 import sys
+
+# No bytecode is written by the service (every mode): a cache file under src would make a paper
+# session's checkout unclean for its build record (docs/RUNTIME.md, paper mode).
+sys.dont_write_bytecode = True
 
 from tradingbot.execution.coordinator import ExecutionStoreLocked
 from tradingbot.runtime.app import build_service, with_replay_source
@@ -42,6 +48,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
+        if args.once and config.mode == "paper":  # liveness: nothing watches the exits after it
+            raise ConfigError("--once never runs in paper mode: the exits are watched only while "
+                              "the service runs (docs/RUNTIME.md, paper mode, liveness)")
         if args.source:
             kind, _, value = args.source.partition(":")
             if kind != "replay" or not value:
@@ -52,6 +61,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"refusing to start: {exc}", file=sys.stderr)
         return 2
 
+    if config.mode == "paper":  # for the session's approval to name (docs/RUNTIME.md)
+        print("paper session inputs (SHA-256): " + json.dumps(service.paper_inputs,
+                                                             sort_keys=True), flush=True)
     stopping = {"flag": False}
 
     def stop(signum, _frame):
@@ -78,8 +90,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         else:
-            what = ("simulated fills at read-only real quotes" if config.mode == "shadow"
-                    else "simulated broker")
+            what = {"shadow": "simulated fills at read-only real quotes",
+                    "paper": "ORDERS on the paper account of experiment paper-runtime-1"}.get(
+                config.mode, "simulated broker")
             print(f"service running ({config.mode} mode: {what}); heartbeat at "
                   f"{config.heartbeat_file}", flush=True)
             service.run_forever(stop=lambda: stopping["flag"])
@@ -87,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"unhandled fault: {type(exc).__name__}", file=sys.stderr)
         return 1
     finally:
-        if config.mode == "shadow":  # every quote stream closed, the session disconnected
+        if config.mode in ("shadow", "paper"):  # streams closed, the session disconnected
             service.close()
     return 0
 

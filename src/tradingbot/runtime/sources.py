@@ -114,9 +114,38 @@ def parse_post_line(
     raise SourceError("unsupported record shape (neither SourcePost nor G0 archive record)")
 
 
+class PrivateFileError(ValueError):
+    """A file that must be private is not: a symlink, not a regular file, owned by another user,
+    or open to the group or others (nothing in it was used)."""
+
+
+def read_private_file(path: str | Path) -> bytes:
+    """``path``'s bytes, read through ONE descriptor after the checks the order config is held to
+    (``ibkr.config``): no symlink (also not raced into one), a regular file, owned by the user
+    running this process, no group or other permission bit (mode 0600). ``PrivateFileError``
+    otherwise; ``OSError`` when it cannot be read."""
+    p = Path(path)
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PrivateFileError(f"{p} must be a regular file, not a symlink")
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())  # the descriptor read is the one checked
+        if not stat.S_ISREG(st.st_mode):
+            raise PrivateFileError(f"{p} is not a regular file")
+        if st.st_uid != os.getuid():
+            raise PrivateFileError(f"{p} must be owned by the user running the service")
+        if st.st_mode & 0o077:
+            raise PrivateFileError(f"{p} must not be group/world accessible (chmod 600; it has "
+                                   f"mode {stat.S_IMODE(st.st_mode):o})")
+        return fh.read()
+
+
 class ReplayFileSource:
     """JSONL posts in file order. The cursor is the number of lines consumed; a malformed line stops
-    the source (SourceError) rather than being skipped."""
+    the source (SourceError) rather than being skipped. ``private`` (paper mode): the file is read
+    only while it is the user's own and not readable by others (``read_private_file``), at every
+    poll; otherwise the poll fails (SourceError) and nothing is read."""
 
     realtime: bool
 
@@ -130,9 +159,11 @@ class ReplayFileSource:
         expected_author_id: str | None = None,
         provenance: Provenance = Provenance.SYNTHETIC,
         name: str = "replay",
+        private: bool = False,
     ):
         if compression is not None and compression <= 0:
             raise ValueError("compression must be positive")
+        self.private = private
         self.path = Path(path)
         self.store = store
         self.clock = clock or (lambda: datetime.now(UTC))
@@ -153,10 +184,18 @@ class ReplayFileSource:
         return cadence
 
     def _read(self, start: int) -> list[tuple[int, SourcePost]]:
-        try:
-            lines = self.path.read_text(encoding="utf-8").splitlines()
-        except OSError as exc:
-            raise SourceError(f"replay file unreadable: {type(exc).__name__}") from None
+        if self.private:  # paper mode: read only while private, through the checked descriptor
+            try:
+                lines = read_private_file(self.path).decode("utf-8").splitlines()
+            except PrivateFileError as exc:
+                raise SourceError(f"replay file refused: {exc}") from None
+            except (OSError, UnicodeDecodeError) as exc:
+                raise SourceError(f"replay file unreadable: {type(exc).__name__}") from None
+        else:
+            try:
+                lines = self.path.read_text(encoding="utf-8").splitlines()
+            except OSError as exc:
+                raise SourceError(f"replay file unreadable: {type(exc).__name__}") from None
         out = []
         for index in range(start, len(lines)):
             line = lines[index].strip()

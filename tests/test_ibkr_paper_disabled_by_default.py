@@ -29,6 +29,9 @@ ROOT = Path(__file__).resolve().parents[1]
 ORDER_PACKAGE = "tradingbot.ibkr_orders"
 # The only files outside the package that may import it (both are run by hand by the owner).
 ORDER_SCRIPTS = {"scripts/ibkr_paper_experiment.py", "scripts/ibkr_paper_init_journal.py"}
+# Runtime-to-paper (DECIDED 72; the owner's decision): the ONE runtime module that names the order
+# package, importing it only inside its functions (paper mode only; see below).
+RUNTIME_PAPER = "src/tradingbot/runtime/paper.py"
 
 
 def _tracked() -> list[Path]:
@@ -62,7 +65,7 @@ def _imports_order_package(tree: ast.AST) -> bool:
 
 
 # --- row 1: nothing outside the package and its two scripts can reach it ------------------------
-def test_only_the_order_package_and_its_two_scripts_import_it():
+def test_only_the_order_package_its_two_scripts_and_the_runtime_paper_module_import_it():
     importers = set()
     for p in _tracked():
         rel = _rel(p)
@@ -71,7 +74,7 @@ def test_only_the_order_package_and_its_two_scripts_import_it():
         if _imports_order_package(ast.parse(p.read_text(), filename=rel)):
             importers.add(rel)
     inside = {r for r in importers if r.startswith("src/tradingbot/ibkr_orders/")}
-    assert importers - inside == ORDER_SCRIPTS
+    assert importers - inside == ORDER_SCRIPTS | {RUNTIME_PAPER}
 
 
 def test_no_shipped_non_test_file_names_the_order_package_dynamically():
@@ -82,7 +85,8 @@ def test_no_shipped_non_test_file_names_the_order_package_dynamically():
     hits = []
     for p in _tracked():
         rel = _rel(p)
-        if rel in ORDER_SCRIPTS or rel.startswith(allowed_prefixes) or p.suffix == ".md":
+        if (rel in ORDER_SCRIPTS or rel == RUNTIME_PAPER or rel.startswith(allowed_prefixes)
+                or p.suffix == ".md"):
             continue  # prose (AGENTS.md, README.md) may name it; it executes nothing
         try:
             text = p.read_text()
@@ -171,9 +175,9 @@ def _runtime_raw(tmp_path: Path, mode: str) -> dict:
 
 @pytest.mark.parametrize("mode", ["paper", "ibkr", "ibkr-paper", "paper-test-1", "live",
                                   "orders", "MOCK", "SHADOW", "shadow-live", "shadow-paper"])
-def test_the_runtime_accepts_only_its_simulated_modes(tmp_path, mode):
+def test_the_runtime_accepts_its_simulated_modes_and_paper_only(tmp_path, mode):
     from tradingbot.runtime.config import ACCEPTED_MODES, ConfigError, parse_config
-    assert ACCEPTED_MODES == SIMULATED_MODES
+    assert ACCEPTED_MODES == (*SIMULATED_MODES, "paper")  # DECIDED 72: paper needs its table
     for ok in SIMULATED_MODES:
         assert parse_config(_runtime_raw(tmp_path, ok), base=tmp_path).mode == ok
     with pytest.raises(ConfigError):
@@ -226,7 +230,7 @@ def _called_names(path: Path) -> set[str]:
     return out
 
 
-def test_the_runtime_builds_the_simulated_broker_only():
+def test_the_runtime_builds_the_simulated_broker_or_the_paper_binding_only():
     from tradingbot.runtime.app import build_service
     from tradingbot.runtime.config import ConfigError, RuntimeConfig
     for mode in ("paper", "live", "orders", "SHADOW"):
@@ -237,13 +241,24 @@ def test_the_runtime_builds_the_simulated_broker_only():
         tree = ast.parse(p.read_text())
         mods = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         mods |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
+        if _rel(p) == RUNTIME_PAPER:  # DECIDED 72: the order package, inside functions only
+            top = {n.module for n in tree.body if isinstance(n, ast.ImportFrom)}
+            top |= {a.name for n in tree.body if isinstance(n, ast.Import) for a in n.names}
+            assert not {m for m in top if m and m.startswith(("tradingbot.ibkr", "ibapi"))}
+            assert {m for m in mods if m.startswith(("tradingbot.ibkr", "ibapi"))} == {
+                "tradingbot.ibkr_orders.caps", "tradingbot.ibkr_orders.config",
+                "tradingbot.ibkr_orders.runtime_binding", "tradingbot.ibkr_orders.session",
+                # correction round 1 (the build record): the journal's folder, SDK-free
+                "tradingbot.ibkr_orders.counter"}
+            continue
         assert not {m for m in mods if m.startswith(("tradingbot.ibkr", "ibapi"))}, p.name
     # Every broker construction in the wiring: the SimBroker (mock) and the shadow builder,
     # which composes that same SimBroker with a read-only session (checked below). Any other
     # call naming a broker is refused.
     built = {n for n in _called_names(ROOT / "src/tradingbot/runtime/app.py")
              if "broker" in n.lower()}
-    assert built == {"SimBroker", "build_shadow_broker"}
+    # DECIDED 72: paper mode's builder (runtime.paper.build_broker: the one experiment's binding)
+    assert built == {"SimBroker", "build_shadow_broker", "build_broker"}
     shadow = ROOT / "src/tradingbot/execution/shadow_broker.py"
     assert {n for n in _called_names(shadow) if n.endswith("Broker")} == {"SimBroker",
                                                                         "ShadowBroker"}

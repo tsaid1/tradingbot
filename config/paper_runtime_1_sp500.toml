@@ -1,0 +1,53 @@
+# THE PAPER MAPPING OF paper-runtime-1 (DECIDED 71 / 72; NOT authorized to run; the owner accepts it
+# at merge and approves each paper session). Identified by CONTENT: the runtime loads it only in
+# mode = "paper", only through tradingbot.runtime.paper.load_mapping, and only when this file's
+# SHA-256 equals tradingbot.runtime.paper.MAPPING_SHA256. Any edit (a comment included) makes it
+# unloadable until that constant is changed in code, through review.
+#
+# The S&P 500 setup the owner approved on 1 December 2026 (DECIDED 64, 66 and 69, as the what-if
+# fixture fixtures/what_if/sp500_approved_setup.toml states it), with ONE difference: one share.
+#
+#   reference   the S&P 500 cash index (SPX, IND, CBOE), read by its timestamped LAST price, at most
+#               5 s old by the series' own update time
+#   vehicle     SPY shares: 1 per signal, at most 1, at most 1,000 USD; long only (the experiment's
+#               caps: caps.PAPER_RUNTIME_1)
+#   entry       the anchored entry (REFERENCE_AS_COLLAR): 0.994 x R <= last <= 1.003 x R for a long,
+#               at most 90 s after publication, a LIMIT at SPY's own ask, SPY's bid and ask each at
+#               most 3 s old
+#   stop        required; at most 3 % from the LIVE index value the entry was decided on
+#   exits       the stop and the target are index levels, each a market sale of SPY released when
+#               the index crosses it (the broker holds the condition); no backstop
+#   session     regular US hours, 09:30 to 16:00 New York, Monday to Friday
+#   explicit    HELD: an OPEN or ADD that states an explicit entry price is held at the mapping
+#   entries     stage (MAPPING_EXPLICIT_ENTRY_HELD); nothing is approved, priced or sent
+version = 2
+
+[[mapping]]
+family = "SPX"
+basis = "REFERENCE_TRIGGER"
+approved = true
+approved_by = "paper-runtime-1-owner-to-accept-at-merge"
+approved_at = 2026-12-01T15:53:00Z
+note = "PAPER MAPPING of paper-runtime-1: SPX levels read by the index's last price, ONE SPY share, exits released by the index at the broker. Loaded by content in mode paper only."
+reference = { sec_type = "IND", symbol = "SPX", exchange = "CBOE", currency = "USD" }
+execution = { sec_type = "STK", asset_class = "ETF", symbol = "SPY", exchange = "SMART", currency = "USD", min_tick = "0.01" }
+sizing = { units_per_signal = 1, max_units = 1, max_notional = "1000" }
+session = { policy = "REGULAR_ONLY", timezone = "America/New_York", days = ["MON", "TUE", "WED", "THU", "FRI"], regular = ["09:30-16:00"] }
+reference_trigger = { released_order_type = "MKT", reference_hours = ["09:30-16:00"], require_backstop = false }
+long_only = true
+max_stop_distance = "3%"
+max_stop_distance_from = "LIVE_REFERENCE"
+explicit_entries = "HOLD"
+entry_rule = "REFERENCE_AS_COLLAR"
+
+[mapping.entry_anchor]
+max_adverse_move = "0.3%"
+max_favourable_move = "0.6%"
+max_signal_age_seconds = 90
+anchor_scope = "SINGLE_MARKET_POST"
+max_quote_age_seconds = 3
+reference_price = "LAST"
+max_reference_last_age_seconds = 5
+max_abs_basis = "100000"
+max_basis_age_seconds = 5
+environment = "PAPER"

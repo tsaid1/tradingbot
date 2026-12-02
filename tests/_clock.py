@@ -5,6 +5,10 @@ time keeps flowing (durations, monotonic waits and the adapter's monotonic stamp
 every wall-clock reading through a module's ``datetime`` name lands at a chosen moment. ``install``
 points the ``datetime`` name of every loaded ``tradingbot`` module and every test module at it.
 
+``pause`` makes every wall clock stand still at the moment it reads (monotonic time flows on, so
+every wait still ends); ``set_now`` moves the standing moment; ``resume`` lets it flow again from
+there (``tests/r2p_harness.py`` pins a paper decision's opening with it).
+
 Two users:
 
 * the conftest switch ``TRADINGBOT_TEST_HOST_NOW=<ISO time>`` (whole session): "the machine's clock
@@ -31,14 +35,18 @@ class _Meta(type(_real)):
 
 class ShiftedDatetime(_real, metaclass=_Meta):
     offset = timedelta(0)
+    paused: _real | None = None  # while set (an aware UTC moment), every wall clock reads it
 
     @classmethod
     def now(cls, tz=None):
+        p = cls.paused
+        if p is not None:
+            return p.astimezone(tz) if tz is not None else p.astimezone().replace(tzinfo=None)
         return _SYSTEM.now(tz) + cls.offset
 
     @classmethod
     def utcnow(cls):  # pragma: no cover - not used by the code under test
-        return _SYSTEM.now(UTC).replace(tzinfo=None) + cls.offset
+        return cls.now(UTC).replace(tzinfo=None)
 
 
 # modules the code under test may import lazily: loaded first so that install() reaches them
@@ -73,5 +81,24 @@ def install() -> None:
 
 
 def set_now(moment: _real | None) -> None:
-    """Wall clocks read ``moment`` from now on (and keep running from there); None: real time."""
-    ShiftedDatetime.offset = timedelta(0) if moment is None else moment - _SYSTEM.now(UTC)
+    """Wall clocks read ``moment`` from now on (and keep running from there, unless paused: then
+    they stand still at it); None: real time, running."""
+    if moment is None:
+        ShiftedDatetime.offset, ShiftedDatetime.paused = timedelta(0), None
+    elif ShiftedDatetime.paused is not None:
+        ShiftedDatetime.paused = moment.astimezone(UTC)
+    else:
+        ShiftedDatetime.offset = moment - _SYSTEM.now(UTC)
+
+
+def pause() -> None:
+    """Every wall clock stands still at the moment it reads now (monotonic time flows on)."""
+    if ShiftedDatetime.paused is None:
+        ShiftedDatetime.paused = _SYSTEM.now(UTC) + ShiftedDatetime.offset
+
+
+def resume() -> None:
+    """The wall clock flows again, from the moment it stood at (no jump)."""
+    p = ShiftedDatetime.paused
+    if p is not None:
+        ShiftedDatetime.offset, ShiftedDatetime.paused = p - _SYSTEM.now(UTC), None

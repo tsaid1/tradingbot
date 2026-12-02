@@ -599,6 +599,10 @@ ceiling, or above the policy's `max_price_deviation_pct`, as a percentage of the
 2. The runtime refuses to start with the rule on any family in a runtime mode outside the
    allow-list `mapping.ANCHOR_RULE_MODES` (`"mock"` and `"shadow"`: both simulate every order and
    fill; shadow at read-only real quotes), so a future mode never inherits the rule silently.
+   One exception was added by the runtime-to-paper connection, and it is not a simulation:
+   runtime mode `"paper"` runs the one committed mapping of the paper experiment `paper-runtime-1`,
+   which carries the rule. That mapping runs in `"paper"` only, and `"paper"` runs nothing else
+   (docs/RUNTIME.md, "Paper mode"). No paper session is authorized by it.
 3. A broker declares what it trades through an optional `environment()` (`BrokerEnvironment`: `SIM`,
    `PAPER`, `LIVE`; additive, outside the `Broker` protocol). The simulated broker declares `SIM`.
    The execution core refuses an anchored entry unless the broker positively declares `SIM` or
@@ -759,17 +763,26 @@ refuses to load.
    service builder and the scripts never pass either (see "Loading fails closed" above).
 3. `MappingPolicy.check_mode` refuses an entry with any of the keys in any runtime mode but `"mock"`
    (`mapping.WHAT_IF_KEY_MODES`): shadow mode is refused as well, and so is any future mode.
+   The one exception is the committed mapping of the paper experiment `paper-runtime-1`, which
+   carries the keys: `MappingPolicy.for_paper_experiment` loads that one file by its content (its
+   SHA-256 is a code constant of `tradingbot.runtime.paper`; a what-if file is refused there too),
+   it runs in runtime mode `"paper"` only, and `"paper"` runs nothing else (docs/RUNTIME.md,
+   "Paper mode").
    `RuntimeService.__init__` is the one place a policy that decides actions is built; it loads the
-   file once per process (`MappingPolicy.from_toml`), then calls `check_policy` and `check_mode`,
-   and never reloads it. A service built in shadow mode with this file, a what-if allowance and a
-   replay source is refused there; a mode other than mock or shadow is refused before the file is
-   read. The other places that load a mapping only read it, never decide, and never pass
+   file once per process (in mock and shadow mode with `MappingPolicy.from_toml`; in paper mode
+   with `MappingPolicy.for_paper_experiment`, through `runtime.paper.load_mapping`, which reads
+   the file once, checks the SHA-256 of those bytes and parses the same bytes), then calls
+   `check_policy` and `check_mode`, and never reloads it. A service built in shadow mode with this file, a what-if allowance and a
+   replay source is refused there; a mode other than mock, shadow or paper is refused before the
+   file is read. The other places that load a mapping only read it, never decide, and never pass
    `allow_what_if`, so a what-if file is refused there: the shadow watch list
    (`runtime/app.shadow_watch_list`), the Execution page's coverage (`runtime/lifecycle`), the
    mock multi-asset demonstration's coverage (`runtime/mock_multi_asset`) and the vocabulary page's
    family list (`dashboard/pages/10_Vocabulary_Review.py`).
-4. The execution core, the broker adapters, settlement, reconciliation and the order-capable module
-   (`tradingbot.ibkr_orders`) are not changed and know nothing of the keys.
+4. The execution core, the broker adapters, settlement and reconciliation are not changed and know
+   nothing of the keys. The order-capable module (`tradingbot.ibkr_orders`) does not read them
+   either: in paper mode the runtime hands its binding (`runtime_binding.py`) the paper mapping's
+   anchor limits, and nothing else of the mapping.
 
 **Absent, nothing changes.** With none of the keys every mapping loads, decides and is recorded byte
 for byte as before: a key that is not stated is left out of every dump of the entry (its recorded
@@ -897,8 +910,9 @@ buy at the ask. A stated SPX reference level for an otherwise eligible 'open now
 still follows the approved anchor rule."
 
 **The key.** `explicit_entries = "HOLD"` (family level, what-if files only, `"HOLD"` its only value;
-listed in `mapping.WHAT_IF_FAMILY_KEYS`, so the what-if lock, the mock-only mode lock and the
-omission from every dump apply to it exactly as to the other three keys). The fixture sets it.
+listed in `mapping.WHAT_IF_FAMILY_KEYS`, so the what-if lock, the mock-only mode lock (the
+committed paper mapping its one exception, see "Where they are accepted" above) and the omission
+from every dump apply to it exactly as to the other three keys). The fixture sets it.
 `MappingPolicy._resolve` checks it right after the long-only check: an OPEN or an ADD whose
 `entry_reference` is set (an explicit entry price, as the interpreter read it) is held at the
 mapping stage with `MAPPING_EXPLICIT_ENTRY_HELD` (mapping status `UNRESOLVED`). The mark reaches

@@ -39,6 +39,7 @@ the replay path; the mapping policy can only add a HOLD reason.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -90,6 +91,7 @@ from tradingbot.execution.sim_broker import SimBroker
 from tradingbot.execution.store import LEDGER_REVERSAL, UNRESOLVED_STATES, IntentState
 from tradingbot.models import Action, ExecutionPlan, Instrument, LegQuote, MappedQuote, Quote
 from tradingbot.runtime import notify as N
+from tradingbot.runtime import paper as P
 from tradingbot.runtime import vocab_review
 from tradingbot.runtime.alerts import Alerter
 from tradingbot.runtime.config import ConfigError, RuntimeConfig
@@ -172,7 +174,12 @@ EXCEPTION_ALERT_KIND = {
     SETTLED_INTENT_CONTRADICTED: N.SETTLEMENT_CONTRADICTED,
     SETTLEMENT_DIFFERS_FROM_BROKER: N.SETTLEMENT_DIFFERS,
     EXIT_WHILE_ENTRY_UNKNOWN: N.EXIT_WHILE_ENTRY_UNKNOWN,
+    P.WORKING_WHILE_FLAT: N.PAPER_WORKING_ORDER_WHILE_FLAT,  # paper mode only
 }
+# Paper mode's reconciliation rule (runtime.paper.working_while_flat): the kind it opens.
+WORKING_WHILE_FLAT = P.WORKING_WHILE_FLAT
+# Paper mode: the runtime store's key for a durable record of what was sent left unwritten.
+PAPER_RECORD_KEY = "paper_record_unwritten"
 # Alerted under their own keys (unprotected position, broker state), not as EXC:<id>.
 SEPARATELY_ALERTED = frozenset(
     {"UNPROTECTED_POSITION", PROTECTION_UNVERIFIED, BROKER_STATE_UNKNOWN, BROKER_RECONNECT_PENDING}
@@ -198,8 +205,10 @@ FAILURE_KIND = {
 
 
 def execution_config(config: RuntimeConfig) -> ExecutionConfig:
-    """The coordinator's settings from the runtime config (service and operator CLI alike)."""
+    """The coordinator's settings from the runtime config (service and operator CLI alike). Paper
+    mode adds the bounded exit mode of the paper experiments (``runtime.paper``)."""
     return ExecutionConfig(
+        **(P.EXECUTION_OVERRIDES if config.mode == P.PAPER_MODE else {}),
         halt_file=config.paths.halt_file,
         expected_account=config.execution.expected_account,
         max_submit_attempts=config.execution.max_submit_attempts,
@@ -289,13 +298,13 @@ def _safe_error(exc: BaseException) -> str:
 
 
 
-def load_lexicons(path, *, allow_candidate: bool = False
+def load_lexicons(path, *, allow_candidate: bool = False, raw: bytes | None = None,
                   ) -> tuple[LexiconExtension, AnchorLexicon]:
     """``read_lexicons``, with a refusal reported as a ``ConfigError`` that carries only the
     error type, the field paths and the count, never an input value: a refused lexicon's words
     never reach stderr, a log or an alert (review S6)."""
     try:
-        return read_lexicons(path, allow_candidate=allow_candidate)
+        return read_lexicons(path, allow_candidate=allow_candidate, raw=raw)
     except ValidationError as exc:
         errors = exc.errors()
         anchor = exc.title == AnchorLexicon.__name__
@@ -331,7 +340,7 @@ def _schema_path(model, error: dict) -> str:
     return ".".join(out) or "-"
 
 
-def read_lexicons(path, *, allow_candidate: bool = False
+def read_lexicons(path, *, allow_candidate: bool = False, raw: bytes | None = None,
                   ) -> tuple[LexiconExtension, AnchorLexicon]:
     """The private lexicon extension: the interpreter's patterns, and its optional
     ``entry_anchor`` section (present-market markers and family aliases), which only the mapping
@@ -339,9 +348,13 @@ def read_lexicons(path, *, allow_candidate: bool = False
 
     A CANDIDATE lexicon (the owner's experimental proposals, marked with ``CANDIDATE_KEY`` by
     ``vocab_review.write_candidate``) is refused unless ``allow_candidate`` (an offline replay's
-    explicit opt-in): proposals never silently change production eligibility."""
-    with open(path, encoding="utf-8") as f:
-        raw = json.load(f)
+    explicit opt-in): proposals never silently change production eligibility. ``raw``: the
+    file's bytes as the caller already read them (paper mode hashes the bytes it parses)."""
+    if raw is None:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    else:
+        raw = json.loads(raw.decode("utf-8"))
     if isinstance(raw, dict) and CANDIDATE_KEY in raw:
         if not allow_candidate:
             raise CandidateLexiconRefused(
@@ -366,8 +379,25 @@ class RuntimeService:
         allow_what_if_mapping: bool = False,
         allow_candidate_lexicon: bool = False,
     ):
-        if config.mode not in ("mock", "shadow"):
-            raise ValueError("only mock mode or shadow mode may run")
+        if config.mode not in ("mock", "shadow", P.PAPER_MODE):
+            raise ValueError("only mock mode or shadow mode may run, or paper mode on the one "
+                             "named paper experiment")
+        if config.mode == P.PAPER_MODE:
+            # Runtime-to-paper (DECIDED 72; the owner's decision): the one named experiment's
+            # binding, a local replay file, the committed mapping; nothing else.
+            problem = P.service_problem(broker=broker, source=source,
+                                        allow_what_if_mapping=allow_what_if_mapping,
+                                        allow_candidate_lexicon=allow_candidate_lexicon)
+            if problem:
+                raise ValueError(problem)
+        # Every other mode: never the paper binding nor a broker declaring PAPER or LIVE, so a
+        # what-if allowance in mock mode can never reach a paper session (the owner's decision).
+        problem = P.order_capable_problem(config.mode, broker)
+        if problem:
+            raise ValueError(problem)
+        # Paper mode: the replay file is the user's own, not readable by others; its digest at start
+        replay_sha256 = (P.replay_file_sha256(config.source.file) if config.mode == P.PAPER_MODE
+                         else None)
         if config.mode == "shadow" and not (
                 isinstance(broker, ShadowBroker)
                 and broker_environment(broker) is BrokerEnvironment.SIM):
@@ -399,9 +429,9 @@ class RuntimeService:
         self.notifier = notifier or N.LogFileNotifier(config.notification_log, self.clock)
         config.paths.state_dir.mkdir(parents=True, exist_ok=True)
         self.store = store or RuntimeStore(config.runtime_db)
-        self.mapping = MappingPolicy.from_toml(
-            config.paths.mapping_file, allow_what_if=allow_what_if_mapping
-        )
+        self.mapping = (P.load_mapping(config.paths.mapping_file) if config.mode == P.PAPER_MODE
+                        else MappingPolicy.from_toml(config.paths.mapping_file,
+                                                     allow_what_if=allow_what_if_mapping))
         self.mapping.check_policy(config.policy)  # an anchored entry always has a stop
         self.mapping.check_mode(config.mode)  # the entry rule: simulated (paper) modes only
         # Private evidence rides on the decision only for the review log; never serialised.
@@ -416,6 +446,7 @@ class RuntimeService:
             broker, config.execution_db, config.policy, execution_config(config), clock=self.clock
         )
         self._wire_risk(broker)
+        lexicon_sha256 = None
         # Review F3: never created here; a missing or broken queue disables operator actions only.
         self.queue: OperatorQueue | None = None
         self.queue_problem: str | None = None
@@ -423,8 +454,14 @@ class RuntimeService:
             self.replay = _StampingReplay(config.replay_db, self.coordinator, self.clock)
             lexicon = None
             if config.interpreter.lexicon_path is not None:
+                raw = None
+                if config.mode == P.PAPER_MODE:  # the bytes hashed are the bytes parsed
+                    with open(config.interpreter.lexicon_path, "rb") as f:
+                        raw = f.read()
+                    lexicon_sha256 = hashlib.sha256(raw).hexdigest()
                 lexicon, self.mapping.anchor_lexicon = load_lexicons(
-                    config.interpreter.lexicon_path, allow_candidate=allow_candidate_lexicon)
+                    config.interpreter.lexicon_path, allow_candidate=allow_candidate_lexicon,
+                    raw=raw)
             self.interpreter = TklInterpreter(
                 context=self.store.load_context(), lexicon=lexicon,
                 confirmed_positions=(self._confirmed_positions
@@ -465,12 +502,24 @@ class RuntimeService:
                          if e["event"] == "SHADOW_SIMULATED_FILL"}
             for record in self.broker.recover_fill_records(journaled):
                 self.store.event(now, "SHADOW_SIMULATED_FILL", **record)
+        if self.paper:
+            self._paper_block_openings()  # an open exception of the rule survives a restart
+            self.broker.anchor_limits = P.anchor_limits(self.mapping)  # the send deadline
+            # what the session's approval names (the review's section 1), recorded at start
+            self.paper_inputs = P.session_inputs(config, lexicon_sha256=lexicon_sha256,
+                                                 replay_sha256=replay_sha256)
+            self.store.event(now, "PAPER_SESSION_INPUTS", **self.paper_inputs)
+            self.store.put("paper_inputs", self.paper_inputs, now)
 
     # ================================================================== cycle
 
     @property
     def shadow(self) -> bool:
         return self.config.mode == "shadow"
+
+    @property
+    def paper(self) -> bool:
+        return self.config.mode == P.PAPER_MODE
 
     def close(self) -> None:
         """Release the execution store lock (one live coordinator per store). Shadow mode: close
@@ -479,6 +528,9 @@ class RuntimeService:
             if self.shadow:
                 failures = self.broker.close()
                 self.store.event(self.clock(), "SHADOW_SESSION_CLOSED", cleanup_failures=failures)
+            elif self.paper:  # the order session is disconnected; nothing is cancelled
+                self.broker.close()
+                self.store.event(self.clock(), "PAPER_SESSION_CLOSED")
         finally:
             if self.review_log is not None:
                 self.review_log.close()  # its held folder descriptor
@@ -511,12 +563,26 @@ class RuntimeService:
         now = self.clock()
         report = CycleReport(started_at=now)
         self.cycles += 1
-        if self.shadow:  # no quote read this cycle is stamped later than any decision's now
-            self.broker.set_reference_time(now)
+        if self.shadow or self.paper:  # no quote read this cycle is stamped later than any
+            self.broker.set_reference_time(now)  # decision's now
         report.halted = self._check_halt(now)
+        if self.paper and self._paper_halted(now, report):
+            # Paper mode's HALT: no further cycle acts (no broker call at all, no post read);
+            # the alert names the order and stays open until the owner clears the marker.
+            self._raise_alerts(self.clock(), report)
+            self._heartbeat(report)
+            return report
         if session_state(self.store)["state"] == LOCKED_OUT:
             # Another account identity: no broker call at all (not even a cancel) until an
-            # operator clears the lockout against the expected account.
+            # operator clears the lockout against the expected account. PAPER MODE, ONE EXCEPTION
+            # (the lead's decision with the review of 9b41e1f): the binding's ``watch`` (above, in
+            # ``_paper_halted``, and between cycles, ``_paper_wait``) still SECURES under a
+            # lockout: it reads, cancels a sold exit's sibling, cancels an entry past its send
+            # deadline and, halted, retries the one cancel its HALT named (the narrow retry). A
+            # cancel adds no exposure, and the order session's own identity gate (a
+            # READY session) still binds it. Nothing is placed or amended by any path. No
+            # operator tool runs in paper mode, so there a lockout cannot be cleared: it ends the
+            # session (docs/RUNTIME.md).
             report.skipped = "identity_lockout"
             self._apply_operator_requests(locked_out=True)
             self._raise_alerts(self.clock(), report)
@@ -534,6 +600,8 @@ class RuntimeService:
             broker_ok = self._recover(now)
             if not broker_ok:
                 report.skipped = "broker_unavailable"
+        if broker_ok and self.paper and self._paper_halted(self.clock(), report):
+            broker_ok = False  # halted during this cycle's reads: nothing further acts
         if broker_ok and session_state(self.store)["state"] != CONNECTED:
             self._complete_resync(now)
         if broker_ok:
@@ -551,6 +619,8 @@ class RuntimeService:
         report.halted = self._check_halt(self.clock()) or report.halted
         self._settle_working_rows(self.clock())
         self._journal_shadow_fills()
+        if self.paper:  # what the binding secured or cancelled during this cycle
+            self._journal_paper_reports(self.clock())
         self._raise_alerts(self.clock(), report)
         self._heartbeat(report)
         return report
@@ -571,7 +641,32 @@ class RuntimeService:
             n += 1
             if max_cycles is not None and n >= max_cycles:
                 return
-            sleep(self.next_delay())
+            if self.paper:
+                self._paper_wait(self.next_delay(), sleep)
+            else:
+                sleep(self.next_delay())
+
+    def _paper_wait(self, delay: float, sleep: Callable[[float], None]) -> None:
+        """Paper mode, between cycles: the binding looks at the index exits every
+        ``P.WATCH_SECONDS`` (in memory; it reads and acts only when an exit has sold: its sibling
+        secured, else the HALT, which ends the wait so the next cycle reports it). Already halted
+        when the wait begins (the cycle reported it), the wait runs its whole length (no busy
+        loop) while the binding's look runs the narrow retry at its own interval; every attempt
+        is journaled at once, and one that ends the retry ends the wait (alerted at once)."""
+        steps = max(1, int(delay / P.WATCH_SECONDS))
+        halted = self.broker.halted() is not None
+        for _ in range(steps):
+            sleep(min(P.WATCH_SECONDS, delay))
+            try:
+                self.broker.watch()
+            except BrokerError:
+                if not halted:
+                    return
+                ended = any(r.get("outcome") for r in self.broker.retry_reports)
+                if self.broker.retry_reports:
+                    self._journal_paper_reports(self.clock())
+                if ended:
+                    return
 
     def next_delay(self) -> float:
         """Seconds until the next cycle: the source cadence (slowed by rate limits), or sooner when
@@ -605,6 +700,96 @@ class RuntimeService:
                                 cleared_title="Emergency halt cleared"):
             self.store.event(now, "HALT_CLEARED")
         return halted
+
+    # ------------------------------------------------------------------ paper mode (paper-runtime-1)
+
+    def _paper_halted(self, now: datetime, report: CycleReport) -> bool:
+        """Paper mode: the binding looks at the index exits first (``watch``: an exit that sold
+        has its sibling secured, or the binding HALTS). True while halted: the cycle then does
+        nothing further with the broker (not even a read) and reads no post."""
+        try:
+            self.broker.watch()
+        except BrokerError:
+            pass  # the HALT (or a failed read inside it): decided below from the marker
+        self._journal_paper_reports(now)
+        text = self.broker.halted()
+        if text is None:
+            return False
+        report.skipped, report.halted = "paper_halt", True
+        if self.store.get("paper_halt") != text:
+            self.store.put("paper_halt", text, now)
+            self.store.event(now, "PAPER_HALT", detail=text[:1000])
+        return True
+
+    def _journal_paper_reports(self, now: datetime) -> None:
+        for rec in self.broker.take_sibling_reports():
+            self.store.event(now, "PAPER_SIBLING_SECURED" if rec.get("result") == "SECURED"
+                             else "PAPER_SIBLING_NOT_SECURED", **rec)
+        for rec in self.broker.take_entry_reports():
+            self.store.event(now, "PAPER_ENTRY_CANCELLED_AT_DEADLINE"
+                             if rec.get("confirmed_by_read") else "PAPER_ENTRY_DEADLINE", **rec)
+        for rec in self.broker.take_retry_reports():  # the narrow retry while halted
+            self.store.event(now, "PAPER_HALT_RETRY_ENDED" if rec.get("outcome")
+                             else "PAPER_HALT_RETRY", **rec)
+        problems, self.broker.record_problems = self.broker.record_problems, []
+        known = self.store.get(PAPER_RECORD_KEY)
+        last = (known or {}).get("detail")
+        for text in problems:
+            if text != last:  # the same failure again: journaled once
+                self.store.event(now, "PAPER_SENT_RECORD_NOT_WRITTEN", detail=text)
+                last = text
+        # The record's state for the alert, kept across a restart (the review of 9b41e1f: the
+        # event alone did not alert). Resolved once this process wrote the record again, or
+        # (``_paper_reconcile``) once no order of the experiment works at the broker.
+        # An earlier process's gap is kept as it is: no later write can fill it.
+        unwritten, mine = self.broker.record_unwritten, self.started_at.isoformat()
+        if unwritten is not None and (not known or (known.get("process") == mine
+                                                    and known.get("detail") != unwritten)):
+            self.store.put(PAPER_RECORD_KEY, {"detail": unwritten, "since": now.isoformat(),
+                                              "process": mine}, now)
+        elif unwritten is None and known and known.get("process") == mine:
+            self.store.put(PAPER_RECORD_KEY, None, now)
+            self.store.event(now, "PAPER_SENT_RECORD_WRITTEN")
+
+    def _paper_block_openings(self) -> None:
+        """No opening while an exception of the reconciliation rule is open (the binding refuses
+        a BUY frame, ``IndexExitPaperBroker.opening_block``)."""
+        open_ = [e for e in self.coordinator.store.exceptions(open_only=True)
+                 if e.kind == P.WORKING_WHILE_FLAT]
+        self.broker.opening_block = ("; ".join(f"{e.order_ref}" for e in open_) + " works while "
+                                     "no share is held") if open_ else None
+
+    def _paper_reconcile(self, now: datetime, report: CycleReport) -> None:
+        """THE RECONCILIATION RULE of paper mode (``runtime.paper.working_while_flat``): every
+        working order of the experiment while the ledger or the broker holds no share opens an
+        exception (blocking every opening) that names it; it resolves once the order is gone."""
+        ex = self.coordinator.store
+        try:
+            found = P.working_while_flat(self.coordinator, self.broker)
+        except BrokerError:
+            return  # unreadable: nothing concluded (the core's report says so)
+        refs = {ref for ref, _ in found}
+        for ref, text in found:
+            if ex.raise_exception(now, WORKING_WHILE_FLAT, text, order_ref=ref):
+                ex.log(now, P.WORKING_WHILE_FLAT, order_ref=ref, detail=text)
+        for e in ex.exceptions(open_only=True):
+            if e.kind == P.WORKING_WHILE_FLAT and e.order_ref not in refs:
+                ex.resolve_exceptions(now, P.WORKING_WHILE_FLAT, order_ref=e.order_ref)
+                ex.log(now, f"{P.WORKING_WHILE_FLAT}_RESOLVED", order_ref=e.order_ref)
+        self._paper_block_openings()
+        if found:
+            report.reconciliation_clean = False
+            report.unexplained.append(P.WORKING_WHILE_FLAT)
+        # an unwritten record left by an earlier process matters no more once nothing works
+        if self.store.get(PAPER_RECORD_KEY) and self.broker.record_unwritten is None:
+            try:
+                left = self.broker.experiment_orders()
+            except BrokerError:
+                return
+            if not left:
+                self.store.put(PAPER_RECORD_KEY, None, now)
+                self.store.event(now, "PAPER_SENT_RECORD_NO_LONGER_NEEDED",
+                                 rule="no order of the experiment works at the broker")
 
     def _probe_broker(self, now: datetime) -> bool:
         try:
@@ -920,8 +1105,11 @@ class RuntimeService:
             lag = getattr(self.config.source, "lag_seconds", 0.0)
             decision_now = post.available_at + timedelta(seconds=lag)
             self._publish_mock_quotes(decision_now)
-        if self.shadow:
+        if self.shadow or self.paper:
             self.broker.set_reference_time(decision_now)
+        if self.paper:  # the opening's send deadline counts the signal's age from this
+            self.broker.set_decision(post.published_at)
+        if self.shadow:
             self.broker.take_quote_log()  # reads before this post are not its decision
         interpreted = self.interpreter.interpret(post)
         interpreted_at = self.clock()
@@ -1567,6 +1755,8 @@ class RuntimeService:
             self._failure("broker", BrokerError(detail), now)
         report.reconciliation_clean = rec.clean
         report.unexplained = [d.kind.value for d in rec.blocking]
+        if self.paper and not unreadable:
+            self._paper_reconcile(now, report)
         keep_recon: set[str] = set()
         # An explained safety discrepancy already alerts through its exception (below).
         for d in rec.unexplained:
@@ -1676,6 +1866,11 @@ class RuntimeService:
             keep.add("BROKER:IDENTITY")
             self.alerter.raise_(
                 "BROKER:IDENTITY", N.BROKER_IDENTITY_MISMATCH, "Broker identity lockout",
+                f"{session.get('reason')}: nothing is placed or amended any more; the paper "
+                "binding still reads and cancels to secure the exits (a sold exit's sibling, an "
+                "entry past its deadline). No operator tool runs in paper mode, so the lockout "
+                "cannot be cleared: put the account right in TWS, stop the service and end the "
+                "session (docs/RUNTIME.md, paper mode)" if self.paper else
                 f"{session.get('reason')}: the service no longer touches the broker and the halt "
                 "is engaged; clear the lockout once the expected account is connected", now,
             )
@@ -1729,6 +1924,29 @@ class RuntimeService:
                     "inside the expected activity window", now,
                 )
         self.alerter.sweep("SOURCE:", keep, now)
+        # 8. Paper mode's HALT (an exit sold and its sibling not confirmed cancelled): names the
+        #    order and says to cancel it in TWS at once; open until the owner clears the marker.
+        if self.paper:
+            keep = set()
+            text = self.broker.halted()
+            if text is not None:
+                keep.add("PAPER:HALT")
+                self.alerter.raise_("PAPER:HALT", N.PAPER_HALT,
+                                    "PAPER SESSION HALTED: act in TWS at once", text, now)
+                retry = self.broker.halt_retry()  # the narrow retry's end, kept while halted
+                if retry is not None and retry["outcome"]:
+                    keep.add("PAPER:HALT_RETRY")
+                    self.alerter.raise_("PAPER:HALT_RETRY", *_retry_alert(retry), now)
+            unwritten = self.store.get(PAPER_RECORD_KEY)
+            if unwritten:
+                keep.add("PAPER:RECORD")
+                self.alerter.raise_(
+                    "PAPER:RECORD", N.PAPER_SENT_RECORD_NOT_WRITTEN,
+                    "PAPER: the record of what was sent is not written",
+                    f"{unwritten['detail']}. After a restart the exits it lacks are reported "
+                    "unprotected and their sibling is not secured by the product: do not restart "
+                    "while a share is held, and watch the exits in TWS", now)
+            self.alerter.sweep("PAPER:", keep, now)
 
     def _heartbeat(self, report: CycleReport) -> None:
         now = self.clock()
@@ -1821,6 +2039,22 @@ class RuntimeService:
         h.next_attempt_at = None
         h.last_success_at = now.isoformat()
         self.alerter.sweep(f"FAILURE:{component}", set(), now)
+
+
+def _retry_alert(retry: dict) -> tuple[str, str, str]:
+    """(kind, title, text) of the alert that says how the narrow retry while halted ended."""
+    what = f"order {retry['order_id']} ({retry['order_ref']})"
+    read = retry.get("as_read")
+    if retry["outcome"] == "FILLED":
+        return (N.PAPER_HALT_SIBLING_FILLED,
+                "PAPER HALT: the named sibling FILLED: the account may be SHORT",
+                (f"{what}, the sibling the HALT named, FILLED (as read: {read}). The account may "
+                 "be short: check the position in TWS at once and buy any short back by hand; the "
+                 "runtime buys nothing. The retry has stopped; the HALT stays"))
+    return (N.PAPER_HALT_SIBLING_CANCELLED, "PAPER HALT: the named sibling is now Cancelled",
+            (f"{what}, the sibling the HALT named, is gone from the open orders and Cancelled in "
+             f"the completed orders (as read: {read}). The retry has stopped. The HALT stays: "
+             "check the account in TWS, stop the service, then remove the HALT marker"))
 
 
 def exit_report_detail(p, record: dict | None, reach: tuple[str, object], asset: str | None = None) -> str:

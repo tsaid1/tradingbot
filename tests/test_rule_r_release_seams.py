@@ -683,7 +683,10 @@ def test_seam6_no_text_offers_the_release_for_case_d_while_shares_are_held(tmp_p
 
 # Kinds main opens that the catalog has never classed; they fail closed (EVIDENCE: no operator
 # action). Neither rule R nor the releases open them; listed so that a new one cannot hide.
-MAIN_UNCLASSED = {"ENTRY_ANCHOR_PAPER_ONLY", "EXIT_FILLS_NOT_APPLIED", "EXIT_OUTCOME_UNKNOWN"}
+MAIN_UNCLASSED = {"ENTRY_ANCHOR_PAPER_ONLY", "EXIT_FILLS_NOT_APPLIED", "EXIT_OUTCOME_UNKNOWN",
+                  # paper mode's reconciliation rule (runtime-to-paper): no operator tool runs
+                  # in paper mode; the exception names the order to cancel in TWS
+                  "PAPER_WORKING_ORDER_WHILE_FLAT"}
 
 
 def _opened_kinds() -> set[str]:
