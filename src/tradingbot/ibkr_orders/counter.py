@@ -72,7 +72,8 @@ class CapReached(CounterError):
 # Caps fields added after paper-test-1 and paper-test-2 were defined, with their defaults. A field
 # at its default is left out of the digest, so the digest (and the journal header) of an
 # experiment that does not use it is exactly what it was before the field existed.
-_LATER_CAPS_FIELDS = {"index_condition": None, "oca_type": 0, "market_quote_max_age_seconds": 0}
+_LATER_CAPS_FIELDS = {"index_condition": None, "oca_type": 0, "market_quote_max_age_seconds": 0,
+                      "daily": False, "latest_buy_new_york": None}
 
 
 def caps_digest(caps: ExperimentCaps) -> str:
@@ -128,18 +129,27 @@ def _write_head(head: Path, seq: int, digest: str) -> None:
     _fsync_dir(head.parent)
 
 
-def init_journal(state_dir: Path, caps: ExperimentCaps, masked_account: str) -> Path:
+def init_journal(state_dir: Path, caps: ExperimentCaps, masked_account: str, *,
+                 plan: dict | None = None) -> Path:
     """Create the experiment's journal ONCE (header line + head anchor). Offline: no socket.
-    Refuses if a journal (or its head) already exists."""
+    Refuses if a journal (or its head) already exists. ``plan`` (one day's session of a daily
+    session type only, ``tlt_plan.plan_header``): written into the sealed header, so the
+    session's date and probes are fixed before anything connects and cannot change afterwards
+    (an edited header breaks the chain); None: the header is exactly as before."""
     path, head = journal_paths(state_dir, caps.name)
+    if plan is not None and (not isinstance(plan, dict) or not plan):
+        raise CounterError("a session plan is a non-empty mapping")
     path.parent.mkdir(mode=0o700, exist_ok=True)
     _check_dir(path.parent)
     if head.exists() or os.path.lexists(head):
         raise JournalExists(f"{head} already exists; a journal is created once per experiment")
-    header = _seal({"seq": 0, "type": "header", "version": JOURNAL_VERSION,
-                    "experiment": caps.name, "account_masked": masked_account,
-                    "created_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
-                    "caps_digest": caps_digest(caps), "prev": GENESIS})
+    header = {"seq": 0, "type": "header", "version": JOURNAL_VERSION,
+              "experiment": caps.name, "account_masked": masked_account,
+              "created_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
+              "caps_digest": caps_digest(caps), "prev": GENESIS}
+    if plan is not None:
+        header["plan"] = plan
+    header = _seal(header)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                      0o600)
@@ -272,6 +282,14 @@ class SubmissionCounter:
     def max_order_id(self) -> int:
         """Highest order id ever recorded (new ids are always above it: never reused)."""
         return self._max_order_id
+
+    @property
+    def plan(self) -> dict | None:
+        """The session plan sealed into the verified header (a daily session), else None."""
+        if self._fd is None or self.header is None:
+            return None
+        plan = self.header.get("plan")
+        return dict(plan) if isinstance(plan, dict) else None
 
     @property
     def entries(self) -> tuple[dict, ...]:

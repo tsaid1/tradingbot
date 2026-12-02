@@ -17,6 +17,8 @@ owner's explicit, separate authorization of one bounded experiment and an indepe
 | `experiment.py` | **yes** | the staged experiments and their stage plans (`scripts/ibkr_paper_experiment.py`) |
 | `index_orders.py` | **yes** | paper-test-3: the SDK order with its price condition and group (`sdk_order`, `place_request`); the echo read back (`read_echo`) |
 | `paper_test_3.py` | **yes** | paper-test-3's stages and its abort (plan in `experiment.py`) |
+| `tlt_plan.py` | no | the repeatable TLT session: its fixed probe menu, its limits, the plan rules |
+| `tlt_session.py` | **yes** | the repeatable TLT session: its two checks, its probes, its abort, its evidence |
 
 The read-only `IbkrSession` is unchanged and still cannot send an order message. The order code
 lives in this separate package; the read-only package's AST test still forbids order names there.
@@ -1018,6 +1020,250 @@ cancelled; how fast a price condition fires after the print that meets it and wh
 whether TWS cancels the sibling itself and reports it by an orderStatus; whether a precaution
 dialog stops a market order on paper; whether an amendment of a condition's level is answered
 with an open-order echo before the order is released.
+
+## The repeatable TLT session (`paper-tlt-session`): defined in code, NOT authorized
+
+The owner's decisions behind it: DECIDED 71, 72, 73 and 75.
+
+**Nothing here may run.** `paper-tlt-session` is a session TYPE: the three experiments above run
+once each and never again; this one can run again on another day, under fixed limits, with ONE
+approval by the owner per session. Running a session needs the owner's merge of this code after
+an independent review, then his approval of that named session: its date, its pinned commit, its
+probes in order. The lead reports after every probe; the owner stops the session at any probe
+boundary with one word (the next command is then simply not run).
+
+### What the owner accepts at merge
+
+1. **A repeatable session type.** The private config can only name it
+   (`orders = "paper-tlt-session"`). Each New York trading day it runs as its own experiment, named
+   `paper-tlt-session-<YYYYMMDD>` (`caps.daily_caps`), with its own journal, its own evidence folder
+   and its own order-reference prefix. The order session dates ITSELF by its own clock: no
+   argument, no config key and no file can point it at another day's journal, so yesterday's
+   journal never counts against today and can never be reused. A second session on the same date
+   is refused (its journal exists).
+2. **The owner's limits (Part B2) as code constants**, with one guard rule added for this type
+   only: no BUY (an entry or an amendment of one) at or after 15:00 New York
+   (`BUY_AFTER_LATEST_TIME`). The experiments above have no such rule and decide as before.
+3. **P9, added by the lead** (below). With it the menu's worst cases add up to 13, one more than
+   a session's 12: a session cannot carry every probe; the plan rules refuse a plan above 12.
+4. **P4 is named last** (it reads "at the end"), and its second read, an hour later, is a second
+   command naming P4 again.
+5. **The precaution box is read, never assumed.** P2 runs only when TWS's own configuration answer
+   reads "Bypass Order Precautions for API orders" unchecked; every other order probe refuses,
+   sending nothing, while it reads unchecked (when TWS does not send the field it is recorded
+   absent and the probe goes on, as on 1 December, when it was never read).
+6. **P7's exit**: the stop moved to one tick under the bid so that it fires; without a fire, ONE
+   limit close at the bid; unfilled, the close cancelled and the stop placed again at its first
+   level, then a halt (the owner closes by hand). Its entry is at the ask plus the owner's optional
+   `stage3_entry_allowance_ticks` (0 when absent), as for the earlier lifecycle stages.
+
+### The limits (`caps.PAPER_TLT_SESSION`, `tlt_plan.py`)
+
+| Limit | Value |
+|---|---|
+| Instrument | TLT only; STK; USD; the conId the session resolves |
+| Direction, size | long only; one share per order and one net, counting working buys |
+| Order value | 150 USD per order |
+| Order types, time in force | LMT and STP only (a BUY always a limit; a market order refused); DAY; regular hours |
+| Submissions | at most 12 per session; every PLACE_ORDER counts, amendments included; a cancel never counts |
+| Per probe | at most its own worst case (the runner refuses more, sending nothing: `ProbeBudgetExceeded`, a halt) |
+| A share held | at most 5 minutes, always with a working stop except the seconds of a close (P7, below) |
+| Sessions | at most one per New York trading day, each with its own journal and evidence named by its date |
+| Time | no probe STARTS at or after 15:00 New York; a probe starts only if its longest run ends by 15:45; an order probe also needs 60 minutes of today's liquid hours left (plus its longest run); no BUY at or after 15:00 (the guard) |
+| Halt | the first unknown outcome, missing acknowledgement, unconfirmed cancel, unexpected fill or position disagreement ENDS THE SESSION: nothing is re-sent, nothing is cancelled beyond the probe's own rule, the message tells the owner what to do in TWS first; no further step runs that day |
+| Ending | every ending that is not a halt must READ flat with nothing of this client working, else it is turned into a halt (`<PROBE>_NOT_FLAT_AT_END`) |
+
+### A session, step by step
+
+Every command runs ONE step, writes one evidence file in
+`<state_dir>/ibkr_paper_orders/paper-tlt-session-<YYYYMMDD>.evidence/` and stops. While it runs, a
+marker `<step>.running` sits beside it and is removed only once the evidence is written: a step
+that ends without its evidence (a killed process) leaves the marker, and the session is then
+ENDED.
+
+1. **The plan, sealed (offline):** `python scripts/ibkr_paper_init_journal.py --session-date
+   <YYYY-MM-DD> --probes P1,P3,P5,P4`. It creates that day's journal ONCE with the plan in its
+   sealed header (the date, the probes in order, the worst case); an edited header breaks the
+   journal's chain. Today's date or a later one; the probes from the menu, in order, each at most
+   once, P8 right after P7, P4 last, the worst case within 12.
+2. **The build record, the evening before or the morning, before the open:** as for paper-test-3
+   (`scripts/ibkr_paper_build_record.py record`), with the record written to
+   `<state_dir>/ibkr_paper_orders/paper-tlt-session-<YYYYMMDD>.evidence/build-<commit>.json`.
+   Every probe command (P1 to P9, and P4's second read) is REFUSED by the experiment script before
+   connecting unless the build it runs from passes the check against that record (the same check,
+   the same date rule, the same clean-checkout rule as paper-test-3's order stages).
+3. **`session-refusal`** with Read-Only API ON: order mode must refuse; no order frame.
+   Repeatable until it passes.
+4. **`session-lookups`** with Read-Only API OFF, reads only: the four lookups complete; the
+   position read and the session's own fills both zero; no working order of ANY client; a LIVE
+   quote with each side at most 3 s old. It records the precaution box and the API log setting as
+   TWS reports them. Repeatable until it passes.
+5. **The probes, in the plan's order**, one command each, the same plan on every command:
+   `python scripts/ibkr_paper_experiment.py P1 --session-date <YYYY-MM-DD> --probes P1,P3,P5,P4`.
+   A probe not named is refused; a probe named but not next is refused; a probe that has run is
+   refused. A probe that ended with nothing sent (no usable quote, the guard refused, too late,
+   the box read unchecked, the owner did not confirm) may run again and stays the next one. A
+   restart between probes is the normal case: each probe is a new process and a new session over
+   the same journal.
+6. **The end:** Read-Only API back ON; the owner confirms in TWS that the account is flat.
+
+`python scripts/ibkr_paper_experiment.py abort` (no plan needed) acts on today's session: it
+re-reads first; when the position read and the session's own fills agree on flat it cancels every
+working order of this client by its own id; otherwise it never cancels a protective stop or the
+parent of one, only the other orders, and ends in a halt; a failed read of the open orders is a
+halt that cancels nothing.
+
+Every evidence file ends with the table of the plan's probes (`probe_table`): SHOWN, NOT SHOWN or
+FAILED, each with the fields that prove it (P4 after both its reads; P9 with its two lines). Every
+probe's evidence holds each frame sent with its time (`frames`), each acknowledgement with its
+delay and whether by callback (`callback_ack`), the configuration as read (`config_reads`), the
+fill prices of every execution, and the final position, open orders, executions and completed
+orders by lookup (`lookups_after`).
+
+### The probes (a fixed menu: `tlt_plan.PROBES`)
+
+| Probe | What is sent | Passes only if | Worst case | What it cannot show |
+|---|---|---|---|---|
+| P1 | an unfillable bracket: a BUY limit a tenth under the bid, its stop one dollar under that | both acknowledged by callback; the parent cancelled and confirmed; THEN 5 s with nothing sent and nothing read; what TWS did to the child recorded (`child_on_parent_cancel`: every callback in the 5 s, the read after them, who cancelled it); a child still working cancelled only then; all confirmed by a read; nothing executed; flat | 2 | what TWS does to a child of a FILLED parent |
+| P2 | (the owner unchecks the box first) one unfillable BUY | the box READ unchecked from TWS's configuration answer; acknowledged by callback within the wait; cancelled and confirmed; nothing executed; flat. A missing acknowledgement is a halt, and its verdict FAILED | 1 | whether a dialog appeared in TWS (only what reached the API) |
+| P3 | one unfillable BUY | acknowledged; the session disconnects; a NEW session with the same client id finds it by its reference in the broker's open orders, as this client's, and cancels it by the id found there; confirmed by a read; nothing executed; flat | 1 | a disconnect TWS itself causes; a reconnect after TWS restarts |
+| P4 | nothing (reads only) | at the end of the session and again at least an hour later: every order of the session's journal in the day's completed orders, with its reference; every execution an earlier probe recorded in the executions, with its reference; nothing lost between the two reads | 0 | the next day's views |
+| P5 | three unfillable BUYs, one after the other | each read back (the broker's open orders) at once and one second after its send, each read's delay and whether the broker's own answer listed it recorded; each cancelled and confirmed before the next | 3 | the lag under load or in a fast market |
+| P6 | nothing (the owner places and cancels one unfillable BUY by hand) | the bot sees it in the open orders as another client's; its own cancel path refuses it, sending nothing; after the owner's cancel it is gone; the completed orders read with and without "API only" recorded | 0 | executions of an order by hand (it is unfillable by design); what TWS would answer to a cancel of it (never sent) |
+| P7 | the bracket at the ask, the stop moved once; without a fire: one closing limit, then the stop placed again | the stop FIRED (before or after the move) and its fill was reported with its price; position read zero equal to the own fills; nothing of this client working; the completed rows show the entry and the stop Filled; the count exactly as sent | 5 | a stop in a fast market; a partial fill |
+| P8 | nothing (inside P7's hold) | six position reads, one every 5 s of the hold, each answered, each one share agreeing with the own fills, each issued within a second of its schedule; the real-clock times and latencies recorded | 0 | timing while orders are being sent |
+| P9 | one unfillable BUY | it is cancelled and confirmed Cancelled; then a cancel for the same ENDED order id, a cancel for one UNUSED order id of this client (the control), and after a reconnect the ended order's cancel once more; for each the broker's exact answer as the session receives it (the error code and its text, or none within the wait) and the three reads after it (open orders, completed orders, executions), twice; position zero, nothing working, exactly the one order submitted | 1 | an exit order that ended by a fill; a cancel answered after the wait |
+
+**P1's wait.** During the 5 s the child is a SELL stop with no share behind it. It could only fire
+on a fall of more than a tenth within those seconds, which the market-wide halts make practically
+impossible; implausible is not impossible, and the read after the wait is what decides: a child
+that filled is an unexpected fill, a halt saying the account may be short one share.
+
+**P2 needs the owner's hand.** Before P2 connects the runner prints exactly what to do (Global
+Configuration, API, Precautions: uncheck "Bypass Order Precautions for API Orders", Apply) and
+waits at the terminal for the word `UNCHECKED`; anything else ends P2 with nothing connected. Then
+the session's own configuration read must show the box unchecked (a second, different
+configuration answer inside one session poisons it, so the box is read at connect). After P2 the
+owner checks the box again; the next order probe reads it.
+
+**P6 needs the owner's hand.** The runner prints the order to place by hand (one share, a limit a
+tenth under the bid, DAY) and waits for `PLACED`, reads, then asks him to cancel it by hand and
+waits for `CANCELLED`, and reads again. The bot only reads. An order by hand still working at the
+end is a halt (cancel it in TWS at once).
+
+**P9, in plain words.** The execution core must decide whether "not found" after a cancel proves
+that an exit order ended. It cannot tell a stale read of an ended order from a hidden live order
+unless the broker's answers differ. P9 records what the broker answers to a cancel of an order
+that ended, beside what it answers to a cancel of an order id that never existed, and whether any
+read lists the ended order as working again. Its table carries two lines: "a cancel of an ended
+order is answered differently from a cancel of an unknown order: YES, NO or NOT SHOWN", and "an
+ended order was listed as working again by a read: YES (which read, when) or NO in N reads".
+From the SDK source (`client.cancelOrderProtoBuf`, `decoder.processErrorMsgProtoBuf`): the SDK
+sends the cancel and returns; it has no callback of its own that acknowledges a cancel. Its only
+local answers are the error callback for that order id with code 504 (not connected) or 515 (the
+send failed). Whatever TWS answers arrives as the error callback for that id (code, text) or as
+order-status and open-order messages: those are what P9 records. Its cancels pass no guard (they
+place nothing), write no journal line and leave the count unchanged; like every cancel each needs
+a one-shot permit at the wire (`PaperOrderSession.cancel_ended`, which refuses, sending nothing,
+an order of this client that is working or not known to have ended).
+
+### P7 step by step, and the share's five minutes
+
+1. A LIVE quote (each side at most 3 s old); the entry, a BUY limit at the ask, with its stop
+   one dollar under it, as one bracket. Not acknowledged by callback: the entry and its stop
+   cancelled and confirmed. Not filled within the fill wait: the same, and the probe is NOT SHOWN.
+2. Within 15 s of the fill: the stop reported working by an order status naming this client,
+   listed working in the broker's own open-orders answer at its price, linked to the entry; the
+   position read one share equal to the own fills. A disagreement is a halt; anything else
+   missing goes to the close below.
+3. The hold, 30 s, looking at the stop's fill every 0.05 s; with P8 named, a position read every
+   5 s. Then step 2's check again.
+4. The move: a fresh quote, then ONE amendment of the stop to one tick under the bid. Rejected or
+   refused: the close below. No acknowledgement: the fire window still runs; no fill in it is a
+   halt (`P7_MOVE_OUTCOME_UNKNOWN`), nothing re-sent.
+5. The fire: within 20 s of the amendment's frame the stop's fill. Then, reads only (retried up to
+   15 s): flat, reconciled, the executions with their prices: `P7_PASSED`. A stop that fires
+   earlier (in the hold, or while the close is being prepared) is the same pass.
+6. No fire: the close, never a pass. A usable quote read FIRST while the stop still works (none:
+   a halt with the stop left working); the stop cancelled and confirmed by a read; ONE limit
+   close at that bid, working 10 s. Filled: flat, `P7_STOP_DID_NOT_FIRE`, NOT SHOWN, the session
+   goes on. Unfilled: the close cancelled and confirmed, the stop placed again (a new order, no
+   parent) at its FIRST level (never at the moved level, which may sit above the market after a
+   fall and would sell at once), confirmed working, then a halt: the share is held with it and the
+   owner closes it by hand.
+
+Never two SELL orders at once: the stop is confirmed cancelled before the close is sent, and the
+close confirmed cancelled before the stop is placed again; the guard refuses a close beside a
+working stop. Every way out of P7 by an exception or an interruption goes through
+`_P7.secure` first (a SELL of this probe that filled while another SELL of it works: that other
+one cancelled and confirmed by a read, else a halt naming it, "CANCEL ORDER n IN THE TWS WINDOW
+AT ONCE") and then a halt whose message is built from fresh reads. An interruption (Ctrl-C) prints
+that message at once and writes the evidence before the script stops; when even the reads fail
+(a second interruption), the message names, from memory, every order the probe sent with its last
+known status and, when one SELL has reported a fill, the other SELL to cancel in TWS at once.
+
+The five minutes: from the fill, every wait at its bound, P7's own steps take at most about three
+minutes (`tlt_session._p7_worst_hold_seconds`, asserted under the limit in a test), and before the
+move the runner checks that the move, the fire window and the whole fallback still fit within
+five minutes, else it closes at once (`P7_HOLD_LIMIT`). Only a halt that leaves the share held (no
+quote for the close, the close not filled, the stop not restored) hands the five minutes to the
+owner.
+
+### Halts, endings and what the owner does
+
+Every message is `<RESULT>: <cause>. Now: <state as read>. <what to do>`. A halt's "what to do"
+is the TWS-first procedure below; an ending that reads flat says "Nothing to do in TWS; confirm
+there that the position is zero and no order of this session is working".
+
+| Result | Kind |
+|---|---|
+| `SESSION_REFUSAL_FAILED`, `SESSION_LOOKUPS_NOT_FLAT`, `SESSION_LOOKUPS_QUOTE_NOT_USABLE`, `SESSION_LOOKUPS_FAILED`, `SESSION_REFUSAL_INTERRUPTED`, `SESSION_LOOKUPS_INTERRUPTED` | a session check not passed; nothing sent; it may run again (settle the account in TWS first if it is not flat) |
+| `<P>_NO_USABLE_QUOTE`, `<P>_REFUSED` (nothing sent), `<P>_TOO_LATE`, `<P>_PRECAUTIONS_UNCHECKED`, `P2_OWNER_DID_NOT_CONFIRM`, `P2_PRECAUTIONS_NOT_UNCHECKED_AS_READ`, `P6_NOT_PLACED`, `<P>_INTERRUPTED` before any order frame or journal line | nothing sent; the probe may run again |
+| `<P>_ACK_UNKNOWN`, `<P>_PARTIAL_BRACKET_PARENT_CANCEL_REQUESTED`, `<P>_UNEXPECTED_FILL`, `<P>_CANCEL_NOT_CONFIRMED_BY_READ`, `P1_PARENT_NOT_CONFIRMED_CANCELLED`, `P7_ENTRY_NOT_CONFIRMED_CANCELLED`, `P3_ORDER_NOT_FOUND_AFTER_RECONNECT`, `P3_NOT_OWN_AFTER_RECONNECT` (names the order to cancel), `P4_NOT_FLAT`, `P6_NOT_FLAT`, `P6_MANUAL_ORDER_STILL_WORKING`, `P7_POSITION_DISAGREEMENT`, `P7_MOVE_OUTCOME_UNKNOWN`, `P7_CLOSE_NO_QUOTE`, `P7_STOP_CANCEL_NOT_CONFIRMED`, `P7_CLOSE_OUTCOME_UNKNOWN`, `P7_CLOSE_REFUSED`, `P7_CLOSE_REJECTED`, `P7_CLOSE_NOT_FILLED`, `P7_PROTECTION_NOT_RESTORED`, `P7_SELL_NOT_CONFIRMED_CANCELLED`, `<P>_INTERRUPTED` after an order frame, `<P>_NOT_FLAT_AT_END`, `ABORT_STOP_LEFT_WORKING`, `ABORT_NOT_FLAT_NO_STOP`, `ABORT_SHORT_POSITION`, `ABORT_ORDERS_NOT_READ`, `ABORT_INTERRUPTED` after a cancel frame | halt: the session is ENDED |
+| `<P>_ACK_NOT_BY_CALLBACK`, `<P>_REJECTED`, `<P>_FAILED`, `P3_NOT_WORKING_AFTER_RECONNECT`, `P4_FIRST_READ_INCOMPLETE`, `P4_SECOND_READ_INCOMPLETE`, `P6_NOT_SEEN`, `P7_ENTRY_NOT_FILLED`, `P7_PROTECTION_UNCONFIRMED`, `P7_PROTECTION_LOST`, `P7_HOLD_LIMIT`, `P7_MOVE_NO_QUOTE`, `P7_MOVE_REJECTED`, `P7_MOVE_REFUSED`, `P7_STOP_DID_NOT_FIRE`, `P7_NOT_CLEAN`, `P9_RECORD_INCOMPLETE` | ending: read flat with nothing working (else a halt); the probe is done (FAILED or NOT SHOWN) and the session may go on |
+
+**The TWS-first procedure** (every halt; the independent review's B4: no step adds delay before
+a cancel that matters):
+
+> This script sends nothing more. In the TWS window, FIRST: (1) if a SELL of this session (its
+> stop or a closing limit) shows Filled while another SELL of this session still shows working,
+> cancel that other one at once: it would sell a share that is no longer held. (2) While a closing
+> limit of this session shows working or PendingCancel, do not sell by hand; wait until it shows
+> Cancelled or Filled. (3) Look at the position there. If it shows 0: cancel at once every order
+> of this session still working there, and do not sell. Only if it shows 1: sell 1 there with a
+> limit at the bid (lower it a tick at a time until it fills); the moment your sale shows Filled,
+> cancel this session's stop in the TWS window at once (it would sell a share you no longer
+> hold); if the stop shows Filled while your sale still rests, cancel your sale at once. If it
+> shows -1 (for any reason): cancel every working order of this session there, then buy 1 with a
+> limit at the ask (raise it a tick at a time until it fills). (4) Only afterwards, to check, run
+> abort: it re-reads and never cancels a stop while a share is held. The session is ENDED: no
+> further probe runs today.
+
+A halt that names an order adds "CANCEL ORDER n IN THE TWS WINDOW AT ONCE" to its cause. Unlike
+the procedure printed for `paper-test-1` and `paper-test-2`, abort never comes before the stop's
+cancel after a sale by hand.
+
+### What a session does NOT show
+
+A lost acknowledgement provoked on purpose (it cannot be provoked safely) and a broker-side expiry
+(deferred by the owner, DECIDED 61): neither is a probe. Also not shown: anything outside regular
+hours or overnight; a partial fill; a stop in a fast market; behaviour after TWS restarts; the
+product's own path (the runtime, the mapping and the gateway are not used: the probes are scripted
+at the order adapter, as the experiments' stages are); executions of an order placed by hand
+(P6's is unfillable); what TWS shows on its own screen (only what reaches the API).
+
+### Not known until a session (the questions a session answers)
+
+What TWS itself does to a bracket's child when its parent is cancelled, and when (P1); whether an
+acknowledgement arrives with the precaution box unchecked, and whether TWS's configuration answer
+carries the box at all (P2, every probe's `config_reads`); whether an order keeps this client's
+id across a reconnect and whether TWS keeps it working (P3); how long the day's completed orders
+and executions keep the session's rows (P4); how soon an open-orders read lists a new order (P5);
+whether another client's order appears in the bot's reads, and whether "API only" hides it from
+the completed orders (P6); whether a stop one tick under the bid fires within the window, how its
+fill is reported and how soon the position read follows (P7, P8); what the broker answers to a
+cancel of an order that ended, beside a cancel of an id that never existed, and whether an ended
+order is ever listed as working again (P9).
 
 ## Emergency stop
 
