@@ -19,6 +19,12 @@ stage                           what it does                                   s
 ``abort``                       cancels this client's working orders by id             0
 =============================== ============================================== ===========
 
+Stage 4 also records four observations (DECIDED 78 and 79; no submission, each with its own line
+in the capability table): C10a ONE cancel of the filled entry once its protection is confirmed
+twice (``_Lifecycle.parent_cancel``), C10b its existing entry-timeout path instrumented
+(``_Lifecycle.abandon``), C11 the send deadline's slack (``observations.deadline_slack``, a
+measurement), and C9 a read-only reconnect after a flat ending (``_reconnect_evidence``).
+
 THE MAIN HAZARD: once one exit has sold the share, the other exit is a market SELL that would open
 a short if it ever fired. The two exits are one one-cancels-all group; the moment either reports
 any fill, ``_secure_sibling`` confirms the other cancelled (by the broker within
@@ -39,6 +45,7 @@ from tradingbot.execution.broker import OrderStatus
 from tradingbot.ibkr.errors import IbkrError, ReadOnlyViolation
 from tradingbot.ibkr.redact import redact_accounts
 from tradingbot.ibkr_orders import experiment as X
+from tradingbot.ibkr_orders import observations as O
 from tradingbot.ibkr_orders.conditions import (
     ABOVE,
     BELOW,
@@ -106,7 +113,7 @@ ENDINGS = frozenset({
     "STAGE4_CLOSE_NO_QUOTE", "STAGE4_EXIT_CANCEL_NOT_CONFIRMED",
     "STAGE4_PROTECTION_CANCEL_NOT_CONFIRMED", "STAGE4_CLOSE_REFUSED",
     "STAGE4_CLOSE_OUTCOME_UNKNOWN", "STAGE4_CLOSE_NOT_FILLED", "STAGE4_PROTECTION_NOT_RESTORED",
-    "STAGE4_INTERRUPTED",
+    "STAGE4_INTERRUPTED", "STAGE4_PROTECTION_LOST_AT_PARENT_CANCEL",
     "ABORT_EXIT_LEFT_WORKING", "ABORT_NOT_FLAT_NO_EXIT", "ABORT_SHORT_POSITION",
     "ABORT_ORDERS_NOT_READ"})
 
@@ -600,6 +607,16 @@ CAPABILITIES = {
     "C6": "the condition FIRES on the index's last price, and how long that takes",
     "C7": "the broker cancels the sibling exit when one fills, and how it reports that",
     "C8": "a market sale of one share fills and is reported like a real fill",
+    # DECIDED 78 and 79: four observations stage 4 records, each with its own result code, none of
+    # which passes or fails the stage (C10a's recovery, when entered, is the stage's own ending)
+    "C9": "after a disconnect and a reconnect the same day, the completed orders list the earlier "
+          "Cancelled sibling exit, and the orders' echoes and the executions come back whole",
+    "C10a": "what TWS answers to ONE cancel of the filled entry, and what it does to its two "
+            "exits",
+    "C10b": "the entry's cancel while its fill is unknown: the order of the fill and cancel "
+            "callbacks (OBSERVED, or NOT_OBSERVED_IN_PAPER)",
+    "C11": "the actual send deadline and the transmitting frame on one clock: the signed slack "
+           "in ms (a measurement)",
     # its own line, never a failure: a question the session answers
     "FLAGS": "the condition flags sent explicitly false (conditionsCancelOrder, "
              "conditionsIgnoreRth) are present in the broker's own open-order message",
@@ -640,9 +657,10 @@ def _flags_line(ev: dict) -> tuple[str, dict]:
 
 
 def _capabilities(ev: dict, shown: dict[str, tuple[str, dict]]) -> None:
-    """The C1..C8 table at the end of the evidence: SHOWN, NOT SHOWN or FAILED, with the fields
-    that prove it; a capability this stage does not address is NOT SHOWN (not this stage). And
-    the FLAGS line (``_flags_line``), never a failure."""
+    """The C1..C11 table at the end of the evidence: for C1..C8 SHOWN, NOT SHOWN or FAILED, with
+    the fields that prove it; for C9..C11 (stage 4's recorded observations) each one's own result
+    code; a capability this stage does not address is NOT SHOWN (not this stage). And the FLAGS
+    line (``_flags_line``), never a failure."""
     shown = {"FLAGS": _flags_line(ev), **shown}
     ev["capabilities"] = {
         k: {"capability": text, "verdict": shown[k][0], "proof": shown[k][1]} if k in shown
@@ -736,14 +754,30 @@ def _start(cfg, ev: dict, kind: str, extra_seconds: float = 0):
 
 def _reads_before_orders(s, ev: dict) -> tuple[object | None, Decimal | None, object]:
     """The SPX index resolved (exactly one) and held as a stream; a LIVE SPY quote and a LIVE
-    SPX last read now (reads only). Returns (SPY quote or None, SPX last or None, the stream)."""
-    idx = s.resolve_index()
+    SPX last read now (reads only). Returns (SPY quote or None, SPX last or None, the stream).
+    Each read's start and end on this machine's UTC wall clock, in the order they ran
+    (``decision_reads``: evidence only, for stage 4's C11)."""
+    timed = ev["decision_reads"] = []
+
+    def read(name: str, fn):
+        started = datetime.now(UTC)
+        try:
+            return fn()
+        finally:
+            ended = datetime.now(UTC)
+            timed.append({"read": name, "started_at": started.isoformat(timespec="microseconds"),
+                          "ended_at": ended.isoformat(timespec="microseconds"),
+                          "took_ms": round((ended - started).total_seconds() * 1000, 3)})
+
+    idx = read("SPX contract lookup", s.resolve_index)
     ev["index_contract"] = {"con_id": idx.con_id, "min_tick": str(idx.min_tick),
                             "exchange": idx.exchange}
-    stream = s.open_quote_stream(idx, market_data_type=1)
-    q, reads = _spy_quote(s)
+    stream = read("SPX quote stream opened", lambda: s.open_quote_stream(idx, market_data_type=1))
+    q, reads = read("SPY quote", lambda: _spy_quote(s))
     ev["quote_reads"] = reads
-    last, ev["index_quote"] = _index_read(stream)
+    timed[-1]["attempts"] = len(reads)
+    last, ev["index_quote"] = read("SPX last", lambda: _index_read(stream))
+    timed[-1]["polls"] = ev["index_quote"].get("reads")
     return q, last, stream
 
 
@@ -1065,6 +1099,7 @@ class _Lifecycle:
         self.verdicts: dict[str, tuple[str, dict]] = {}
         self.secured: set[int] = set()  # exits whose fill was handled, sibling confirmed cancelled
         self.handled: BaseException | None = None  # an exception already ended with its message
+        self.parent_cancel_sent = False  # C10a: its one cancel of the filled entry, once
 
     # --- small helpers ---
     def mark(self, what: str, **detail) -> None:
@@ -1177,7 +1212,93 @@ class _Lifecycle:
         self.finish_capabilities()
 
     def finish_capabilities(self) -> None:
-        _capabilities(self.ev, self.verdicts)
+        _capabilities(self.ev, {**self.verdicts, **self.observation_lines()})
+
+    # --- the four observations' lines (DECIDED 78 and 79): recorded, never a pass or a failure ---
+    def observation_lines(self) -> dict[str, tuple[str, dict]]:
+        """C9 (set after the reconnect, ``_reconnect_evidence``), C10a, C10b and C11, each with its
+        result code, computed from what the stage recorded. A line that cannot be computed says
+        so: it never costs the ending its evidence."""
+        out: dict[str, tuple[str, dict]] = {"C9": ("NOT_RUN", {
+            "why": "a read-only step after stage 4 has ended, only when it ended flat with no "
+                   "working order (c9_reconnect)", "summary": "not run (yet)"})}
+        for key, fn in (("C10a", self._c10a_line), ("C10b", self._c10b_line),
+                        ("C11", self._c11_line)):
+            try:
+                out[key] = fn()
+            except Exception as exc:  # noqa: BLE001 - the evidence must never be lost to a record
+                out[key] = ("NOT_MEASURED", {"error": redact_accounts(
+                    f"{type(exc).__name__}: {exc}"), "summary": "not measured (an error)"})
+        return out
+
+    def _events(self) -> list[dict]:
+        with self.s._cond:
+            return [dict(e) for e in self.s.order_events]
+
+    def _c10a_line(self) -> tuple[str, dict]:
+        rec = self.ev.get("c10a_parent_cancel")
+        if rec is None:
+            return "NOT_REACHED", {"summary": "not reached", "why": (
+                "stage 4 ended before the entry's fill and both exits were confirmed working "
+                "twice: the cancel of the filled entry was not sent")}
+        if not rec.get("sent"):
+            return "NOT_SENT", {"summary": f"not sent: {rec.get('not_sent')}", "record": rec}
+        events = self._events()
+        ids = (self.entry, self.stop, self.target)
+        rec["callbacks_after_send"] = O.callbacks_after(events, ids, rec["sent_mono"])
+        if rec.get("read_after_ended_mono") is not None:
+            late = O.callbacks_after(events, ids, rec["read_after_ended_mono"])
+            rec["callbacks_after_the_read"] = late
+            rec["reply_after_the_read"] = any(c["order_id"] == self.entry and not c.get("lookup")
+                                              for c in late)
+        outcome = rec.get("outcome") or "NOT_DECIDED"
+        reply = (rec.get("reply") or {}).get("kind")
+        return outcome, {"summary": f"reply {reply}; exits {outcome}"
+                                    + ("; a reply came after the fresh read"
+                                       if rec.get("reply_after_the_read") else ""),
+                         "reply": rec.get("reply"), "changes": rec.get("changes"),
+                         "record": "c10a_parent_cancel"}
+
+    def _c10b_line(self) -> tuple[str, dict]:
+        rec = self.ev.get("c10b_entry_cancel")
+        if rec is None:
+            filled = bool(self.entry) and _filled(self.s, self.entry) > 0
+            why = ("the entry filled within its timeout: the fill-timeout path never ran"
+                   if filled else "the entry's cancel was never decided in this stage")
+            return O.NOT_OBSERVED_IN_PAPER, {"summary": "not observed in paper", "why": why}
+        rec.update(O.race_ordering(self._events(), entry=self.entry,
+                                   exits=(self.stop, self.target),
+                                   decided_mono=rec["decided_mono"]))
+        if rec["result"] == O.OBSERVED:
+            summary = f"observed: {rec['ordering']}"
+        else:
+            summary = f"not observed in paper ({rec['ordering']})"
+        return rec["result"], {"summary": summary, "ordering": rec["ordering"],
+                               "path": rec.get("path"), "then": rec.get("then"),
+                               "record": "c10b_entry_cancel"}
+
+    def _c11_line(self) -> tuple[str, dict]:
+        ev, events = self.ev, self._events()
+        mark = next((m for m in self.timeline if m["what"] == "bracket sent"), None)
+        frames = [e for e in events if e["event"] == "SENT_PLACE" and mark is not None
+                  and e["mono"] >= mark["mono"] and e.get("kind") in ("PARENT", "CHILD")][:3]
+        entry = self.entry or (frames[0]["order_id"] if frames else 0)
+        fill = next((e for e in events if entry and e["order_id"] == entry
+                     and e["event"] == "execDetails"), None) or next(
+            (e for e in events if entry and e["order_id"] == entry
+             and e["event"] == "orderStatus" and e.get("status") == "Filled"), None)
+        refused = ev.get("why_failed") if ev.get("result") == "STAGE4_ENTRY_REFUSED" else None
+        rec = ev["c11_deadline_slack"] = O.deadline_slack(
+            decision_reads=ev.get("decision_reads") or [], spy_read=(ev.get("quote_reads")
+                                                                    or [None])[-1],
+            index_read=ev.get("index_quote"), frames=frames,
+            fill_at=None if fill is None else fill["at"],
+            bracket_at=None if mark is None else mark["at"], refusal=refused)
+        slack = rec.get("slack_ms")
+        return rec["result"], {"summary": rec["result"] + ("" if slack is None
+                                                           else f" ({slack:+.3f} ms)"),
+                               "slack_ms": slack, "deadline": rec.get("deadline"),
+                               "record": "c11_deadline_slack"}
 
     # --- the steps ---
     def run(self, q, last: Decimal) -> None:
@@ -1328,6 +1449,9 @@ class _Lifecycle:
         if not ok:
             self.verdicts["C5"] = ("FAILED", {"after_fill": got, "after_hold": again})
             return self.unprotected("STAGE4_PROTECTION_LOST", again)
+        # --- C10a: ONE cancel of the filled entry, then a fresh read (no submission) ---
+        if self.parent_cancel(got, again):
+            return
         # --- the stop raised: one amendment, echoed ---
         raised = stop_level + STOP_RAISE_POINTS
         outcome, rec = self.amend(self.stop, raised, "raise")
@@ -1416,6 +1540,78 @@ class _Lifecycle:
             self.end("STAGE4_POSITION_DISAGREEMENT", what + "; nothing more was sent", halt=True)
             return
         self.fallback(result, what)
+
+    def parent_cancel(self, got: dict, before: dict) -> bool:
+        """C10a (DECIDED 78 and 79). The entry has filled and both exits were confirmed working
+        twice (``got``, ``before``); before the stop is raised: ONE cancel of the FILLED entry's
+        order id, then TWS's reply or none within the session's cancel wait (the exits looked at
+        throughout), then a FRESH read of the position and both exits (``protection``), compared
+        with the read before it (``before``). Exactly as before: recorded, and stage 4 goes on
+        (False). A share held and the protection not confirmed exactly as before: the existing
+        recovery, ``unprotected`` (the fallback close, or the halt on a disagreement), and stage 4
+        is not passed. An exit's fill: the hazard. True: the stage ended.
+
+        The frame: the session's own cancel frame (``PaperOrderSession._send_cancel``, a one-shot
+        CANCEL_ORDER permit for exactly that request; never guarded and never journaled, so never
+        a submission). ``PaperOrderSession.cancel`` is not used: it refuses an order it already
+        knows final (a filled entry) without a frame. Sent once in a run, never retried; a stage
+        that submitted never runs again, so once per journal. Not sent once an exit has reported a
+        fill: the next step's look then runs the hazard as before."""
+        s, ev = self.s, self.ev
+        rec: dict = {"order_id": self.entry, "sent": False,
+                     "read_before": "protection_after_hold"}
+        ev["c10a_parent_cancel"] = rec
+        hit = self.exit_fill()
+        if self.parent_cancel_sent or hit is not None:
+            rec["not_sent"] = ("it was sent once already" if self.parent_cancel_sent else
+                               f"exit {hit} had reported a fill: the hazard comes first")
+            return False
+        self.parent_cancel_sent = True
+        t0 = time.monotonic()
+        with s._order_lock:
+            s._require_ready()
+            with s._cond:
+                t = s._tracks[self.entry]
+                seq, n_err = t.event_seq, len(t.errors)
+                rec["entry_status_before"] = None if t.status is None else t.status.value
+            self.mark("cancel of the filled entry sent (C10a)", order_id=self.entry)
+            s._send_cancel(t)
+        sent = _first_event(s, self.entry, ("SENT_CANCEL",), after=t0)
+        sent_mono = sent["mono"] if sent is not None else t0
+        rec.update(sent=True, sent_at=None if sent is None else sent["at"],
+                   sent_mono=round(sent_mono, 6), wait_seconds=s._cancel_wait)
+        hit = self.watch(s._cancel_wait, done=lambda: t.event_seq > seq)
+        waited = time.monotonic()
+        with s._cond:
+            errors = list(t.errors[n_err:])
+        rec["reply"] = O.parent_reply(self._events(), errors, order_id=self.entry,
+                                      sent_mono=sent_mono, wait_seconds=s._cancel_wait,
+                                      waited_until=waited)
+        if hit is not None:
+            rec["outcome"] = "EXIT_FILLED"
+            if not self.hazard(hit):
+                self.end("STAGE4_EXIT_FILLED_UNEXPECTEDLY", f"exit {hit} sold the share while the "
+                         "cancel of the filled entry was answered (C10a)")
+            return True
+        ok, after = self.protection(sent_mono, time.monotonic() + X.PROTECTION_SETTLE_SECONDS)
+        rec["read_after"] = after
+        rec["read_after_ended_mono"] = round(time.monotonic(), 6)
+        rec["changes"] = O.protection_changes(before, after)
+        if after.get("hazard") is not None:
+            rec["outcome"] = "EXIT_FILLED"
+            if not self.hazard(after["hazard"]):
+                self.end("STAGE4_EXIT_FILLED_UNEXPECTEDLY", f"exit {after['hazard']} sold the "
+                         "share after the cancel of the filled entry (C10a)")
+            return True
+        if ok and not rec["changes"]:
+            rec["outcome"] = "EXITS_UNCHANGED"
+            self.mark("both exits unchanged after the cancel of the filled entry (C10a)")
+            return False
+        rec["outcome"] = "PROTECTION_NOT_CONFIRMED"
+        self.verdicts["C5"] = ("NOT SHOWN", {"after_fill": got, "after_hold": before, "why": (
+            "stage 4 ended at the cancel of the filled entry (C10a), before the raise")})
+        self.unprotected("STAGE4_PROTECTION_LOST_AT_PARENT_CANCEL", after)
+        return True
 
     def amend(self, oid: int, level: Decimal, label: str) -> tuple[str, dict]:
         """One amendment of an exit's level (``modify_condition``): 'applied', 'rejected' (the
@@ -1628,15 +1824,28 @@ class _Lifecycle:
     def abandon(self, result: str, what: str) -> bool:
         """Before the entry filled: cancel the entry, then any exit still working, every cancel
         confirmed by a read. True: the stage ended here. False: the entry filled meanwhile (the
-        caller goes on with a held share)."""
+        caller goes on with a held share: the protection check, else the existing recovery).
+
+        C10b (DECIDED 79) instruments this path, adding no order and no cancel: the moment the
+        cancel was decided (``c10b_entry_cancel``; the callbacks after it and their ordering are
+        read from the session's own events at the end, ``_c10b_line``) and one fresh read of the
+        entry, both exits and the position after the decision (``c10b_read``). A fill of the
+        entry reported AFTER its cancel was confirmed (seen in or after the confirming reads, or
+        in that fresh read) is a held share like any other fill reported meanwhile: False."""
         s = self.s
+        rec = self.ev["c10b_entry_cancel"] = {
+            "path": result, "decided_at": datetime.now(UTC).isoformat(timespec="microseconds"),
+            "decided_mono": round(time.monotonic(), 6)}
         try:
             s.cancel(self.entry)
         except Exception as exc:  # noqa: BLE001 - the reads decide
             self.ev.setdefault("cancel_errors", []).append(redact_accounts(str(exc)))
         if _filled(s, self.entry) > 0:
-            return False
+            return self.filled_after_cancel(rec, "the entry's fill was reported by the time its "
+                                                 "cancel was answered")
         if _status(s, self.entry) not in (OrderStatus.CANCELLED, OrderStatus.API_CANCELLED):
+            self.c10b_read(rec)
+            rec["then"] = "halt: STAGE4_ENTRY_NOT_CONFIRMED_CANCELLED"
             self.end("STAGE4_ENTRY_NOT_CONFIRMED_CANCELLED", f"{what}; the entry's cancel was not "
                      "confirmed; its index exits were left alone", halt=True)
             return True
@@ -1649,16 +1858,58 @@ class _Lifecycle:
                 except Exception as exc:  # noqa: BLE001 - the reads decide
                     self.ev.setdefault("cancel_errors", []).append(redact_accounts(str(exc)))
         if _filled(s, self.entry) > 0:
-            return False
+            return self.filled_after_cancel(rec, "the entry's fill was reported while its exits "
+                                                 "were cancelled")
         confirmed, _, as_read = _cancelled_confirmed(s, (self.entry, self.stop, self.target))
         self.ev["orders_as_read"] = {str(k): v for k, v in as_read.items()}
+        if _filled(s, self.entry) > 0:  # C10b: a fill reported after the cancel's confirmation
+            return self.filled_after_cancel(rec, "a fill of the entry was reported after its "
+                                                 "cancel was confirmed (seen in the confirming "
+                                                 "reads)")
         if not confirmed:
             text = "; ".join(X._as_read_text(k, v) for k, v in as_read.items())
+            self.c10b_read(rec)
+            rec["then"] = "halt: STAGE4_CANCEL_NOT_CONFIRMED_BY_READ"
             self.end("STAGE4_CANCEL_NOT_CONFIRMED_BY_READ", f"{what}; after the cancels the read "
                      f"shows {text}; nothing was re-sent", halt=True)
             return True
+        if self.c10b_read(rec):  # C10b: the fresh read shows a fill of the entry
+            return self.filled_after_cancel(rec, "a fill of the entry was reported after its "
+                                                 "cancel was confirmed (seen in the fresh read)",
+                                            read=False)
+        rec["then"] = f"ended: {result} (the entry and its exits cancelled, confirmed by a read)"
         self.end(result, f"{what}; the entry and its exits are cancelled (confirmed by a read)")
         return True
+
+    def c10b_read(self, rec: dict) -> bool:
+        """READS ONLY (C10b): what the broker shows after the entry's cancel was decided: the
+        entry, both exits, the position, this client's executions of the entry. True: a fill of
+        the entry is reported (by its status or an execution, this read included)."""
+        after = _lookups(self.s)
+        ids = (self.entry, self.stop, self.target)
+        pos = after["positions"]
+        rec["reads_after"] = {
+            "read_at": datetime.now(UTC).isoformat(timespec="microseconds"),
+            "orders": {str(k): v for k, v in X._orders_as_read(after, ids).items()},
+            "position": None if not pos.get("completed") else str(sum(
+                (Decimal(r["quantity"]) for r in pos.get("rows", [])
+                 if r["con_id"] == self.s.contract.con_id), Decimal(0))),
+            "entry_executions": [r for r in after["executions"].get("rows", [])
+                                 if r["order_id"] == self.entry],
+            "errors": {k: v["error"] for k, v in after.items() if not v.get("completed")}}
+        return _filled(self.s, self.entry) > 0
+
+    def filled_after_cancel(self, rec: dict, why: str, *, read: bool = True) -> bool:
+        """C10b: the entry's fill was reported after its cancel was decided: a held share. One
+        fresh read for the record (unless just made), then False: the caller goes on as the merged
+        stage does with a held share (the protection check, else the existing recovery)."""
+        if read:
+            self.c10b_read(rec)
+        rec["then"] = (f"{why}: a held share; the stage goes on as for any fill reported "
+                       "meanwhile (after the fill timeout: the protection check, else the "
+                       "fallback close; after a missing acknowledgement or echo: the fallback "
+                       "close)")
+        return False
 
     def fallback(self, result: str, what: str) -> None:
         """No pass. At most ``CLOSE_ATTEMPTS`` close attempts. Each FIRST reads a usable SPY
@@ -1868,7 +2119,9 @@ def stage4(cfg, ev: dict) -> None:
     broker releases the market sale. Passes only if, within 20 s, the release and its fill are
     reported, the target exit is cancelled BY THE BROKER by callback, the account reads flat with
     no working SPY order and the reconciliation is clean: 9 submissions in all. No release: the
-    fallback close (never a pass). At most 9 submissions."""
+    fallback close (never a pass). At most 9 submissions. Recorded besides (DECIDED 78 and 79, no
+    added submission): C10a, C10b and C11 in the steps, and C9 after the stage has ended
+    (``_reconnect_evidence``)."""
     plan, st, s = _start(cfg, ev, X.INDEX_LIFECYCLE)
     stream = None
     try:
@@ -1880,7 +2133,7 @@ def stage4(cfg, ev: dict) -> None:
             _fail(s, ev, "STAGE4_NO_USABLE_QUOTE", "no LIVE SPY quote (type 1, each side at most "
                   "3 s old) or no LIVE SPX last with its own timestamp; nothing was sent and "
                   "stage 4 may run again")
-            _capabilities(ev, {})
+            _capabilities(ev, _nothing_sent_lines())
             return
         _Lifecycle(cfg, ev, plan, st, s, stream).run(q, last)
     finally:
@@ -1891,6 +2144,158 @@ def stage4(cfg, ev: dict) -> None:
         finally:
             if ev.get("interrupted"):  # the runner catches no interruption: written here
                 _write_interrupted(cfg, st, ev)
+    _reconnect_evidence(cfg, ev, s)  # C9: only after an ending without an exception
+
+
+def _nothing_sent_lines() -> dict[str, tuple[str, dict]]:
+    why = {"why": "no LIVE quotes: nothing was sent in this stage"}
+    return {"C9": ("NOT_RUN", {**why, "summary": "not run"}),
+            "C10a": ("NOT_REACHED", {**why, "summary": "not reached"}),
+            "C10b": (O.NOT_OBSERVED_IN_PAPER, {**why, "summary": "not observed in paper"}),
+            "C11": (O.NO_FRAME, {**why, "summary": "no frame"})}
+
+
+# --- C9: the reconnect evidence (DECIDED 78), a read-only closing step of stage 4 ----------------
+C9_DESIGN = ("a closing step of stage 4, not a stage of its own: it needs this stage's own record "
+             "of what was sent and received, it adds no command, no approval line and no "
+             "submission, and it leaves the stage list, the plan and the build record's check "
+             "as they were")
+
+
+def _reconnect_evidence(cfg, ev: dict, first) -> None:
+    """C9: after stage 4 has ENDED FLAT with no working order of this client (as its own last
+    reads show), the session is disconnected (already, by the stage) and a NEW session connects
+    with the same config (the same client id, the same day). READS ONLY: its position and this
+    client's open orders first (a share held or an order working: nothing more is read, and
+    that is the result); then the completed orders and the day's executions, compared with this
+    stage's own record: is every order of this stage listed with its reference and the same
+    final status (the Cancelled sibling exit named), its echo whole (``echo_differences`` on the
+    completed-order message), every execution whole. Never sends or cancels anything; never
+    changes the stage's result. Counts, codes, order ids, references, statuses and times only."""
+    rec = ev["c9_reconnect"] = {"design": C9_DESIGN, "client_id": cfg.connection.client_id}
+    try:
+        code, why = _reconnect(cfg, ev, first, rec)
+    except Exception as exc:  # noqa: BLE001 - the evidence must never be lost to this step
+        code, why = "READ_FAILED", redact_accounts(f"{type(exc).__name__}: {exc}")
+    rec.update(result=code, why=why)
+    if code == "NOT_FLAT_AT_RECONNECT":  # said where the owner reads it, whatever the result
+        ev["why_failed"] = (f"{ev['why_failed']} " if ev.get("why_failed") else "") + (
+            f"C9, THE RECONNECT READ AFTER THIS ENDING: {why}. {TWS_PROCEDURE}")
+    caps = ev.get("capabilities")
+    if isinstance(caps, dict):
+        caps["C9"] = {"capability": CAPABILITIES["C9"], "verdict": code,
+                      "proof": {"summary": why, "record": "c9_reconnect"}}
+
+
+def _ended_flat(ev: dict) -> tuple[bool, str]:
+    if ev.get("error") or ev.get("interrupted") or ev.get("escaped"):
+        return False, "stage 4 ended by an error or an interruption"
+    if not ev.get("placed"):
+        return False, "no order was placed in this stage"
+    if ev.get("passed"):  # the pass's own reconciliation: position 0 = own fills 0, none working
+        state = ev.get("reconcile") or {}
+        flat = state.get("clean") is True
+    else:  # every other ending's reads (``_fail``)
+        state = ev.get("state") or {}
+        flat = (state.get("agree") is True and state.get("held") == "0"
+                and state.get("own_working") == 0)
+    if not flat:
+        return False, ("stage 4 did not end flat with no working order (as read: position "
+                       f"{state.get('position_read')}, own fills {state.get('own_fills')}, this "
+                       f"client's working orders {state.get('own_working')})")
+    return True, "stage 4 ended flat with no working order of this client"
+
+
+def _reconnect(cfg, ev: dict, first, rec: dict) -> tuple[str, str]:
+    flat, why = _ended_flat(ev)
+    rec["stage_ended_flat"] = why
+    if not flat:
+        return "NOT_RUN", why
+    s = X._session(cfg)
+    try:
+        s.connect()  # the same config: the same client id, the same day
+        rec["reconnected_at"] = datetime.now(UTC).isoformat(timespec="microseconds")
+        state = rec["state_at_reconnect"] = _read_state(s)
+        if not (state["agree"] and state["held"] == "0" and state["own_working"] == 0):
+            return "NOT_FLAT_AT_RECONNECT", (
+                f"after the reconnect the reads show position {state['position_read']}, own "
+                f"fills {state['own_fills']}, this client's working orders "
+                f"{state['own_working']} ({state['stop_status']}): nothing more was read; look "
+                "at the TWS window now (the TWS procedure)")
+        completed = s.completed_orders()
+        execs = s.executions()
+        with s._cond:
+            echoes = [dict(e) for e in s.completed_echoes]
+            wire = [dict(w) for w in s.wire_events if w.get("msg") == "completedOrder"]
+    finally:
+        rec["order_frames_sent"] = s.order_frames_sent  # never anything but 0: reads only
+        try:
+            s.disconnect()
+        except Exception as exc:  # noqa: BLE001 - recorded; the reads are already made
+            rec["disconnect_error"] = redact_accounts(f"{type(exc).__name__}: {exc}")
+    return _reconnect_compare(ev, first, rec, completed, execs, echoes, wire)
+
+
+def _reconnect_compare(ev, first, rec, completed, execs, echoes, wire) -> tuple[str, str]:
+    """C9's three questions, from the reads after the reconnect against this stage's record."""
+    with first._cond:
+        sent = {oid: (t.proposed, None if t.status is None else t.status.value, t.raw_status)
+                for oid, t in first._tracks.items()
+                if t.own and t.placed_here and t.proposed is not None}
+        before = {e.exec_id: e for e in first._execs.values()
+                  if e.client_id == first._cfg.client_id and e.order_id in sent}
+    done = {r.order_id: r for r in completed if r.own}
+    echo_of = {e["order_id"]: e for e in echoes}
+    present = {w.get("order_id"): w.get("present") for w in wire}
+    orders: dict = {}
+    for oid, (p, status, raw) in sorted(sent.items()):
+        row, echo = done.get(oid), echo_of.get(oid)
+        diffs = (["no completed-order message for this order"] if echo is None
+                 else list(_differences(p, echo)))
+        orders[str(oid)] = {
+            "order_ref_sent": p.order_ref, "status_before": raw or status,
+            "listed": row is not None,
+            "order_ref": None if row is None else row.order_ref,
+            "experiment_prefix": None if row is None else row.experiment,
+            "status": None if row is None else row.raw_status,
+            "completed_time": None if row is None else row.updated_at.isoformat(),
+            "ref_and_status_whole": row is not None and row.order_ref == p.order_ref
+            and row.experiment and row.status.value == status,
+            "echo_differences": diffs, "echo_present_fields": present.get(oid)}
+    sib = (ev.get("sibling_hazard") or [{}])[-1].get("sibling")
+    s_rec = orders.get(str(sib)) if sib else None
+    rec["sibling"] = {"order_id": sib, "listed_cancelled_with_its_reference": bool(
+        s_rec and s_rec["ref_and_status_whole"] and s_rec["status"] in X.CANCELLED_TEXT)} \
+        if sib else {"order_id": None, "why": "no sibling exit was secured in this stage: every "
+                                              "order of the stage is checked instead"}
+    now = {e.exec_id: e for e in execs}
+    fields = ("order_id", "client_id", "perm_id", "order_ref", "experiment", "side", "shares",
+              "price", "time")
+    executions = {}
+    for xid, e in sorted(before.items()):
+        a = now.get(xid)
+        executions[xid] = {"order_id": e.order_id, "listed": a is not None,
+                           "differences": [] if a is None else [
+                               f for f in fields if getattr(a, f) != getattr(e, f)]}
+    rec.update(orders=orders, executions=executions,
+               counts={"completed_rows_of_this_client": len(done),
+                       "orders_of_this_stage": len(sent),
+                       "executions_of_this_stage": len(before),
+                       "executions_read": len(execs)})
+    listed = all(o["ref_and_status_whole"] for o in orders.values())
+    whole = all(not o["echo_differences"] for o in orders.values())
+    execs_whole = all(x["listed"] and not x["differences"] for x in executions.values())
+    sib_ok = rec["sibling"].get("listed_cancelled_with_its_reference", True)
+    rec.update(listed_whole=listed, echoes_whole=whole, executions_whole=execs_whole)
+    missing = [n for n, ok in (("the sibling exit listed Cancelled with its reference", sib_ok),
+                               ("every order listed with its reference and final status", listed),
+                               ("every echo whole", whole),
+                               ("every execution whole", execs_whole)) if not ok]
+    if missing:
+        return "NOT_WHOLE", "after the reconnect, NOT shown: " + "; ".join(missing)
+    return "SHOWN", (f"after the reconnect: {len(sent)} order(s) listed with their references, "
+                     f"final statuses and echoes whole, {len(before)} execution(s) whole"
+                     + ("" if not sib else f"; the sibling exit {sib} listed Cancelled"))
 
 
 def _write_interrupted(cfg, stage: str, ev: dict) -> None:

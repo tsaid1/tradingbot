@@ -177,6 +177,10 @@ _ALLOWED_CONTRACT_FIELDS = frozenset({"conId", "symbol", "secType", "exchange", 
 # paper-test-3 only (caps with an index condition): the condition fields the session sets; each is
 # then checked against the caps and the session-resolved index (``_condition_wire_problems``).
 _CONDITION_ORDER_FIELDS = frozenset({"conditions", "conditionsCancelOrder", "conditionsIgnoreRth"})
+# paper-test-3's C11 (evidence only): a quote snapshot's own times, kept with ``market_quote``'s read
+SNAPSHOT_TIMES = ("received_at", "observed_at_monotonic", "waited_ms", "first_tick_ms",
+                  "bid_at_monotonic", "ask_at_monotonic", "bid_price_change_monotonic",
+                  "ask_price_change_monotonic")
 
 
 def _frame_id(msg: bytes) -> tuple[int, bool]:
@@ -590,6 +594,8 @@ class PaperOrderSession(IbkrSession):
         self.market_values: list[dict] = []
         # paper-test-3: every open-order echo of this client's orders, in arrival order (evidence)
         self.condition_echoes: list[dict] = []
+        # paper-test-3 (C9): every completed-order row of this client as the SDK decoded it
+        self.completed_echoes: list[dict] = []
         self.ignored = {"foreign_open_rows": 0, "status_other_client": 0,
                         "status_before_track": 0, "wire_records_dropped": 0,
                         "completed_same_id_other_order": 0}
@@ -909,7 +915,9 @@ class PaperOrderSession(IbkrSession):
                "bid_at": None if q.bid_at is None else q.bid_at.isoformat(),
                "ask_at": None if q.ask_at is None else q.ask_at.isoformat(),
                "quality": q.quality.value, "market_data_type": best.market_data_type,
-               "live": live, **evidence.as_dict()}
+               "live": live, **evidence.as_dict(),
+               # evidence only (paper-test-3's C11): the snapshot's own times, to date each side
+               "snapshot_times": {k: getattr(best, k, None) for k in SNAPSHOT_TIMES}}
         return mq, rec
 
     def cancel(self, order_id: int) -> OrderSnapshot:
@@ -1806,6 +1814,11 @@ class PaperOrderSession(IbkrSession):
                 known.status = merge_status(known.status, status, filled=known.filled,
                                             total=known.total)
             reason = state.completedStatus or (known.rejected if known is not None else "")
+            if self._caps.index_condition is not None and t.own:  # paper-test-3 (C9): its echo
+                self.completed_echoes.append({
+                    "at": datetime.now(UTC).isoformat(timespec="microseconds"),
+                    "order_id": t.order_id, "perm_id": t.perm_id, "status": state.status,
+                    "echo": read_echo(t.order_id, order).as_dict()})
             snap = replace(self._snap(t), reason=reason,
                            parent_ref=(self._tracks[t.parent_id].order_ref
                                        if t.own and t.parent_id in self._tracks else None))
