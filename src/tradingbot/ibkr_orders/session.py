@@ -57,6 +57,7 @@ from tradingbot.ibkr.errors import (
     ConfigReadRejected,
     ConfigReadTimeout,
     ConfigReadUnsupported,
+    IbkrError,
     IbkrRequestError,
     IbkrTimeout,
     ReadOnlyNotVerified,
@@ -177,6 +178,11 @@ _ALLOWED_CONTRACT_FIELDS = frozenset({"conId", "symbol", "secType", "exchange", 
 # paper-test-3 only (caps with an index condition): the condition fields the session sets; each is
 # then checked against the caps and the session-resolved index (``_condition_wire_problems``).
 _CONDITION_ORDER_FIELDS = frozenset({"conditions", "conditionsCancelOrder", "conditionsIgnoreRth"})
+
+
+class SendRefused(IbkrError):
+    """paper-runtime-1 (additive): the session's ``pre_send_check`` refused a frame after the guard
+    allowed it: NOTHING was counted or sent for it. The text is the check's own code."""
 
 
 def _frame_id(msg: bytes) -> tuple[int, bool]:
@@ -594,6 +600,11 @@ class PaperOrderSession(IbkrSession):
                         "status_before_track": 0, "wire_records_dropped": 0,
                         "completed_same_id_other_order": 0}
         self.last_reconciliation: dict[int, str] | None = None
+        # paper-runtime-1 (additive; set by runtime_binding.IndexExitPaperBroker only): called in
+        # ``_send_place`` after the guard allowed the frame and before it is counted or sent;
+        # a returned text refuses that frame (``SendRefused``: nothing sent). It can only refuse.
+        # None (every other use): exactly as before.
+        self.pre_send_check: Callable[[ProposedOrder, str], str | None] | None = None
 
     def _event(self, event: str, order_id: int, **detail) -> None:
         """Caller holds the lock (or is the only writer). Receipt times for the evidence."""
@@ -642,6 +653,40 @@ class PaperOrderSession(IbkrSession):
     def order_ids(self) -> dict[int, str]:
         with self._cond:
             return {i: t.order_ref for i, t in self._tracks.items() if t.own}
+
+    def sent_and_echo(self, order_id: int) -> tuple[ProposedOrder | None, ConditionEcho | None,
+                                                    bool]:
+        """paper-runtime-1 (``runtime_binding.IndexExitPaperBroker``; additive, reads only): what
+        this session last sent for its own order ``order_id``, the broker's latest open-order
+        echo of it (None: never sent here / never echoed) and whether the order is still working
+        by its latest callback."""
+        with self._cond:
+            t = self._tracks.get(order_id)
+            if t is None or not t.own:
+                return None, None, False
+            return t.proposed, t.echo, t.working
+
+    def exit_state(self, order_id: int) -> tuple[OrderStatus | None, Decimal, float | None]:
+        """paper-runtime-1 (``runtime_binding.IndexExitPaperBroker``; additive, reads only, in
+        memory): this client's order ``order_id`` by its latest callbacks: its status (None: no
+        callback of it in this session), what it has filled (the larger of its status and this
+        client's executions) and when this session first received a fill report of it
+        (``time.monotonic``; None: none received)."""
+        with self._cond:
+            t = self._tracks.get(order_id)
+            status = t.status if t is not None and t.own else None
+            by_status = t.filled if t is not None and t.own else Decimal(0)
+            by_exec = sum((e.shares for e in self._execs.values() if e.order_id == order_id
+                           and e.client_id == self._cfg.client_id), Decimal(0))
+            first = next((e["mono"] for e in self.order_events if e["order_id"] == order_id and (
+                e["event"] == "execDetails" or (e["event"] == "orderStatus"
+                                                and (_dec(e.get("filled")) or 0) > 0))), None)
+        return status, max(by_status, by_exec), first
+
+    def journal_entries(self) -> tuple[dict, ...]:
+        """paper-runtime-1 (additive, reads only): the submission journal's lines (every
+        placement and amendment of this experiment, in order)."""
+        return self._counter.entries
 
     def historical_bars(self, request, *, timeout=None):
         """Not available on the order session: refused before the pacer or anything else is
@@ -932,7 +977,8 @@ class PaperOrderSession(IbkrSession):
                     raise CancelFailed(f"cancel of order {order_id} refused: {t.cancel_error}")
                 return self._snap(t)
 
-    def dry_check_exit(self, order_id: int, *, limit_price: Decimal | None) -> None:
+    def dry_check_exit(self, order_id: int, *, limit_price: Decimal | None,
+                       with_gone: Sequence[int] = ()) -> None:
         """Before a protective SELL of this client is cancelled or shrunk for an exit: would a
         closing SELL LMT at ``limit_price`` for what is held pass the guard once this order is
         gone? ``limit_price`` is the binding's own estimate of the core's exit limit, priced the
@@ -940,7 +986,10 @@ class PaperOrderSession(IbkrSession):
         computed earlier and not the stop price. Same inputs as at send time (fresh position, own
         fills, working orders without this one, the count), except that the liquid-hours rule is
         judged at now + ``EXIT_HOURS_MARGIN_SECONDS``. Raises ``OrderRefused`` if not, and when
-        something is held but the limit is unknown (``None``). Sends nothing, counts nothing."""
+        something is held but the limit is unknown (``None``). Sends nothing, counts nothing.
+        ``with_gone`` (additive, paper-runtime-1's binding): further orders of this client judged
+        as gone with it, the other exit of a one-cancels-all pair cancelled for the same exit
+        (default: none, exactly as before)."""
         with self._order_lock:
             self._require_order_mode()
             with self._cond:
@@ -966,7 +1015,8 @@ class PaperOrderSession(IbkrSession):
                 con_id=c.con_id, symbol=c.symbol, sec_type=c.sec_type, currency=c.currency,
                 action="SELL", quantity=qty, order_type="LMT", limit_price=price,
                 stop_price=None, tif="DAY", outside_rth=False)
-            rest = [w for w in working if w.order_id != order_id]
+            gone = {order_id, *with_gone}
+            rest = [w for w in working if w.order_id not in gone]
             # the hours rule at now + margin: the close must still be inside liquid hours
             # when it is sent, after the cancel and the quotes in between
             decision = self._evaluate(probe, facts, position, rest, 0,
@@ -1357,6 +1407,10 @@ class PaperOrderSession(IbkrSession):
             decision = evaluate()
             if not decision:
                 raise OrderRefused(decision)
+            if self.pre_send_check is not None:  # paper-runtime-1's binding (additive)
+                problem = self.pre_send_check(p, kind)
+                if problem:
+                    raise SendRefused(problem)
             req = self._proto(p)
             body = req.SerializeToString()
             self._counter.record(  # fsync'd before the wire

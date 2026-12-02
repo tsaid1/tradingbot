@@ -52,6 +52,25 @@ def _journal_request_ids(config) -> set[str]:
     return {str(i) for i in ids if i}
 
 
+def _paper_problem(config) -> str | None:
+    """Paper mode (paper-runtime-1) has no operator tool: refused for a paper config, and for any
+    config whose state directory a paper session used (a paper-marked store), before a queue is
+    created, a request is queued or anything is applied (the runtime would apply a queued
+    request to the paper session's state). Reads the marker read-only."""
+    from tradingbot.runtime.app import PAPER_MARKER
+    from tradingbot.runtime.lifecycle import _ro, _rows
+
+    if config.mode == "paper":
+        return ("tb_operator does not run in paper mode: act in TWS and see docs/RUNTIME.md "
+                "(paper mode)")
+    with _ro(config.runtime_db) as rt:
+        marked = _rows(rt, "SELECT 1 FROM kv WHERE key=?", (PAPER_MARKER,))
+    if marked:
+        return (f"the state_dir {config.paths.state_dir} was used by a paper session: no operator "
+                "action applies to it from any mode")
+    return None
+
+
 def _init(config, replace_lost: bool) -> int:
     path = config.operator_db
     if path.exists():
@@ -153,6 +172,10 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(args.config)
     except ConfigError as exc:
         print(f"refusing: {exc}", file=sys.stderr)
+        return 2
+    problem = _paper_problem(config)
+    if problem:
+        print(f"refusing: {problem}", file=sys.stderr)
         return 2
     if args.cmd == "list":
         _print_list(config)

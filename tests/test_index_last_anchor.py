@@ -844,7 +844,11 @@ def test_any_other_mode_is_refused_before_the_mapping_is_read(tmp_path, mode):
                         base=tmp_path)
     forged = mock.model_copy(update={"mode": mode})  # a config no loader would produce
     store = RuntimeStore(forged.runtime_db)
-    with pytest.raises(ValueError, match="only mock mode or shadow mode may run"):
+    # DECIDED 72 (R2P): mode "paper" exists for one experiment's binding; a forged paper config on
+    # the simulator with a what-if allowance is refused before the mapping is read as well.
+    match = ("never runs in paper mode" if mode == "paper"
+             else "only mock mode or shadow mode may run")
+    with pytest.raises(ValueError, match=match):
         RuntimeService(forged, source=ReplayFileSource(forged.source.file, store),
                        broker=SimBroker(tmp_path / "sim.sqlite3"), store=store,
                        allow_what_if_mapping=True)

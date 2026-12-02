@@ -28,6 +28,7 @@ Version 1 rules (``version = 1`` files, ``MappingEntry``), kept unchanged:
 
 from __future__ import annotations
 
+import hashlib
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -198,6 +199,13 @@ ANCHOR_RULE_MODES = ("mock", "shadow")
 # mode in which such an entry may run: an offline replay on the invented market. A service never
 # loads a what-if file; shadow mode is refused as well.
 WHAT_IF_KEY_MODES = ("mock",)
+# RUNTIME-TO-PAPER (DECIDED 72; NOT authorized to run; THE OWNER'S DECISION to accept): the ONE
+# other place the what-if-only keys and the anchored entry rule may run. Only in this runtime mode,
+# and only from the ONE committed paper mapping of the named experiment, identified by its content
+# (``MappingPolicy.for_paper_experiment``, called by ``tradingbot.runtime.paper.load_mapping``). A
+# what-if file stays unloadable by any service; every other mode, service and file refuses the keys
+# exactly as before.
+PAPER_MODE = "paper"
 WHAT_IF_ANCHOR_KEYS = ("reference_price", "max_reference_last_age_seconds")
 WHAT_IF_FAMILY_KEYS = ("max_stop_distance_from", "explicit_entries")
 # Interpreter flags meaning it did not resolve one instrument.
@@ -2011,13 +2019,16 @@ class WhatIfMappingRefused(ValueError):
 
 
 class MappingPolicy:
-    def __init__(self, entries: list[MappingEntry | FamilyMapping], *, what_if: str | None = None):
+    def __init__(self, entries: list[MappingEntry | FamilyMapping], *, what_if: str | None = None,
+                 paper_experiment: str | None = None):
+        if what_if is not None and paper_experiment is not None:
+            raise ValueError("a what-if mapping is never a paper experiment's mapping")
         seen: dict[str, MappingEntry | FamilyMapping] = {}
         for e in entries:
             if e.source_asset in seen:
                 raise ValueError(f"duplicate mapping for source asset {e.source_asset!r}")
             keys = e.what_if_only_keys() if isinstance(e, FamilyMapping) else []
-            if keys and what_if is None:
+            if keys and what_if is None and paper_experiment is None:
                 # Owner, 1 December 2026 (DECIDED 66): simulation only, never a service.
                 raise WhatIfMappingRefused(
                     f"family {e.source_asset}: {', '.join(keys)} is accepted only in a what-if "
@@ -2026,6 +2037,8 @@ class MappingPolicy:
         self.entries = seen
         # Set only for a what-if analysis file loaded with allow_what_if=True.
         self.what_if = what_if
+        # Set only for the committed paper mapping loaded by content (``for_paper_experiment``).
+        self.paper_experiment = paper_experiment
         # The private lexicon extension's entry-anchor section (markers, aliases); empty unless
         # the runtime loads one.
         self.anchor_lexicon = AnchorLexicon()
@@ -2065,18 +2078,52 @@ class MappingPolicy:
     def check_mode(self, mode: str) -> None:
         """Refuse a runtime mode in which the entry rule may not run (an allow-list,
         ``ANCHOR_RULE_MODES``: the two simulated modes, and a future mode never inherits the rule
-        silently). An entry with a what-if-only key runs in ``WHAT_IF_KEY_MODES`` only."""
+        silently). An entry with a what-if-only key runs in ``WHAT_IF_KEY_MODES`` only, or in
+        ``PAPER_MODE`` from the paper experiment's committed mapping; that mapping runs in
+        ``PAPER_MODE`` only, and ``PAPER_MODE`` runs nothing else."""
+        paper = self.paper_experiment is not None
+        if paper and mode != PAPER_MODE:
+            raise ValueError(f"the paper mapping of {self.paper_experiment} runs in runtime mode "
+                             f"{PAPER_MODE!r} only, not {mode!r}")
         what_if = sorted(f for f, e in self.entries.items()
                          if isinstance(e, FamilyMapping) and e.what_if_only_keys())
-        if what_if and mode not in WHAT_IF_KEY_MODES:
+        if what_if and mode not in WHAT_IF_KEY_MODES and not paper:
             raise ValueError(f"{', '.join(what_if)}: a what-if-only key (DECIDED 66) runs in "
                              f"runtime mode {WHAT_IF_KEY_MODES} only, not {mode!r}")
         collar = sorted(f for f, e in self.entries.items()
                         if getattr(e, "entry_rule", None) == "REFERENCE_AS_COLLAR")
-        if collar and mode not in ANCHOR_RULE_MODES:
+        if collar and mode not in ANCHOR_RULE_MODES and not paper:
             raise ValueError(f"entry_rule = REFERENCE_AS_COLLAR ({', '.join(collar)}) is paper "
                              f"and simulation only: runtime mode {mode!r} is not in "
                              f"{ANCHOR_RULE_MODES}")
+        if mode == PAPER_MODE and not paper:
+            raise ValueError(f"runtime mode {PAPER_MODE!r} runs the paper experiment's committed "
+                             "mapping only (loaded by content)")
+
+    @classmethod
+    def for_paper_experiment(cls, path: str | Path, *, experiment: str,
+                             sha256: str) -> MappingPolicy:
+        """RUNTIME-TO-PAPER (DECIDED 72): the ONE committed mapping of a paper experiment,
+        identified by CONTENT: refused unless the file's SHA-256 is ``sha256`` (a code constant
+        of ``tradingbot.runtime.paper``). The bytes checked are the bytes parsed. A what-if file
+        is refused here too. Runs in ``PAPER_MODE`` only (``check_mode``)."""
+        p = Path(path)
+        try:
+            data = p.read_bytes()
+        except FileNotFoundError:
+            raise ValueError(f"paper mapping file not found: {p}") from None
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != sha256:
+            raise WhatIfMappingRefused(
+                f"{p} is not the committed paper mapping of {experiment} (sha256 {digest}); the "
+                "paper experiment runs its committed mapping only, identified by content")
+        try:
+            raw = tomllib.loads(data.decode("utf-8"))
+            if "what_if" in raw:
+                raise WhatIfMappingRefused(f"{p} is a what-if mapping: never a paper mapping")
+            return cls(MappingFileV2.model_validate(raw).mapping, paper_experiment=experiment)
+        except (tomllib.TOMLDecodeError, ValidationError, UnicodeDecodeError) as exc:
+            raise ValueError(f"invalid paper mapping file {p}: {exc}") from None
 
     @classmethod
     def from_toml(cls, path: str | Path, *, allow_what_if: bool = False) -> MappingPolicy:

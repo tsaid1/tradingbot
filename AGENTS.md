@@ -13,10 +13,10 @@ Canonical repository: https://github.com/tsaid1/tradingbot (**public**).
    fixtures use invented data only. Logs, journals and notifications carry identifiers and reason
    codes, never post text.
 3. **No order submission without the owner's explicit authorization of a specific experiment.**
-   `main` runs the simulated broker only: `mode = "mock"` (invented market) or `mode = "shadow"` (simulated orders and fills at quotes from the read-only adapter `tradingbot.ibkr`, which cannot send orders). An order-capable module (`tradingbot.ibkr_orders`,
-   `scripts/ibkr_paper_*`) defines three capped paper experiments, `paper-test-1`, `paper-test-3` and
-   `paper-test-2`; each is disabled by default and may be run only with the Product Owner's
-   explicit authorization of that experiment (docs/IBKR_PAPER_ORDERS.md).
+   The runtime service runs the simulated broker: `mode = "mock"` (invented market) or `mode = "shadow"` (simulated orders and fills at quotes from the read-only adapter `tradingbot.ibkr`, which cannot send orders). The one exception is `mode = "paper"`, for the experiment `paper-runtime-1` only, in a session the Product Owner approved: the runtime then places that experiment's paper orders, within its locks (its code caps and submission journal with one opening per journal, the guard and its re-check before every frame, the committed paper mapping identified by content, a private replay file as its only source, its own build record checked before the session, the HALT, and every other mode refusing any order-capable broker; docs/RUNTIME.md, "Paper mode"). An order-capable module (`tradingbot.ibkr_orders`,
+   `scripts/ibkr_paper_*`) defines four capped paper experiments, `paper-test-1`, `paper-test-3`,
+   `paper-test-2` and `paper-runtime-1`; each is disabled by default and may be run only with the
+   Product Owner's explicit authorization of that experiment (docs/IBKR_PAPER_ORDERS.md).
 4. **Independent review before any change to an order path.** That covers the coordinator, the
    broker protocol and adapters, reconciliation, settlement and the runtime service's broker
    handling. Protocol changes are additive.

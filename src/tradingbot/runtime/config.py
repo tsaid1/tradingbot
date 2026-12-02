@@ -1,29 +1,40 @@
 """Runtime configuration: one TOML file, validated strictly, failing closed.
 
-Two modes are accepted, both with the simulated broker for every order, fill, position and the
-account: ``mode = "mock"`` (a static invented market) and ``mode = "shadow"`` (real quotes from the
-read-only IBKR adapter, simulated fills; ``[shadow]`` names the private paper config). Every table and key is checked: an
-unknown key, a missing required value or a wrong type refuses to start. Every size, cap, collar,
-freshness and timing value the service uses, and the expected broker account, must be written out
-explicitly (``REQUIRED_KEYS``): nothing that sizes or bounds an order runs on a default (review F4). Relative paths resolve
-against the directory of the config file. Credentials are never stored here, only the *paths* of
-the private files that hold them.
+Two modes run with the simulated broker for every order, fill, position and the account:
+``mode = "mock"`` (a static invented market) and ``mode = "shadow"`` (real quotes from the
+read-only IBKR adapter, simulated fills; ``[shadow]`` names the private paper config); a third,
+``mode = "paper"``, is described below. Every table and key is checked: an unknown key, a missing
+required value or a wrong type refuses to start. Every size, cap, collar, freshness and timing
+value the service uses, and the expected broker account, must be written out explicitly
+(``REQUIRED_KEYS``): nothing that sizes or bounds an order runs on a default (review F4). Paper
+mode is the deliberate exception, the owner's to accept: it takes no ``[risk]`` table (the risk
+gates run their fixed cash baseline), its exit mode is the paper experiments' bounded one (code
+constants, ``runtime.paper.EXECUTION_OVERRIDES``), and every order it sends is bounded by the
+experiment's caps (code constants). Relative paths resolve against the directory of the config
+file. Credentials are never stored here, only the *paths* of the private files that hold them.
+
+A third mode, ``mode = "paper"`` (runtime-to-paper, DECIDED 72; NOT authorized to run, the owner
+approves each session), runs the same service on ONE named paper experiment's order-capable
+binding (``paper-runtime-1``, ``tradingbot.runtime.paper``): ``[paper] order_config`` names the
+private order config (which can only name the experiment), the source is a local replay file, and
+there is no invented market and no simulated account.
 """
 
 from __future__ import annotations
 
+import hashlib
 import tomllib
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, ValidationError
+from pydantic import Field, PrivateAttr, ValidationError
 
 from tradingbot.models import MockPolicy, StrictModel
 from tradingbot.risk.policy import RiskConfigError, RiskPolicy
 
 DEFAULT_CONFIG_PATH = Path("~/.config/tradingbot/runtime.toml")
-ACCEPTED_MODES = ("mock", "shadow")
+ACCEPTED_MODES = ("mock", "shadow", "paper")
 
 
 class ConfigError(ValueError):
@@ -159,8 +170,16 @@ class ShadowConfig(StrictModel):
     account: str = Field(default="SIM-SHADOW-0001", pattern=r"^SIM-[A-Z0-9-]{1,32}$")
 
 
+class PaperRuntimeConfig(StrictModel):
+    """``mode = "paper"``: the private order config of the ONE paper experiment this mode runs
+    (loaded as the order module loads it: 0600 file, owner, paper only; it can only NAME an
+    experiment defined in code, and paper mode accepts only ``paper-runtime-1``)."""
+
+    order_config: Path
+
+
 class RuntimeConfig(StrictModel):
-    mode: Literal["mock", "shadow"]
+    mode: Literal["mock", "shadow", "paper"]
     paths: PathsConfig
     source: SourceConfig
     service: ServiceConfig
@@ -170,6 +189,14 @@ class RuntimeConfig(StrictModel):
     execution: ExecutionSettings
     mock: MockConfig = Field(default_factory=MockConfig)
     shadow: ShadowConfig | None = None
+    paper: PaperRuntimeConfig | None = None
+    # The SHA-256 of the file ``load_config`` read and parsed (never a key of the file; None for
+    # a config parsed in memory). Paper mode records it for the session's approval to name.
+    _source_sha256: str | None = PrivateAttr(default=None)
+
+    @property
+    def source_sha256(self) -> str | None:
+        return self._source_sha256
 
     @property
     def simulated_account(self) -> str:
@@ -273,6 +300,7 @@ def _resolve_paths(raw: dict, base: Path) -> None:
     fix(raw.get("interpreter"), "lexicon_path", "review_log_path")
     fix(raw.get("notify"), "log_file", "alerts_file")
     fix(raw.get("shadow"), "paper_config")
+    fix(raw.get("paper"), "order_config")
 
 
 def parse_config(raw: dict, *, base: Path) -> RuntimeConfig:
@@ -281,7 +309,8 @@ def parse_config(raw: dict, *, base: Path) -> RuntimeConfig:
     if raw["mode"] not in ACCEPTED_MODES:
         raise ConfigError(
             f"mode {raw['mode']!r} is not accepted by this build; only 'mock' (the simulated "
-            "broker) or 'shadow' (the simulated broker at read-only real quotes) may run"
+            "broker), 'shadow' (the simulated broker at read-only real quotes) or 'paper' (the "
+            "one named paper experiment) may run"
         )
     _check_mode_tables(raw)
     missing = [t for t in REQUIRED_TABLES if t not in raw]
@@ -316,7 +345,14 @@ def parse_config(raw: dict, *, base: Path) -> RuntimeConfig:
 
 
 def _check_mode_tables(raw: dict) -> None:
-    """Shadow mode has its own table and never an invented market; mock mode has no [shadow]."""
+    """Shadow mode has its own table and never an invented market; mock mode has no [shadow].
+    Paper mode has its own table, a replay-file source, and neither [mock] nor [shadow]; no other
+    mode has a [paper] table."""
+    if raw["mode"] != "paper" and "paper" in raw:
+        raise ConfigError("[paper] is only accepted with mode = \"paper\"")
+    if raw["mode"] == "paper":
+        _check_paper_tables(raw)
+        return
     if raw["mode"] == "mock":
         if "shadow" in raw:
             raise ConfigError("[shadow] is only accepted with mode = \"shadow\"")
@@ -340,13 +376,40 @@ def _check_mode_tables(raw: dict) -> None:
                           f"shadow account {account!r}")
 
 
+def _check_paper_tables(raw: dict) -> None:
+    if not isinstance(raw.get("paper"), dict) or "order_config" not in raw["paper"]:
+        raise ConfigError("mode = \"paper\" needs [paper] order_config (the private order config "
+                          "naming the one paper experiment); otherwise only 'mock' or 'shadow' "
+                          "may run; refusing to start")
+    for table in ("mock", "shadow"):
+        if table in raw:
+            raise ConfigError(f"mode = \"paper\" has no [{table}] table: no invented market, no "
+                              "simulated account, no read-only session of its own")
+    if "risk" in raw:
+        # Review of the simulation change ("before any lock is ever lifted"): the risk gates
+        # measure an anchored stop from the stated level, the paper mapping from the live
+        # reference. Until they are aligned, paper mode runs without them; the experiment's caps
+        # bound every order (one share, 1,000 USD).
+        raise ConfigError("mode = \"paper\" takes no [risk] table: the risk gates do not yet "
+                          "measure the paper mapping's stop distance; the experiment's caps bound "
+                          "every order")
+    source = raw.get("source")
+    if not (isinstance(source, dict) and source.get("kind") == "replay"):
+        raise ConfigError("mode = \"paper\" reads its instructions from a local replay file only "
+                          "(source.kind = \"replay\")")
+
+
 def load_config(path: str | Path | None = None) -> RuntimeConfig:
     """Load and validate the runtime config. Raises ConfigError on anything doubtful."""
     p = Path(path or DEFAULT_CONFIG_PATH).expanduser()
     try:
-        raw = tomllib.loads(p.read_text(encoding="utf-8"))
+        data = p.read_bytes()  # read once: the bytes hashed are the bytes parsed
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        raw = tomllib.loads(text)
     except FileNotFoundError:
         raise ConfigError(f"runtime config not found: {p}") from None
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"runtime config is not valid TOML: {exc}") from None
-    return parse_config(raw, base=p.parent.resolve())
+    config = parse_config(raw, base=p.parent.resolve())
+    config._source_sha256 = hashlib.sha256(data).hexdigest()
+    return config

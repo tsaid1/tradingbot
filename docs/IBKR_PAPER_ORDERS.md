@@ -6,13 +6,14 @@ owner's explicit, separate authorization of one bounded experiment and an indepe
 
 | Module | SDK? | Purpose |
 |---|---|---|
-| `caps.py` | no | `PAPER_TEST_1`, `PAPER_TEST_2`, `PAPER_TEST_3`: the experiment caps, as code constants |
+| `caps.py` | no | `PAPER_TEST_1`, `PAPER_TEST_2`, `PAPER_TEST_3`, `PAPER_RUNTIME_1`: the experiment caps, as code constants |
 | `conditions.py` | no | paper-test-3: the index trigger, the wire condition and the echo as plain records; `index_exit_spec`, `echo_differences` |
 | `config.py` | no | `load_order_config`: the read-only config plus the hand-written `orders` entry |
 | `guard.py` | no | `order_guard(order, ctx) -> ALLOW / Refusal(reason)`: pure, no I/O |
 | `counter.py` | no | durable, fsync'd, `flock`ed, hash-chained submission journal; `init_journal` |
 | `mapping.py`, `timefmt.py`, `records.py` | no | status mapping, broker times, plain records and errors |
 | `broker.py` | no | `IbkrPaperBroker`: the execution core's `Broker` protocol |
+| `runtime_binding.py` | no | `IndexExitPaperBroker`: the runtime's binding, `paper-runtime-1` only (see its section) |
 | `session.py` | **yes** | `PaperOrderSession(IbkrSession)`, `_OrderClient`, `_OrderGuardedConnection` |
 | `experiment.py` | **yes** | the staged experiments and their stage plans (`scripts/ibkr_paper_experiment.py`) |
 | `index_orders.py` | **yes** | paper-test-3: the SDK order with its price condition and group (`sdk_order`, `place_request`); the echo read back (`read_echo`) |
@@ -30,9 +31,9 @@ below can send one**.
 
 | Way an order frame could reach the wire | Shipped default | What must ALL be true to send one | Tests that pin it |
 |---|---|---|---|
-| The runtime service (`scripts/run_service.py`, `tb_operator.py`, the watchdog, the dashboard) | No order path at all: `mode = "mock"` or `"shadow"` only (shadow reads real quotes through the read-only adapter; orders and fills stay simulated), the SimBroker | Impossible: the runtime accepts only those two simulated modes, has no key that selects a broker, never imports `tradingbot.ibkr_orders`, and `build_service` builds only `SimBroker` | `test_the_runtime_accepts_only_its_simulated_modes`, `test_the_runtime_config_has_no_key_that_selects_another_broker`, `test_the_runtime_builds_the_simulated_broker_only`, `test_runtime_execution_core_and_read_only_adapter_do_not_load_the_order_package` |
+| The runtime service (`scripts/run_service.py`, `tb_operator.py`, the watchdog, the dashboard) | No order path in `mode = "mock"` or `"shadow"` (shadow reads real quotes through the read-only adapter; orders and fills stay simulated), the SimBroker; `tb_operator.py` refuses a paper config and any state directory a paper session used | In `mode = "paper"` only (docs/RUNTIME.md, "Paper mode"), for `paper-runtime-1` only: a `[paper]` table naming a private order config that names `paper-runtime-1`; a private replay file as the source; the committed paper mapping with its pinned digest; a state directory no other mode used; the experiment's journal; a passing build record of this checkout in its own evidence directory; then every item of the `_send_place` row below from item 2 on, the runtime's binding (`runtime_binding.IndexExitPaperBroker`) being the only caller. Every other mode refuses this binding, any order-capable paper binding and any broker declaring PAPER or LIVE | `test_the_runtime_accepts_its_simulated_modes_and_paper_only`, `test_the_runtime_config_has_no_key_that_selects_another_broker`, `test_the_runtime_builds_the_simulated_broker_or_the_paper_binding_only`, `test_runtime_execution_core_and_read_only_adapter_do_not_load_the_order_package` |
 | The read-only adapter (`IbkrSession`, `ibkr_paper_check.py`, `ibkr_contract_discovery.py`, dashboard page 7) | Cannot: ids 3 and 4 are not in its deny-by-default allowlist, the order methods are denied | Impossible: the allowlist is exactly the 12 reviewed reads, unchanged by the merge | `test_read_only_allowlist_is_exactly_the_reviewed_read_set`, `test_read_only_allowlist_by_message_id_with_the_sdk`, `test_read_only_session_still_cannot_send_any_order_message` |
-| Any other module importing the order package | None does | Only `tradingbot.ibkr_orders` and the two `scripts/ibkr_paper_*` scripts import it; no shipped file names it otherwise | `test_only_the_order_package_and_its_two_scripts_import_it`, `test_no_shipped_non_test_file_names_the_order_package_dynamically` |
+| Any other module importing the order package | One runtime module, in paper mode only | Only `tradingbot.ibkr_orders`, the two `scripts/ibkr_paper_*` scripts and `runtime/paper.py` (inside its functions, paper mode only) import it; no shipped file names it otherwise | `test_only_the_order_package_its_two_scripts_and_the_runtime_paper_module_import_it`, `test_no_shipped_non_test_file_names_the_order_package_dynamically` |
 | `scripts/ibkr_paper_init_journal.py` | Never sends | Offline: opens no socket | `test_init_script_is_offline_and_runs_once` |
 | `scripts/ibkr_paper_experiment.py` without a stage | Does nothing | One explicit stage argument; no flag skips or repeats a stage | `test_the_script_does_nothing_without_one_explicit_stage`, `test_the_script_has_no_flag_to_skip_or_repeat` |
 | `PaperOrderSession._send_place` (stage 2 bracket; stage 3 entry, stop, amendment, close) | Unreachable | 1. a private `~/.config/tradingbot/ibkr/paper_orders.toml` (mode 0600, owner-only) written by hand with `orders = "paper-test-1"` (the repo ships none and no template); 2. `state_dir` an existing private directory; 3. the journal created by hand with the init script; 4. paper port, loopback, a `D…` account, `tradingMode=p` and a listener owned by `tws_os_user`; 5. TWS's own `managedAccounts` exactly that account; 6. TWS reports Read-Only API **OFF**, localhost-only ON, the configured port; 7. the TLT contract pinned; 8. the stage's preconditions (the previous stage passed, this one never passed, the journal at the stage's starting count; stage 1 passed only on a LIVE or DELAYED quote with a bid and an ask, and stage 3 only after a LIVE one; stages 2 and 3 not after 15:00 New York and only with 60 minutes of today's liquid hours left, in a region time zone); 9. `order_guard` ALLOW on every cap, the clock (liquid hours in a region time zone only; a fixed-offset zone such as `EST` is refused) and the position cross-check; for the stage-3 entry, the price checked is the stated entry, the ask plus the owner's `stage3_entry_allowance_ticks` (0 to 5, private config only); 10. the journal line fsync'd; 11. a one-shot permit for exactly those bytes, re-checked at the wire | `test_no_orders_entry_no_state_dir_or_no_journal_means_no_order_capability`, `test_the_repo_ships_no_order_config_and_no_template_that_works_as_is`, `test_the_default_order_config_path_is_private_and_absent_by_default`, `test_order_session_needs_a_loaded_order_config`, `test_deleting_the_journal_never_gives_a_fresh_budget`, `test_order_mode_refuses_unless_read_only_is_explicitly_off`, `test_every_stage_refuses_without_its_predecessor`, `test_a_failed_stage_that_submitted_cannot_run_again`, `test_stage3_refuses_without_a_live_quote_in_stage1`, `test_stage3_refuses_when_the_journal_is_not_at_two`, `test_stage1_fails_and_stays_repeatable_without_a_live_or_delayed_quote`, `test_a_fixed_offset_time_zone_is_refused`, `test_the_stage3_entry_allowance_is_a_strict_integer_under_the_ceiling`, `test_the_repo_ships_no_stage3_entry_allowance_value`, the guard and wire tests below |
@@ -76,7 +77,9 @@ needs every hand-written item in the `_send_place` row **and** the owner running
    match an unused permit. It then re-checks the decoded order against the caps: account, conId,
    type, TIF, quantity, explicit `outsideRth=false` and `transmit`, no attached orders, and every
    other field equal to the SDK default. Replaying permitted bytes, or calling
-   `placeOrderProtoBuf`, `sendMsgProtoBuf` or `sendMsg` directly, sends nothing (tests).
+   `placeOrderProtoBuf`, `sendMsgProtoBuf` or `sendMsg` directly, sends nothing (tests). For
+   `paper-runtime-1` only, the runtime's binding sets `pre_send_check`, asked after the guard and
+   before the journal; it can only refuse (`SendRefused`, nothing counted or sent).
 6. **Poisoning.** An `openOrder`, `execDetails` or `completedOrder` naming another account poisons
    and disconnects the session. `orderStatus` and `commissionAndFeesReport` carry no account. A
    status is applied only to this client id's own orders.
@@ -1018,6 +1021,58 @@ cancelled; how fast a price condition fires after the print that meets it and wh
 whether TWS cancels the sibling itself and reports it by an orderStatus; whether a precaution
 dialog stops a market order on paper; whether an amendment of a condition's level is answered
 with an open-order echo before the order is released.
+
+## `paper-runtime-1` (DECIDED 72): the runtime's own experiment, defined in code, NOT authorized
+
+**Nothing here may run.** `paper-runtime-1` is the experiment the RUNTIME places orders for, in
+`mode = "paper"` (docs/RUNTIME.md, "Paper mode", which also holds its session runbook). Running it
+needs the owner's merge of the runtime-to-paper change after an independent review, then his
+approval of the named session.
+
+**Its caps** (`caps.PAPER_RUNTIME_1`) are every cap of `caps.PAPER_TEST_3` with its own name,
+order-reference prefix (`paper-runtime-1:`), journal and submission cap of six. Its caps digest is
+its own; the three staged experiments' caps and digests are unchanged. It has no stage plan: the
+experiment script refuses it, `abort` included, so the TWS window is the only tool for it by hand.
+
+**One opening per journal.** The cap alone does not keep the journal to one sequence (after an
+index-fired exit or an unfilled entry a second bracket fits). The runtime binding refuses a second
+opening once the journal holds one (`ONE_OPENING_PER_JOURNAL`), whatever the count, before the order
+session and again at each frame. Cancels are never counted.
+
+**Its journal** is created once, by hand, offline, like the others:
+`python scripts/ibkr_paper_init_journal.py --config <order config naming paper-runtime-1>` creates
+`<state_dir>/ibkr_paper_orders/paper-runtime-1.submissions`. Its build record lives in its own
+evidence directory, `paper-runtime-1.evidence`; a record of `paper-test-3` never serves for it.
+
+**Who imports the order package for it.** Besides the package and its two scripts, ONE runtime
+module, `runtime/paper.py`, and only inside its functions, which run in paper mode only: a mock or
+shadow process never loads the package (`test_runtime_execution_core_and_read_only_adapter_do_not_load_the_order_package`).
+
+**Its binding, `IndexExitPaperBroker`** (`runtime_binding.py`, SDK-free), a subclass of
+`IbkrPaperBroker` for this experiment only (its constructor refuses any other caps). It declares
+`BrokerEnvironment.PAPER` and supports price conditions; `IbkrPaperBroker` itself is unchanged and
+still does neither. Every order, amendment and cancel goes through `PaperOrderSession.place`,
+`modify_condition` and `cancel`: the guard, its re-check before the frame, the journal and the
+wire permit. It maps the core's index condition to `IndexTrigger` on the session's resolved index
+only; hands the core an exit's condition only from the broker's own echo (both exits of the pair
+PreSubmitted or Submitted, listed and echoed exactly as sent); secures a sold exit's sibling or
+HALTS; cancels a pair's target before its stop; enforces the send-time deadline of an opening and
+cancels an unfilled entry at it; and refuses a second opening.
+
+**The session's additive lines for it** (none is a pinned seam signature; every other use of the
+session is exactly as before):
+
+- `sent_and_echo(order_id)`: reads only; what this session last sent for its own order, the
+  latest echo and whether the session counts it working;
+- `dry_check_exit(..., with_gone=())`: further orders judged gone with the one being cancelled (the
+  other exit of the pair); default none;
+- `exit_state(order_id)`: reads only, in memory; the order's status, what it filled and when a
+  fill report first arrived;
+- `journal_entries()`: reads only; the submission journal's lines;
+- `pre_send_check` (an attribute, `None` by default) and `SendRefused`: set by the binding only,
+  asked after the guard allowed a frame and before it is counted or sent; it can only refuse (a
+  HALT, a second opening, an opening past its deadline, an opening while a working order is
+  flagged by the reconciliation rule).
 
 ## Emergency stop
 

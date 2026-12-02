@@ -1,4 +1,4 @@
-# Runtime service (mock and shadow modes)
+# Runtime service (mock, shadow and paper modes)
 
 `src/tradingbot/runtime/` runs the pipeline as one restart-safe service:
 
@@ -8,9 +8,12 @@ source -> TklInterpreter -> mapping policy -> BrokerEventReplay.process -> SimBr
            lexicon)        not DIRECT)          gate_action, coordinator)                 dashboard
 ```
 
-Two modes are accepted, and in both every order, fill, position and the account are simulated by
-the strict `SimBroker`: `mode = "mock"` (a static invented market) and `mode = "shadow"` (real
-read-only IBKR paper quotes, see "Shadow mode" below). There is no route to an order-capable broker.
+Three modes are accepted. In two of them every order, fill, position and the account are simulated
+by the strict `SimBroker`: `mode = "mock"` (a static invented market) and `mode = "shadow"` (real
+read-only IBKR paper quotes, see "Shadow mode" below); neither has any route to an order-capable
+broker. The third, `mode = "paper"`, runs the same service on ONE named paper experiment's
+order-capable binding (`paper-runtime-1`); it is NOT authorized to run: the owner approves each
+session (see "Paper mode" below).
 
 ## Run it
 
@@ -19,6 +22,7 @@ PYTHONPATH=src python scripts/run_service.py --config ~/.config/tradingbot/runti
 PYTHONPATH=src python scripts/run_service.py --config runtime.toml --once
 PYTHONPATH=src python scripts/run_service.py --config runtime.toml --source replay:posts.jsonl
 PYTHONPATH=src python scripts/run_mock_service_demo.py      # invented posts, kill + restart
+PYTHONPATH=src python scripts/run_service.py --config <paper runtime config>  # paper: NOT authorized
 PYTHONPATH=src streamlit run dashboard/app.py                # page "Execution"
 ```
 
@@ -28,11 +32,13 @@ by `TRADINGBOT_RUNTIME_CONFIG` (default `~/.config/tradingbot/runtime.toml`).
 ## Config
 
 One TOML file; `config/runtime.example.toml` documents every key. Unknown keys, a missing required
-table (`paths`, `source`, `service`, `policy`, `execution`) or any mode other than `mock` or
-`shadow` refuse to start. **The config fails closed (review F4):** every size, cap, collar, freshness and timing value
+table (`paths`, `source`, `service`, `policy`, `execution`) or any mode other than `mock`, `shadow`
+or `paper` refuse to start. **The config fails closed (review F4):** every size, cap, collar, freshness and timing value
 the service uses must be written out, or the service refuses to start and names each missing key
-(`config.REQUIRED_KEYS`). Nothing that sizes or bounds an order runs on a default. Relative paths
-resolve against the config file.
+(`config.REQUIRED_KEYS`). Nothing that sizes or bounds an order runs on a default. Paper mode is the
+deliberate exception, the owner's to accept: it takes no `[risk]` table, its exit mode is a code
+constant, and the experiment's caps (code constants) bound every order it sends (see "Paper
+mode"). Relative paths resolve against the config file.
 
 * `[paths]`: `state_dir` (runtime, execution, replay and SimBroker SQLite files, `heartbeat.json`,
   `notifications.log`), `halt_file`, `mapping_file`.
@@ -55,6 +61,8 @@ resolve against the config file.
   heartbeat_stale_after_seconds` (alerting only), `[service]
   lockout_clear_requires_full_reconnect` (default `true`, see `docs/OPERATIONS.md`), `[mock]
   account, quotes` (a static simulated market).
+* `[paper]` (paper mode only, and required there): `order_config`, the private order config that
+  names the one experiment; see "Paper mode".
 * Optional `[risk]`: the owner's risk-gate table (`docs/RISK_GATES.md`). Absent (as shipped): the
   fixed cash baseline (long cash stock or ETF only; no borrowing, short sale, future, option or
   CFD). Present: complete or the service refuses to start (field paths only, never a value), and
@@ -302,7 +310,8 @@ the cursor. Unknown order outcomes are looked up again every cycle; an entry or 
 outcome is never resent (see `docs/EXECUTION_CORE.md`). While the halt file exists, nothing that could add exposure is
 submitted or amended, and posts are still journaled (`HALTED`). Working entry and add orders are
 cancelled, and protective orders are still resized to the position. A second service on the same
-state directory refuses to start: the execution store is locked.
+state directory refuses to start: the execution store is locked. Paper mode has a HALT of its own,
+stronger than the halt file: no cycle acts at all (see "Paper mode").
 
 **Alerts** (`runtime/alerts.py`): at the end of every cycle, also when the broker is down, the
 service derives every state that needs a human and alerts in that cycle: an entry of unknown
@@ -322,7 +331,8 @@ nothing unexplained; what changed meanwhile is adopted from broker evidence and 
 (`BROKER_RECONNECTED`).
 
 **Operator actions** (`scripts/tb_operator.py`, dashboard page *Exceptions*) are queued and applied
-at the start of the next cycle; see `docs/OPERATIONS.md`. Every publisher-driven REDUCE, CLOSE or MODIFY refused because the halt is engaged sends
+at the start of the next cycle; see `docs/OPERATIONS.md`. The tool refuses a paper config and any
+state directory a paper session used. Every publisher-driven REDUCE, CLOSE or MODIFY refused because the halt is engaged sends
 `HALTED_ACTION_REFUSED` naming the idea, action and order ref (identifiers and reason codes only). Post text is never stored; the journal keeps hashes, identities, reason codes and
 timestamps for every stage (published, received, interpreted, gate decided, submitted,
 acknowledged, filled).
@@ -474,6 +484,213 @@ placeholders before the first quote (a placeholder never counts; the current val
 how 2186 / 10090 / 10167 attach to a stream; how a TWS restart surfaces (socket close vs 1100) and
 how long reconnect takes; contract resolution for TLT with `exchange = "SMART"` and no primary
 exchange returning exactly one contract.
+
+## Paper mode (`paper-runtime-1`; NOT authorized to run)
+
+`mode = "paper"` runs the same service (source, interpreter, mapping policy, gateway, execution
+core, reconciliation, alerts) on ONE named paper experiment's ORDER-CAPABLE binding: the
+experiment `paper-runtime-1` (`caps.PAPER_RUNTIME_1`, docs/IBKR_PAPER_ORDERS.md). Its orders go to
+the paper account. Nothing here may run before the owner has merged it and approved the named
+session (the runbook at the end of this section). Code: `runtime/paper.py` (the assembly, the
+locks, the reconciliation rule) and `ibkr_orders/runtime_binding.py` (`IndexExitPaperBroker`).
+
+**What it trades.** Every rule of the staged experiment: one share of SPY at most, long only, a
+limit entry at the ask, and two exits that are market sales released by the broker when the index
+crosses their levels, held as one one-cancels-all pair. The setup is the committed paper mapping
+(`runtime.paper.MAPPING_FILE`), loaded only by its digest (`runtime.paper.MAPPING_SHA256`). It is
+the setup the owner approved for the index, with one share; an explicit entry price is held.
+
+**The locks.** The `[paper]` table is accepted only with `mode = "paper"`, and paper mode requires
+it. The private order config can only name the experiment, and paper mode accepts only
+`paper-runtime-1` (checked before the broker SDK is imported, by the binding and by the service).
+Paper mode refuses a what-if mapping, a candidate lexicon, any source but a local replay file, and
+any broker but this binding; every other mode refuses this binding, any order-capable paper
+binding and any broker that declares PAPER or LIVE. Every order, amendment and cancel the
+runtime can cause goes through the order session: the guard, its re-check immediately before the
+frame, the submission journal and the one-shot wire permit (cancels are never counted). There is
+no second way to the wire.
+
+**Config.**
+
+```toml
+mode = "paper"
+[paper]
+order_config = "~/.config/tradingbot/ibkr/paper_orders.toml"  # private; orders = "paper-runtime-1"
+[source]
+kind = "replay"
+file = "<private folder>/session-posts.jsonl"                  # the owner's own file, mode 0600
+[execution]
+expected_account = "<the paper account>"
+```
+
+There is no `[mock]`, `[shadow]` or `[risk]` table. The missing `[risk]` table is a deliberate
+exception to the fail-closed rule (F4), the owner's to accept: the risk gates measure an anchored
+stop from the stated level while the paper mapping measures it from the live index, so until the
+two agree the gates run their fixed cash baseline (the `RISK_GATES` journal line: a long cash ETF
+position passes, no account value is read) and the experiment's caps bound every order. Paper mode
+needs a state directory of its own: it refuses one that another mode used (or that shadow mode
+marked), and every other mode refuses one it used. Keep it, the order config's own state
+directory and the replay file outside the checkout: a file inside it makes the build unclean.
+
+**The replay file** is the instruction source, so it is held to the order config's rule: the
+user's own regular file, no symlink, not readable by others (0600). It is refused at start before
+any session opens, and at every poll a file that is not private is not read (the source fails and
+backs off; nothing is decided).
+
+**The build record.** Before any order session is built, `runtime.paper.build_broker` runs the
+adapter's check (`scripts/ibkr_paper_build_record.py`, `check_record`) on this checkout's record in
+the experiment's OWN evidence directory, `<order state_dir>/ibkr_paper_orders/paper-runtime-1.evidence/build-<commit>.json`.
+No record, another commit or tree, a dirty checkout (an ignored file under `src` or `scripts`
+included), another Python, broker SDK or `tradingbot`, or a suite that did not complete between
+the previous session's close and today's open: refused (`BUILD REFUSED`), nothing connected. A
+record of `paper-test-3` never serves. The service writes no bytecode (`scripts/run_service.py`
+sets `sys.dont_write_bytecode`).
+
+**What the session's approval names.** At start the runtime records `PAPER_SESSION_INPUTS` (the
+journal, the store, and the start message of `run_service.py`): the SHA-256 of the runtime config
+as it was read and parsed, of the lexicon as parsed, of the replay file as it is at start, and of
+the committed mapping.
+
+**Exit mode.** The bounded one of the paper experiments (`runtime.paper.EXECUTION_OVERRIDES`): the
+protective exits are DAY orders (they lapse at the close, so a share still held then is unprotected
+overnight); a close is a SELL limit at the fresh bid; a close still working after its validity is
+cancelled and confirmed, never resent.
+
+**Protection comes from the broker's echo.** An exit is handed to the execution core with its
+condition only when the broker listed it in this read, its latest open-order echo is exactly what
+was sent (the order's side, type, quantity and parent; the condition; both flags; the group and
+its type), and the pair's other exit is listed, echoed exactly too, and PreSubmitted or Submitted.
+An Inactive, PendingCancel or PendingSubmit exit protects nothing. Otherwise the core reports the
+share unprotected (`UNPROTECTED_POSITION`), exactly as for any position. What was sent survives a
+restart in `paper_sent_orders.json` (state directory, no account in it, written durably); without
+it the share is reported unprotected, and an unreadable record refuses the start.
+
+**The sibling exit.** Once either exit of the pair has reported any fill, the other is a market sale
+that would open a short if it fired. The broker must cancel it within `SIBLING_WAIT_SECONDS` of the
+fill's receipt; otherwise the binding cancels it; either way a read must then show it gone from the
+open orders and Cancelled in the completed orders (`PAPER_SIBLING_SECURED`). Every call of the
+binding looks at the exits first, and between two cycles the runtime looks every
+`WATCH_SECONDS`. When the cancel cannot be confirmed, or both exits sold, the runtime HALTS (below).
+
+**The cancels of a publisher close.** The core cancels the stop first; the binding cancels the
+pair's target first and confirms it, and only then dry-checks and cancels the stop. A target not
+confirmed cancelled leaves the stop untouched; the stop's cancel failing after the target's leaves
+the share with its stop. A cancel is never refused by the submission cap. What the cap does refuse
+once it is used up is the closing limit itself, so the exit dry check then keeps both exits.
+
+**Timing.** The index's age is measured at the read's own observation (its snapshot's time less
+the last's exchange time), as the execution quote's sides are. The index is read once per decision
+(and once per cycle), through a short window (`INDEX_STREAM_SECONDS`). An opening has a send-time
+deadline: the earliest of the post's publication plus its signal-age limit, the index value's own
+time plus its age limit, and the execution quote's older side plus its age limit. The binding checks
+it before the order session and again before each frame; past it, nothing is sent. An entry still
+unfilled at that deadline is cancelled and confirmed (`PAPER_ENTRY_CANCELLED_AT_DEADLINE`), by the
+binding at its next call or between cycles; the deadline is kept for a restart
+(`paper_entry_deadlines.json`). Without that rule the core cancels a working entry at its first
+cycle after the publication plus its validity; that rule stays as the backstop.
+
+**One opening per journal** (the lead's decision, the owner's to reverse). Once the experiment's
+submission journal holds an opening, a second opening is refused (`ONE_OPENING_PER_JOURNAL`),
+whatever the count, by the binding and again at each frame. The cap alone would let a second
+bracket through after an index-fired exit or an unfilled entry.
+
+**The reconciliation rule.** Every working order of the experiment while the ledger or the broker
+holds no share is an open exception (`PAPER_WORKING_ORDER_WHILE_FLAT`) naming the order and, for a
+sale, saying to cancel it in TWS at once; while one is open no opening is sent. The entry the core
+is working, unfilled, and its exits (held by the broker until it fills) are not counted. The
+product itself cancels such an order only when one exit of the pair has sold (the sibling exit,
+above); when the reads disagree (the share sold by hand while the exits work), it cancels nothing
+and the owner acts in TWS. The exception resolves when the order is gone.
+
+**HALT.** When a sold exit's sibling cannot be confirmed cancelled, or both exits sold, the binding
+writes the marker `PAPER_HALT` in the runtime's state directory, with the text of what happened.
+From then on no cycle acts: no broker call at all, no post read; the binding refuses every
+placement, amendment and cancel; the order session refuses every frame. The alert `PAPER_HALT`
+names the order and says to cancel it in TWS at once; it is notified at once and again on the
+re-alert schedule. A restart stays halted. Only the owner clears it, the service stopped, by
+removing the marker after the account has been put right by hand (the runbook).
+
+**What the product does today, unchanged (decision 7; the owner may rule).** An unfilled close
+leaves the share unprotected and reported so (the exits were cancelled for it and are not placed
+again). A stop change after a restart is refused and the earlier level stands (the session amends
+only orders it placed). A publisher close older than the signal-age limit is blocked while the
+publisher's idea is recorded closed; nothing in the product will close that share.
+
+**Files and tools.** In the runtime's state directory: the usual stores, `paper_sent_orders.json`,
+`paper_entry_deadlines.json` and, when halted, `PAPER_HALT`. In the order config's state directory:
+the experiment's submission journal (`scripts/ibkr_paper_init_journal.py`, once) and its evidence
+directory with the build record. `scripts/tb_operator.py` refuses a paper config and any state
+directory a paper session used: there is no operator tool in paper mode, TWS is the tool. The
+lifecycle view and the dashboard's coverage views use the ordinary mapping loader, which refuses
+the paper mapping: in paper mode they are empty.
+
+### Running a `paper-runtime-1` session (runbook)
+
+**Before the first session of this path.** The first supervised session of the staged experiment
+(`paper-test-3`) must have shown each of these; if any failed or was not observed, this path must
+not run:
+
+- the paper account accepts market SELL orders conditioned on the index (trigger method "Last"),
+  and the held children are PreSubmitted, not Inactive;
+- the broker's echo carries every compared field identically (the direction flag included), and
+  keeps the parent, quantity, order type and side while the children are held and after the
+  parent fills;
+- an index-fired release on the index's last, filled at market;
+- the one-cancels-all group cancels the sibling, with its Cancelled status observed and timed, and
+  what a manual cancel of one exit does to the other;
+- an amendment of a level confirmed by echo, the old level gone;
+- the index at market-data type 1 with its own last-trade time; how fresh that time is, how long a
+  read takes, and the execution quote's ages;
+- the DAY expiry of conditional children at the close;
+- full echoes and executions at a reconnect;
+- the account flat at the end, with no working order of any experiment.
+
+**The day before, after the close.** On the session's clean, pinned checkout: run and record the
+full suite with the broker SDK, `scripts/ibkr_paper_build_record.py record --log <a new file
+outside the checkout> --out <order state_dir>/ibkr_paper_orders/paper-runtime-1.evidence/build-<commit>.json`
+(the experiment's own evidence directory, above). The runtime's state directory, the order config's state directory,
+the replay file and the suite's log all live outside the checkout. Create the experiment's journal
+once (`scripts/ibkr_paper_init_journal.py --config <order config>`).
+
+**Before the start.**
+
+- In TWS: the account holds no SPY share and no order of any experiment works, the staged
+  experiment's included.
+- The clock is synchronised (network time on): the index's freshness is measured against it, and
+  a clock running behind exchange time would hide stale data.
+- The replay file is empty or holds only this session's posts, private (mode 0600), the owner's
+  own.
+- The alert channel is watched for the whole session: `PAPER_HALT`,
+  `PAPER_WORKING_ORDER_WHILE_FLAT`, `UNPROTECTED_POSITION`, the broker alerts and the heartbeat.
+- Start the service (`scripts/run_service.py --config <paper runtime config>`). Its start message
+  prints the session inputs; the approval names exactly those digests. Any `BUILD REFUSED` or
+  replay-file refusal: do not start.
+
+**During the session.**
+
+- No opening is written to the replay file after the entry cutoff, 15:30 New York; by 15:50 New
+  York the share is closed (a publisher close in the replay file, or by hand, exits first).
+- Avoid restarts while a share is held: after one, a stop change is refused and the earlier level
+  stands.
+- Any manual close in TWS: cancel both exits first, confirm them Cancelled, then sell.
+
+**The three unchanged behaviours, by hand in TWS (exits first).**
+
+- An unfilled close (the share reported unprotected, both exits already gone): place a stop or
+  sell the share in TWS.
+- A stop change after a restart (refused; the earlier level stands): accept the earlier level, or
+  cancel both exits and close in TWS.
+- A late publisher close (blocked; the idea recorded closed): cancel both exits in TWS, confirm
+  them Cancelled, then sell the share.
+
+**HALT** (the alert `PAPER_HALT`). At once, in TWS: cancel the order the alert names; check the
+position (a negative one is a short: buy it back) and that no order of the experiment works. Then
+stop the service, keep the state directories for the record, and only then remove `PAPER_HALT` from
+the runtime's state directory. With one opening per journal the session is over; another needs a
+new approval.
+
+**After the session.** The account flat, no working order of any experiment; keep the journal, the
+evidence and the runtime's state directory.
 
 ## Possibly not the publisher's own entry (candidate, default off)
 

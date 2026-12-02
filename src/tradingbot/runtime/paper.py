@@ -1,0 +1,263 @@
+"""``mode = "paper"``: the runtime on ONE named paper experiment (DECIDED 72; NOT authorized to run).
+
+The owner merges this and approves each paper session. The service is the same as in mock and
+shadow mode (source -> interpreter -> mapping policy -> gateway -> execution core); only the
+broker differs: the order-capable binding of the experiment ``paper-runtime-1``
+(``IndexExitPaperBroker``) on a ``PaperOrderSession`` built from the private order config, which
+can only NAME the experiment. Every order passes the session's guard, its wire re-check and the
+submission journal (no second way to the wire).
+
+This module is the ONLY place in the runtime that names the order package, and it imports it
+only inside its functions, which run in paper mode only: a mock or shadow process never loads it.
+
+The narrow openings, each THE OWNER'S DECISION to accept:
+
+* the mapping: the ONE committed file ``config/paper_runtime_1_sp500.toml``, loaded by content
+  (``MAPPING_SHA256``): the approved S&P 500 setup with one share. A what-if file stays unloadable
+  by any service; the what-if-only keys stay refused in every other mode, service and file;
+* the service: ``mode = "paper"`` runs only on that binding (environment PAPER, the experiment's
+  caps), only from a local replay file, never with a what-if mapping or a candidate lexicon; and
+  every OTHER mode refuses that binding, any order-capable paper binding and any broker declaring
+  PAPER or LIVE (``order_capable_problem``);
+* the exit mode: the bounded one of the paper experiments (``EXECUTION_OVERRIDES``): protective
+  orders DAY, a close as a SELL limit at the fresh bid, cancelled after ``EXIT_VALIDITY_SECONDS``
+  unfilled and never resent.
+"""
+from __future__ import annotations
+
+import hashlib
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+from tradingbot.execution.broker import BrokerEnvironment, TimeInForce, broker_environment
+from tradingbot.runtime.mapping import PAPER_MODE, MappingPolicy
+from tradingbot.runtime.sources import PrivateFileError, ReplayFileSource, read_private_file
+
+EXPERIMENT_NAME = "paper-runtime-1"
+REPO = Path(__file__).resolve().parents[3]
+MAPPING_FILE = REPO / "config" / "paper_runtime_1_sp500.toml"
+# The committed paper mapping's SHA-256: changing the file needs this constant changed (review).
+MAPPING_SHA256 = "aa182c3881099de84b16cfa839b579c4a18aaa43806c0ec6822cd1d1e816faf5"
+# The bounded exit mode of the paper experiments (the order package's experiment module:
+# exit_price_policy TOUCH, exit_validity_seconds = CLOSE_WAIT_SECONDS, DAY protection). Written out
+# here because that module needs the broker SDK; a test asserts the two agree.
+EXIT_VALIDITY_SECONDS = 10.0
+EXECUTION_OVERRIDES = {"protective_tif": TimeInForce.DAY, "exit_price_policy": "TOUCH",
+                       "exit_validity_seconds": EXIT_VALIDITY_SECONDS}
+# Environments a broker outside paper mode may never declare: an account that trades.
+_TRADING_ENVIRONMENTS = (BrokerEnvironment.PAPER, BrokerEnvironment.LIVE)
+_BINDING_MODULE = "tradingbot.ibkr_orders.broker"  # where every order-capable binding derives from
+
+
+class PaperStartRefused(ValueError):
+    """Paper mode cannot start as configured (nothing was sent)."""
+
+
+def load_mapping(path: str | Path) -> MappingPolicy:
+    """The experiment's committed mapping, identified by content (refused otherwise)."""
+    return MappingPolicy.for_paper_experiment(path, experiment=EXPERIMENT_NAME,
+                                              sha256=MAPPING_SHA256)
+
+
+def order_capable_problem(mode: str, broker) -> str | None:
+    """Every mode but paper: never an order-capable paper binding, never a broker that declares
+    PAPER or LIVE (so mock mode with a what-if allowance can never reach a paper session). Reads
+    the order package only if the process has already loaded it (a binding cannot exist
+    otherwise): a mock or shadow process never loads it here."""
+    if mode == PAPER_MODE:
+        return None
+    env = broker_environment(broker)
+    if env in _TRADING_ENVIRONMENTS:
+        return f"mode {mode!r} never runs on a broker that declares {env.value}"
+    binding = sys.modules.get(_BINDING_MODULE)
+    if binding is not None and isinstance(broker, binding.IbkrPaperBroker):
+        return f"mode {mode!r} never runs on an order-capable paper binding"
+    return None
+
+
+def service_problem(*, broker, source, allow_what_if_mapping: bool,
+                    allow_candidate_lexicon: bool) -> str | None:
+    """Why the runtime service may not run in paper mode with these, or None."""
+    if allow_what_if_mapping:
+        return "a what-if mapping never runs in paper mode"
+    if allow_candidate_lexicon:
+        return "a candidate lexicon never runs in paper mode"
+    if not isinstance(source, ReplayFileSource):
+        return "paper mode reads its instructions from a local replay file only"
+    from tradingbot.ibkr_orders.caps import EXPERIMENTS
+    from tradingbot.ibkr_orders.runtime_binding import IndexExitPaperBroker
+    if (not isinstance(broker, IndexExitPaperBroker)
+            or broker.experiment is not EXPERIMENTS.get(EXPERIMENT_NAME)
+            or broker_environment(broker) is not BrokerEnvironment.PAPER):
+        return f"paper mode runs on the {EXPERIMENT_NAME} paper binding only"
+    return None
+
+
+# THE BUILD RECORD (the owner's rule for order-capable runs; the review's section 8): the adapter's
+# helper, whose ``check`` the experiment script runs before an order-capable stage. Paper mode runs
+# it in ``build_broker``, before any order session is built, for paper-runtime-1's OWN record.
+BUILD_RECORD_SCRIPT = REPO / "scripts" / "ibkr_paper_build_record.py"
+_BUILD: list = []  # the helper, loaded once by path
+
+
+def _build_record():
+    if not _BUILD:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ibkr_paper_build_record",
+                                                      BUILD_RECORD_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _BUILD.append(mod)
+    return _BUILD[0]
+
+
+def build_record_path(cfg, commit: str) -> Path:
+    """Where paper-runtime-1's record of ``commit`` lives: its OWN evidence directory under the
+    order config's state directory (a record of paper-test-3 lives in that experiment's and never
+    serves here)."""
+    from tradingbot.ibkr_orders.counter import JOURNAL_DIR
+    return cfg.state_dir / JOURNAL_DIR / f"{EXPERIMENT_NAME}.evidence" / f"build-{commit}.json"
+
+
+def build_problem(cfg) -> str | None:
+    """Why this build may not run paper mode now, or None: the record of THIS checkout's commit
+    in paper-runtime-1's evidence directory, checked by the adapter's ``check_record`` against
+    this checkout (clean, ignored files under ``src`` and ``scripts`` included) and THIS process
+    (its Python, the broker SDK and the ``tradingbot`` it imported), with the one date rule.
+    Reads git and one file; no socket."""
+    helper = _build_record()
+    try:
+        commit = helper.current_build(helper.REPO)["commit"]
+        record = helper.read_record(build_record_path(cfg, commit))
+    except helper.BuildRefused as exc:
+        return f"{exc} (record this build first: docs/RUNTIME.md, paper mode)"
+    problems = helper.check_record(record, helper.REPO, datetime.now(UTC),
+                                   helper.runtime_facts())
+    return "; ".join(problems) or None
+
+
+# What the binding sent, kept across restarts (the runtime's own state directory; no account).
+SENT_RECORD = "paper_sent_orders.json"
+# The HALT marker (correction round 1, the review's section 4): written by the binding when an
+# index exit sold the share and its sibling could not be confirmed cancelled (or both sold). While
+# it exists no cycle acts and nothing is sent; only the owner removes it, the service stopped.
+PAPER_HALT_FILE = "PAPER_HALT"
+# The reconciliation rule: a working order of the experiment while the ledger or the broker holds
+# no share is an open exception of this kind (the execution store), and no opening is sent while
+# one is open. The text names the order and, for a sale, says to cancel it in TWS at once.
+WORKING_WHILE_FLAT = "PAPER_WORKING_ORDER_WHILE_FLAT"
+WATCH_SECONDS = 0.05  # between cycles the runtime looks at the exits this often (in memory)
+
+
+def replay_file_sha256(path: str | Path) -> str:
+    """THE REPLAY FILE (the review's section 1): in paper mode the instruction source, so held to
+    the order config's own rule: the user's own regular file, no symlink, not readable by others
+    (0600); refused otherwise (``PaperStartRefused``). Returns the SHA-256 of the bytes read
+    through the checked descriptor (the file as it is now)."""
+    try:
+        return hashlib.sha256(read_private_file(path)).hexdigest()
+    except PrivateFileError as exc:
+        raise PaperStartRefused(f"the replay file {exc}") from None
+    except OSError as exc:
+        raise PaperStartRefused(f"the replay file {path} cannot be read: "
+                                f"{type(exc).__name__}") from None
+
+
+def session_inputs(config, *, lexicon_sha256: str | None, replay_sha256: str) -> dict:
+    """What the session's approval names (the review's section 1): the SHA-256 of the runtime
+    config as it was read and parsed (None: not read from a file), of the lexicon as parsed (None:
+    no lexicon), of the replay file at start, and the committed mapping's."""
+    return {"experiment": EXPERIMENT_NAME,
+            "runtime_config_sha256": getattr(config, "source_sha256", None),
+            "lexicon_sha256": lexicon_sha256, "replay_file_sha256": replay_sha256,
+            "mapping_sha256": MAPPING_SHA256}
+
+
+def anchor_limits(mapping: MappingPolicy) -> dict[str, float]:
+    """The anchored entry's three age limits in the committed paper mapping (its one family): the
+    signal's, the index value's and the execution quote's. The binding's send-time deadline of an
+    opening is the earliest of each observation plus its limit."""
+    anchors = [e.entry_anchor for e in mapping.entries.values()
+               if getattr(e, "entry_anchor", None) is not None]
+    if len(anchors) != 1 or anchors[0].max_reference_last_age_seconds is None:
+        raise PaperStartRefused("the paper mapping must anchor exactly one family by the index's "
+                                "last")
+    a = anchors[0]
+    return {"signal": float(a.max_signal_age_seconds),
+            "index": float(a.max_reference_last_age_seconds),
+            "quote": float(a.max_quote_age_seconds)}
+
+
+def working_while_flat(coordinator, broker) -> list[tuple[str, str]]:
+    """THE RECONCILIATION RULE of paper mode: (order reference, text) of every working order of the
+    experiment while the ledger or the broker's position holds no share. Not counted: the
+    execution core's own entry while it works unfilled (or of unknown outcome) and that entry's
+    exits, held by the broker until it fills (they cannot fire before). READS the broker (its
+    open orders and positions); raises ``BrokerError`` when a read fails (nothing concluded)."""
+    from tradingbot.execution.broker import OrderSide
+    from tradingbot.execution.store import UNRESOLVED_STATES, IntentState
+    from tradingbot.models import Action
+
+    rows = broker.experiment_orders()
+    pinned = broker.experiment_contract_id()
+    held_broker = sum(p.quantity for p in broker.positions() if p.contract.con_id == pinned)
+    held_ledger = sum(p.quantity for p in coordinator.ledger() if p.quantity > 0)
+    if held_broker > 0 and held_ledger > 0:
+        return []
+    ex = coordinator.store
+    entries = {i.order_ref for i in ex.intents(UNRESOLVED_STATES | {IntentState.WORKING})
+               if i.action in (Action.OPEN, Action.ADD) and ex.filled_quantity(i.order_ref) == 0}
+    who = "the broker" if held_broker <= 0 else "the ledger"
+    out = []
+    for s in rows:
+        if s.order_ref in entries or (s.parent_ref is not None and s.parent_ref in entries):
+            continue
+        what = f"order {s.order_id} ({s.order_ref}: {s.action} {s.total_quantity} {s.order_type})"
+        if s.action == OrderSide.SELL.value:
+            text = (f"{what} works while {who} holds no share: if it fires it sells a share that "
+                    f"is not held (a short). CANCEL ORDER {s.order_id} IN THE TWS WINDOW AT ONCE")
+        else:
+            text = (f"{what} works while {who} holds no share and it is not the entry the "
+                    f"execution core is working: CANCEL ORDER {s.order_id} IN THE TWS WINDOW")
+        out.append((s.order_ref or f"order:{s.order_id}", text))
+    return out
+
+
+def build_broker(order_config: Path, *, state_dir: Path, session_factory=None):
+    """The assembly of paper mode (``runtime.app.build_service``): the private order config
+    (``load_order_config``: 0600, owner, paper only; it must name ``paper-runtime-1``), the BUILD
+    RECORD (``build_problem``: this checkout's record in paper-runtime-1's own evidence directory;
+    refused otherwise, before any session), the order session (exactly ``PaperOrderSession``;
+    ``session_factory`` is a test seam whose result must still be one), connected (identity gate,
+    order-mode check, contract, baseline), then the binding (the index resolved once; what it
+    sends recorded in ``state_dir``). Anything that fails disconnects the session."""
+    from tradingbot.ibkr_orders.config import load_order_config
+    from tradingbot.ibkr_orders.runtime_binding import IndexExitPaperBroker
+
+    cfg = load_order_config(order_config)
+    if cfg.experiment.name != EXPERIMENT_NAME:
+        raise PaperStartRefused(f"the order config names {cfg.experiment.name!r}; paper mode runs "
+                                f"{EXPERIMENT_NAME!r} only")
+    from tradingbot.ibkr_orders.session import PaperOrderSession  # the broker SDK, from here on
+
+    problem = build_problem(cfg)  # before any session: this experiment's own build record
+    if problem:
+        raise PaperStartRefused(f"BUILD REFUSED: {problem}")
+    session = (session_factory or PaperOrderSession)(cfg)
+    if not isinstance(session, PaperOrderSession):
+        raise PaperStartRefused("paper mode runs on a PaperOrderSession only")
+    try:
+        session.connect()
+        return IndexExitPaperBroker(session, sent_record=Path(state_dir) / SENT_RECORD,
+                                    halt_file=Path(state_dir) / PAPER_HALT_FILE)
+    except BaseException:
+        session.disconnect()
+        raise
+
+
+__all__ = ["BUILD_RECORD_SCRIPT", "EXECUTION_OVERRIDES", "EXIT_VALIDITY_SECONDS", "EXPERIMENT_NAME",
+           "MAPPING_FILE", "MAPPING_SHA256", "PAPER_HALT_FILE", "PAPER_MODE",
+           "WORKING_WHILE_FLAT", "PaperStartRefused", "anchor_limits", "build_broker",
+           "build_problem", "build_record_path", "load_mapping", "order_capable_problem",
+           "replay_file_sha256", "service_problem", "session_inputs", "working_while_flat"]
