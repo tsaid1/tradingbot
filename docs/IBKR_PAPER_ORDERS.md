@@ -6,7 +6,8 @@ owner's explicit, separate authorization of one bounded experiment and an indepe
 
 | Module | SDK? | Purpose |
 |---|---|---|
-| `caps.py` | no | `PAPER_TEST_1`, `PAPER_TEST_2`: the experiment caps, as code constants |
+| `caps.py` | no | `PAPER_TEST_1`, `PAPER_TEST_2`, `PAPER_TEST_3`: the experiment caps, as code constants |
+| `conditions.py` | no | paper-test-3: the index trigger, the wire condition and the echo as plain records; `index_exit_spec`, `echo_differences` |
 | `config.py` | no | `load_order_config`: the read-only config plus the hand-written `orders` entry |
 | `guard.py` | no | `order_guard(order, ctx) -> ALLOW / Refusal(reason)`: pure, no I/O |
 | `counter.py` | no | durable, fsync'd, `flock`ed, hash-chained submission journal; `init_journal` |
@@ -14,6 +15,8 @@ owner's explicit, separate authorization of one bounded experiment and an indepe
 | `broker.py` | no | `IbkrPaperBroker`: the execution core's `Broker` protocol |
 | `session.py` | **yes** | `PaperOrderSession(IbkrSession)`, `_OrderClient`, `_OrderGuardedConnection` |
 | `experiment.py` | **yes** | the staged experiments and their stage plans (`scripts/ibkr_paper_experiment.py`) |
+| `index_orders.py` | **yes** | paper-test-3: the SDK order with its price condition and group (`sdk_order`, `place_request`); the echo read back (`read_echo`) |
+| `paper_test_3.py` | **yes** | paper-test-3's stages and its abort (plan in `experiment.py`) |
 
 The read-only `IbkrSession` is unchanged and still cannot send an order message. The order code
 lives in this separate package; the read-only package's AST test still forbids order names there.
@@ -601,6 +604,420 @@ also needs 61 minutes of liquid hours left (60 plus the 30 s hold, rounded up).
 Before stage 2 and again before stages 3 and 4: the full suite with the SDK at the exact commit, as
 for `paper-test-1`, recorded beside `paper-test-2.evidence/`; the TWS API message log on at Detail
 level and the state of "Bypass Order Precautions for API orders" recorded.
+
+## `paper-test-3` (DECIDED 71 and 72): one SPY share with index-fired protection, defined in code, NOT authorized
+
+**Nothing here may run.** `paper-test-3` is an experiment definition only. Running any stage needs
+the owner's merge of this code after an independent review, then the owner's ONE approval of the
+named session (below). The owner's decision 72 is read as the go-ahead to BUILD it; he has not
+ruled in words on the four points below, which are his merge decision.
+
+**The four points for the owner's merge decision**
+
+1. **New cap: order value 1,000 USD per order** (was 150 USD). A limit order: quantity x limit.
+   The conditional market SELL has no price: it is judged at the live SPY bid read for that very
+   submission (`PaperOrderSession.market_quote`: market-data type 1, labelled LIVE, both sides
+   present, bid not above ask, each side at most 3 s old by the read-only adapter's own per-side
+   times). **Changed after the independent review (the lead's decision; the owner accepts or
+   reverses it at merge):** such a SELL protects a bracketed BUY or reduces a held long, so it can
+   only reduce exposure, and it is never refused solely because no usable quote exists. Without
+   one, a bracket child (placed with its entry, or amended later) is valued at its BUY parent's
+   limit, and an exit of a held share placed again without a parent at the price this
+   experiment's own entry filled at (`guard.market_sell_value`). Every other refusal stays: no
+   held share and no parent, more than the share, the condition and group rules, and the cap
+   itself against that value. A market SELL with no value at all is refused
+   (`MARKET_PRICE_UNKNOWN`). As first built, a protective exit could be refused for want of a
+   quote, in the very moment the fallback had to put protection back.
+2. **New cap: order types LMT, and MKT ONLY as a SELL that carries the one allowed condition and
+   either is a protective child no larger than its BUY parent or reduces a held long.** A BUY is a
+   limit, always (`BUY_NOT_LIMIT`). No stop order in this experiment.
+3. **New cap: 13 submissions** (1 + 3 + 9). Every PLACE_ORDER counts, amendments included.
+4. **Stage 4's exit is the trigger:** the stop exit's level is moved above the live index on
+   purpose so that the broker releases the market sale. If no release is seen in 20 s, the
+   fallback (a usable quote read first, while the exits still work; then both exits cancelled and
+   confirmed and a limit close at that bid, two attempts) normally ends the account flat, and the
+   stage is NOT passed.
+
+### The caps (`caps.PAPER_TEST_3`)
+
+| Cap | Value |
+|---|---|
+| Instrument | SPY, STK, USD, SMART with primary exchange ARCA; the conId the session itself resolves |
+| Size | 1 share per order; 1 share net, counting working buys; long only |
+| Order value | 1,000 USD per order (point 1 above: a conditional market SELL at the live bid, else its parent's limit or the entry's fill price) |
+| Order types | LMT; MKT only as the conditional protective SELL (point 2 above) |
+| Conditions | at most ONE per order and only this one: a price condition on the S&P 500 index (SPX, IND, CBOE, USD; the conId the session resolves with its own lookup, exactly one match or the stage refuses), fired by its LAST price (trigger method 2, "Last", from `ibapi/order_condition.py`); `conditionsCancelOrder` false and `conditionsIgnoreRth` false, both sent with explicit presence; `conditionsIncludeOvernight` left absent (the SDK refuses to send it below server version 226); no other condition type, no conjunction |
+| One-cancels-all | only the two exits of one entry, one group named `paper-test-3:<entry ref>.OCA`, type 1 (`ocaType` "1 = CANCEL_WITH_BLOCK" in `ibapi/order.py`, the only place the SDK names it) |
+| Submissions | 13 (point 3 above) |
+| Time | DAY; regular hours only (`outsideRth` false, the broker-reported liquid hours); no stage 2, 3 or 4 starts at or after 15:00 New York; stages 2 and 3 need 60 minutes of liquid hours left, stage 4 61 |
+
+The three caps fields added for this experiment (`index_condition`, `oca_type`,
+`market_quote_max_age_seconds`) are left out of the caps digest while at their defaults, so the
+digests and journal headers of `paper-test-1` and `paper-test-2` are byte for byte what they were
+(test `test_the_earlier_experiments_caps_and_digests_are_unchanged`). The journal format is
+unchanged: a conditional order's line records its side, quantity, type and parent, not its
+condition; the stage evidence records the condition as sent and as echoed.
+
+### The guard and the wire
+
+Every order still passes `order_guard` immediately before its PLACE_ORDER and the wire re-check.
+New refusals, each refused for `paper-test-1` and `paper-test-2` exactly as before (a market order
+there is still `MARKET_ORDER`; any condition is `CONDITION_NOT_ALLOWED`, and the wire refuses the
+condition field):
+
+| Code | Refused when |
+|---|---|
+| `CONDITION_NOT_ALLOWED` | the experiment's caps allow no condition |
+| `CONDITION_COUNT` | more than one condition |
+| `CONDITION_KIND` | not a price condition fired by the last price, or the cancel-order or outside-hours flag set |
+| `CONDITION_CONTRACT` | not on the index this session resolved, or no index resolved |
+| `CONDITION_LEVEL_INVALID` | the level is not positive or not on the index's tick (never rounded) |
+| `MARKET_WITHOUT_CONDITION` | a market SELL without the condition |
+| `MARKET_NOT_PROTECTIVE` | a conditional market SELL with no BUY parent and nothing held (it would open a short) |
+| `MARKET_PRICE_UNKNOWN` | a conditional market SELL with no value: no live two-sided SPY quote at most 3 s old for this submission, and neither a bracket child with a known BUY parent limit nor an exit of a held share with a known entry fill price |
+| `OCA_INVALID` | a group that is not exactly the two SELL exits of one entry, of the same quantity, children of the same parent, named and typed as above; or a bracket of two exits without the group |
+| `CONDITIONAL_MODIFICATION_INVALID` | an amendment of a conditional order that changes anything but its condition's level (side, quantity, type, group, parent, direction, trigger); and (the session's own check, made again immediately before the frame) an amendment of an exit whose sibling, another order of this client with the same parent, has reported a fill |
+
+The wire check (`session._wire_check`) re-checks the decoded PLACE_ORDER for this experiment:
+at most one condition, of type price, on the resolved index's conId and CBOE, with a direction,
+a positive level and trigger method 2; both condition flags present and false; a market order only
+as a SELL with exactly one condition and no price; a group only on a SELL child, named from the
+experiment's prefix, of type 1. When a SELL is judged against the other working SELLs (no more
+than the position less those), a working SELL is netted as its one-cancels-all sibling, and two
+such siblings count once, only when they are children of the same parent AND in the same
+non-empty group (the earlier experiments, whose caps define no group type, keep "the same
+parent"). `IbkrPaperBroker` is unchanged: `supports_price_conditions()` is False and `submit`
+refuses a condition. The interface for the runtime connection is described in `conditions.py`
+and `index_orders.py` (and outside the repository in `orchestration/paper3/INTERFACE.md`).
+
+### What is echoed, and how it is compared
+
+From the SDK source (`decoder.py` `processOpenOrderMsgProtoBuf`): TWS's OPEN_ORDER protobuf
+message reaches `EWrapper.openOrderProtoBuf` first (the raw message, field presence intact), then
+`decoder_utils.decodeOrder` builds the SDK order: one `PriceCondition` per condition of type 1,
+each field set only when present (else the constructor's `None`); the order's condition flags and
+`ocaType` only when present (else False and 0). After every submission and amendment, the stage
+takes the FIRST such message for the order that arrives by callback (not in a lookup's reply)
+within the acknowledgement wait and compares it with what was sent: the order's side, type,
+quantity and parent; the number of conditions, each condition's type, index conId, exchange,
+level, direction and trigger method; the cancel-order, outside-hours and overnight flags (the
+overnight flag is never sent, so the SDK's False is expected); the group's name and type. An
+absent direction is a difference (the SDK reads `None`). A missing or different echo fails the
+stage, with both sides in the evidence (`echo` / `echoes` / `amendments`), and the raw message's
+field presence beside it (`session_diagnostics.condition_echoes`, `wire`). An absent cancel-order
+or outside-hours flag reads as the SDK's False, the same as sent, so the comparison cannot see
+it: a flag sent explicitly that the broker's message does not carry is reported on its own line
+of the capability table (`FLAGS`: `SHOWN`, `ABSENT IN THE ECHO` or `NOT SHOWN`), never as a
+failure; it is a question the session answers.
+
+### The stages (`experiment.PAPER_TEST_3_PLAN`, `paper_test_3.py`)
+
+Each stage is one command, runs once, writes one evidence file and stops, as for `paper-test-2`
+(the previous stage must have passed; a passed stage never repeats; a stage that submitted never
+repeats). The acknowledgement rule is `paper-test-2`'s HALT.
+
+| Stage | Command | Passes only if | Count |
+|---|---|---|---|
+| 0 | `stage0-refusal` | as `paper-test-1` stage 0 (Read-Only API ON: order mode refuses) | 0 |
+| 1 | `stage1-lookups` | reads only: the four lookups complete; SPY 0 and no working order of any client; SPX resolved, exactly one match; a LIVE SPY quote (type 1, both sides at most 3 s old) and a LIVE SPX last (type 1) whose own timestamp is at most 5 s old. Repeatable until it passes. It also records, without judging them, the index's conId and minimum tick (`index_contract`) and its prints over 10 s, each with its own time (`index_cadence`): **the owner compares that conId with the one the read-only quote check showed** (no expected conId is written in the code) and looks at the cadence the trigger of stage 4 will rely on | 0 |
+| 2 | `stage2-conditional-single` | ONE unfillable BUY of one share, a limit at 80% of the bid (a fifth under it, rounded down to the tick; changed after the review, below), carrying the condition "the index at or BELOW its live last less a tenth" (false and far away, the same distance as the specification's "above"; changed after the review, below): acknowledged by callback (openOrder and orderStatus naming this client) within 5 s; the echo shows the condition exactly as sent, its direction included; its cancel confirmed by a later read; no execution; no share held | 1 |
+| 3 | `stage3-conditional-bracket` | an unfillable BUY of one share, a limit at 90% of the bid (a tenth under it; it carries no condition), as a parent (not transmitted until the last child), with two children in one group: SELL 1 SPY at market when SPX is at or below its live last - 3%, and at or above + 3%. All three acknowledged by callback; both children echo their condition and their group; the parent cancelled and confirmed; THEN 5 s of waiting, sending and reading nothing, before any child is touched, and what TWS itself did to the children is recorded (`children_on_parent_cancel`: every callback within the 5 s, the read after it, who cancelled each); a child still working is then cancelled; all three confirmed cancelled by a later read; no execution; SPY 0 | 3 |
+| 4 | `stage4-index-lifecycle` | step by step below | 5 on a pass, at most 9 |
+| any | `abort` | below | 0 |
+
+**Stage 2's direction (changed after the independent review, the lead's decision; the owner
+accepts or reverses it at merge).** The specification's stage 2 condition was "at or ABOVE its
+live last plus a tenth". A false direction (`isMore` false) is the field TWS might leave out of
+its echo, and it was first sent in stage 3, which can never be repeated; stage 2 now probes it,
+equally false and equally far, while nothing is held. One thing differs: the only way the BELOW
+condition could become true (the index falling a tenth within the seconds the order works) is
+also a way a limit a tenth under the bid could fill, whereas under ABOVE the limit could not.
+**So stage 2's limit is a fifth under the bid** (80% of it, rounded down to the tick; the
+review's recommendation, the lead's decision; the owner accepts or reverses it at merge): a fill
+would then need a fall beyond the level at which the market-wide halts close trading for the
+day, which makes that path practically impossible. It is a constant of this experiment only
+(`paper_test_3.STAGE2_LIMIT_FRACTION`); the shared fraction of `paper-test-2` is unchanged, and
+stage 3's parent, which carries no condition, stays a tenth under. If such a fill happened anyway
+the stage would end `STAGE2_UNEXPECTED_FILL` with one share held and no exit (the TWS procedure).
+
+**Stage 4, step by step** (the levels are computed from the live SPX last read in the stage; the
+fractions and points are code constants in `paper_test_3.py`):
+
+1. **Reads.** SPX resolved and held as a type-1 stream; a LIVE SPY quote and a LIVE SPX last
+   (each as in stage 1). None: nothing sent, `STAGE4_NO_USABLE_QUOTE`, the stage may run again.
+2. **Entry.** BUY 1 SPY LMT at the ask (plus the owner's optional
+   `stage3_entry_allowance_ticks`, 0 when absent, as for `paper-test-2`'s lifecycle), with the stop
+   exit (SELL 1 at market when SPX is at or below the live last - 1.5%, rounded down to the
+   index's tick) and the target exit (at or above + 1.5%, rounded up), in one group. All three
+   acknowledged by callback and echoed as sent, else the entry and its exits are cancelled
+   (confirmed) and the stage ends. The entry must fill within 120 s, else the same cancels and
+   `STAGE4_ENTRY_NOT_FILLED`.
+3. **Protection confirmed.** Within 15 s of the entry's fill, and again after a 30 s hold: each
+   exit reported working (PreSubmitted or Submitted) by an orderStatus naming this client after the
+   fill (or after the hold; a lookup's reply counts and is marked), each in the BROKER's open-orders
+   answer working, quantity 1, linked to the entry, its condition and group echoed there exactly as
+   sent; the position read 1 equal to the experiment's own fills 1. A position disagreement halts.
+   Otherwise a failure ends in the fallback close.
+4. **Stop raised.** One amendment: the stop exit's level up 10 index points; it passes only when
+   the broker's echo shows the new level and is otherwise as sent. Rejected or refused (the
+   original stands), or echoed with the new level but another field different: the fallback
+   close (`STAGE4_RAISE_NOT_ECHOED`). No echo showing the new level within the acknowledgement
+   wait (no echo at all, or one with another level): `STAGE4_RAISE_OUTCOME_UNKNOWN`, a halt;
+   nothing is re-sent.
+5. **The trigger.** A fresh SPX last (LIVE, timestamp at most 5 s old); one amendment moves the
+   stop exit's level to 5 index points ABOVE it (rounded up), so that "at or below the level" is
+   true at the index's next print. Within 20 s of the amendment's send: the broker releases the
+   market sale and reports its fill, and cancels the target exit itself (one-cancels-all), by
+   callback. The release's own Submitted status is recorded when it arrives (`trigger`,
+   `release_seen`), not required: a release may be reported only by its fill. Then, reads only
+   (retried up to 15 s): position read 0 equal to own fills 0, no working order of this client in
+   the broker's answer, the executions with their prices, the completed orders (entry Filled,
+   stop exit Filled, target exit Cancelled), and the count exactly 9 (`STAGE4_PASSED`).
+6. **No release in 20 s (the fallback, never a pass).** At most 2 close attempts. Each reads a
+   usable quote of the share FIRST, while the protection still works (the first attempt: the
+   two exits; the second: the protection placed again); none: nothing is cancelled and the
+   stage ends `STAGE4_CLOSE_NO_QUOTE` with that protection still working, and the message says
+   which. Only then is the protection cancelled (the stop exit first, then the target exit) and
+   confirmed by a read, and the closing limit (a SELL of the one share) sent at that quote's
+   bid; it works for 10 s. The bid is then a few seconds old (the confirming reads come
+   between); if the price fell meanwhile the limit rests and is cancelled. An unfilled close is
+   cancelled (confirmed) and the protection placed again before the next attempt: one index
+   exit at the last confirmed stop level, without a parent (without a usable quote it is valued
+   at the entry's fill price, point 1), confirmed working by the broker's answer within 15 s.
+   After the last unfilled attempt the share is held with that exit
+   (`STAGE4_CLOSE_NOT_FILLED`). Worst case: 3 + 1 + 1 + (1 + 1) x 2 = 9.
+
+The evidence records, for every stage: each frame sent and each acknowledgement with its delay and
+whether by callback (`callback_ack`, `session_diagnostics.order_events`); the conditions and
+groups as sent and as echoed; every quote read; for stage 3 what the broker did to the children;
+for stage 4 a `timeline` (the bracket, the fill, each amendment sent and acknowledged by its echo,
+the first index print at or beyond the trigger level seen by the session, the exit's release, its
+fill, the sibling's cancel and who cancelled it), the fill prices of every execution
+(`executions`, `lookups_after`), the final position, open orders, executions and completed orders
+by lookup; for stage 1 the index's conId, minimum tick and print cadence; for stage 2 its limit
+with the bid and the fraction of it (`order`, repeated in the proof of C2); and at the end a
+capability table C1 to C8 (`capabilities`: SHOWN, NOT SHOWN or FAILED, each with the fields that
+prove it; a capability a stage does not address is NOT SHOWN there), with the `FLAGS` line
+(above) beside it.
+
+### The main hazard: a second exit after the share is sold
+
+After one exit has sold the share, the other exit is a market SELL that would open a short if it
+ever fired. The handling:
+
+- the two exits are one one-cancels-all group of type 1, held at the broker;
+- the moment either exit reports any fill (its status or an execution of this client), as stage 4
+  sees it: the waits for the entry's fill, the hold and the trigger's 20 s look at both exits
+  every 0.05 s, the protection checks between their reads, the trigger's index read before every
+  poll (every 0.1 s) and the fallback's quote reads before every read; the waits that do not
+  look are bounded: the acknowledgement and echo waits of the bracket and of each amendment (at
+  most the 5 s acknowledgement wait each), the confirming reads (at most 3 reads 2 s apart) and
+  the close's own 10 s (the exits are cancelled then); a look follows each of them, comes before
+  every amendment, and comes on any exception (below). Then `_secure_sibling` runs: it waits up
+  to 2 s (`SIBLING_WAIT_SECONDS`) for the broker's own cancel of the sibling; if none, this
+  runner sends the cancel itself and waits as long again; then a read must show the sibling gone
+  from the open orders and Cancelled in the completed orders;
+- a sibling whose cancel cannot be confirmed HALTS the stage (`STAGE4_SIBLING_NOT_CONFIRMED_CANCELLED`)
+  with the instruction "CANCEL ORDER <id> IN THE TWS WINDOW AT ONCE", naming the order (its id,
+  reference, direction and level); a sibling that also filled is `STAGE4_BOTH_EXITS_FILLED` (the
+  account may be short one share);
+- no stage ends passed with a working SPY order of this client (stage 4 needs none in the broker's
+  answer; stages 2 and 3 need every order confirmed cancelled); the same holds after the fallback
+  close, which cancels both exits (each confirmed) before any closing limit, and the guard refuses
+  a closing limit beside a working exit (`SELL_EXCEEDS_POSITION`);
+- no amendment is sent once an exit has reported a fill (stage 4 looks before every amendment and
+  after the trigger's index read, which itself stops at an exit's fill; and the session's own
+  re-check immediately before an amendment's frame, under the lock the fill reports need,
+  refuses it once a sibling exit has reported a fill, which closes the window of the amendment's
+  own reads);
+- every way out of stage 4 by an exception, once the bracket may have left (an amendment, a
+  placement, a read or a wait that raises, or an interruption), goes through the same handling:
+  if an exit has reported a fill, `_secure_sibling` runs first (the halt naming the sibling when
+  its cancel cannot be confirmed); otherwise, and after a secured sibling, the stage HALTS with
+  `STAGE4_INTERRUPTED`, its message built from fresh reads of the position and the working orders
+  (a read that fails is said to have failed). Nothing is re-sent. An interruption (Ctrl-C, or a
+  `SystemExit`) passes the script's own error handling, so the stage itself prints that message
+  at once and writes the evidence before the interruption ends the script.
+
+Why an unintended fire within those seconds is implausible: from the first fill report to the
+sibling's confirmed cancel takes about 2 s when the broker cancels it and at most about 15 s when
+every wait and read is needed. In stage 4 the target exit sits one and a half percent above the
+index level at the entry, so it would fire in that window only if the index rose by that much
+within those seconds; the stop exit, if it were the sibling, sits about as far below. The index
+rarely moves that much in a whole day. **Implausible is not impossible** (a market-wide shock): the
+halt and its printed instruction are the protection, not the distance.
+
+### Halts, endings and what the owner does
+
+Halts as in `paper-test-2`: the first unknown outcome, missing acknowledgement, unconfirmed cancel,
+unexpected fill or position disagreement ends the stage; nothing is re-sent; the message is
+`<RESULT>: <cause>. Now: <state as read>. <what to do>`, built from reads only. After a halt the
+instruction is to reconcile by hand in TWS (abort only as a later step the owner may choose).
+
+No instruction leaves a market SELL working on a share that is gone, or puts anything before its
+cancel. A sale by hand while an index exit works (the TWS procedure, and the halt's
+reconciliation): the moment the sale shows Filled, the owner cancels every index exit of the
+experiment in the TWS window at once, and only then runs abort, to check (after a sale by hand
+the script's own fills still count the share while the position read does not, so abort never
+cancels those exits itself); if an index exit shows Filled while the owner's sale still rests,
+the owner cancels the sale at once. When the script reads the account flat while an index exit
+still works, its message says so first: cancel every index exit of the experiment in the TWS
+window at once, then abort.
+
+Every other ending prints the SPY TWS procedure:
+
+> Never sell, buy or cancel by hand in TWS while this script is still running. In the TWS window:
+> (1) if an index exit of this experiment (a SELL of the share at market that the index releases)
+> shows Filled while its sibling exit still shows working, cancel that sibling at once; if an
+> index exit shows Filled while a closing limit of this experiment (this script's or yours) still
+> rests, cancel that closing limit at once. (2) Open the Trades panel: if it already shows a sale
+> of this experiment today, do not sell in step (4). (3) Cancel a resting closing limit of this
+> experiment only if you can see it working there, never an index exit while TWS shows the share
+> held. While any closing limit of this experiment shows working or PendingCancel in the TWS
+> window (whoever cancelled it), do not sell by hand and do nothing more than step (1) says; wait
+> until it shows Cancelled or Filled. (4) Look at the SPY position in the TWS window. If it shows
+> 0: do NOT sell, and cancel at once every SPY index exit of this experiment still working there.
+> Only if it shows 1 (and step (2) found no sale): sell 1 there with a limit at the bid (lower it
+> a tick at a time until it fills). The moment your sale shows Filled, cancel every SPY index exit
+> of this experiment in the TWS window at once (it would sell a share you no longer hold); if an
+> index exit shows Filled while your sale still rests, cancel your sale at once. If it shows -1
+> (for any reason): cancel every working order of this experiment there, then buy 1 with a limit
+> at the ask (raise it a tick at a time until it fills) and wait until it shows 0. (5) Only then
+> run abort, to check: it re-reads and cancels this client's orders only when it reads the account
+> flat; if it reports an exit left working while TWS shows 0, cancel that index exit in the TWS
+> window yourself at once.
+
+| Result | Kind | The owner does |
+|---|---|---|
+| `STAGE1_QUOTE_NOT_USABLE`, `STAGE1_INDEX_NOT_RESOLVED`, `STAGE1_NOT_FLAT` | nothing sent | stage 1 may run again (for NOT_FLAT, settle the account in TWS first) |
+| `STAGE2_NO_USABLE_QUOTE`, `STAGE2_REFUSED`, `STAGE3_NO_USABLE_QUOTE`, `STAGE3_REFUSED`, `STAGE4_NO_USABLE_QUOTE`, `STAGE4_ENTRY_REFUSED` | nothing sent | the stage may run again |
+| `STAGE2_ACK_UNKNOWN_HALTED`, `STAGE3_ACK_UNKNOWN_HALTED`, `STAGE4_ACK_UNKNOWN_HALTED` | halt | reconcile by hand in TWS |
+| `STAGE2_WIRE_REFUSED` | halt: the wire check refused the order after the guard allowed it (a defect of this code, named in the message and in the evidence's `error`); its frame never left, but the submission is counted, so stage 2 cannot run again | reconcile by hand in TWS (nothing should be there); the build is not fit for a session |
+| `STAGE3_PARTIAL_BRACKET_PARENT_CANCEL_REQUESTED`, `STAGE4_PARTIAL_BRACKET_PARENT_CANCEL_REQUESTED` | halt (the session asked the entry's cancel: the one exception) | reconcile by hand in TWS |
+| `STAGE2_REJECTED`, `STAGE2_ECHO_MISMATCH`, `STAGE2_ACK_NOT_BY_CALLBACK`, `STAGE2_CANCEL_NOT_CONFIRMED_BY_READ`, `STAGE2_FAILED`, and the same for stage 3 | ending: the orders cancelled (each stated as read) | the TWS procedure; when the reads agree on flat, abort (an index exit the message names as still working is cancelled in TWS at once first) |
+| `STAGE2_UNEXPECTED_FILL` | ending: a share without protection | the TWS procedure; stage 3 is blocked |
+| `STAGE3_UNEXPECTED_FILL`, `STAGE3_PARENT_NOT_CONFIRMED_CANCELLED` | halt: the exits are left (they protect a share possibly held) | reconcile by hand in TWS |
+| `STAGE3_SIBLING_NOT_CONFIRMED_CANCELLED`, `STAGE4_SIBLING_NOT_CONFIRMED_CANCELLED` | halt | cancel the named order in TWS at once, then reconcile |
+| `STAGE3_BOTH_EXITS_FILLED`, `STAGE4_BOTH_EXITS_FILLED` | halt: the account may be short one share | reconcile by hand: only if TWS shows -1, buy 1 there (limit at the ask) |
+| `STAGE4_ACK_NOT_BY_CALLBACK`, `STAGE4_ECHO_MISMATCH` (before the fill), `STAGE4_ENTRY_NOT_FILLED` | ending: the entry and its exits cancelled and confirmed | confirm in TWS |
+| `STAGE4_ENTRY_NOT_CONFIRMED_CANCELLED`, `STAGE4_CANCEL_NOT_CONFIRMED_BY_READ` | halt | reconcile by hand in TWS |
+| `STAGE4_PROTECTION_UNCONFIRMED`, `STAGE4_PROTECTION_LOST`, `STAGE4_RAISE_NOT_ECHOED`, `STAGE4_TRIGGER_NO_INDEX`, `STAGE4_TRIGGER_NOT_SENT`, `STAGE4_TRIGGER_REJECTED`, `STAGE4_TRIGGER_NOT_RELEASED` | the fallback close (never a pass); the result names why | normally flat: confirm in TWS; otherwise as the message says |
+| `STAGE4_POSITION_DISAGREEMENT`, `STAGE4_RAISE_OUTCOME_UNKNOWN`, `STAGE4_TRIGGER_OUTCOME_UNKNOWN` | halt | reconcile by hand in TWS |
+| `STAGE4_EXIT_FILLED_UNEXPECTEDLY`, `STAGE4_TARGET_EXIT_FILLED`, `STAGE4_TRIGGER_LATE`, `STAGE4_SIBLING_CANCELLED_BY_RUNNER`, `STAGE4_ECHO_MISMATCH` (after the trigger), `STAGE4_NOT_CLEAN` | ending after a sale, sibling confirmed cancelled; not a pass | confirm flat in TWS |
+| `STAGE4_EXIT_CANCEL_NOT_CONFIRMED`, `STAGE4_PROTECTION_CANCEL_NOT_CONFIRMED`, `STAGE4_CLOSE_OUTCOME_UNKNOWN`, `STAGE4_PROTECTION_NOT_RESTORED` | halt | reconcile by hand in TWS at once (a share may be unprotected) |
+| `STAGE4_CLOSE_NO_QUOTE` at the first close attempt | halt: no usable quote, so nothing was cancelled; both index exits still working | reconcile by hand in TWS |
+| `STAGE4_INTERRUPTED` | halt: an unexpected error or an interruption (Ctrl-C; named in the message and in the evidence's `error`) ended stage 4; an exit's fill was handled first; after an interruption the message is printed and the evidence written before the script stops | reconcile by hand in TWS at once, as the message's reads say (a share may be unprotected) |
+| `STAGE4_CLOSE_REFUSED`, `STAGE4_CLOSE_NO_QUOTE` at the second close attempt (its quote read before the protection placed again was cancelled: that exit is left working), `STAGE4_CLOSE_NOT_FILLED` | ending: the share held with the protection placed again | the TWS procedure (sell only if TWS shows 1; the moment the sale shows Filled, cancel the index exit in TWS at once; then abort, to check) |
+| `ABORT_EXIT_LEFT_WORKING`, `ABORT_NOT_FLAT_NO_EXIT`, `ABORT_SHORT_POSITION` | abort | as printed |
+| `ABORT_ORDERS_NOT_READ` | halt: abort could not read this client's working orders, so it cancelled nothing | reconcile by hand in TWS |
+
+**`abort`** re-reads the position and the experiment's own fills first. When they agree on flat (or
+on a short, which an exit could only deepen) it cancels every working order of this client by its
+own id; otherwise it never cancels an index exit (a SELL at market of this client) nor the entry of
+one, only the other orders, and reports `ABORT_EXIT_LEFT_WORKING`. If it cannot read this
+client's working orders it cancels nothing and halts (`ABORT_ORDERS_NOT_READ`), with the same
+reconciliation by hand as every halt.
+
+### What each capability means if it fails
+
+| # | Capability | Shown in | If it fails |
+|---|---|---|---|
+| C1 | live SPX last with its own timestamp and a live SPY bid and ask through the API | stage 1 | no session; a market-data question for the owner |
+| C2 | a price condition on the INDEX accepted for a stock order, and echoed | stage 2 | the design is not available at IBKR as specified: stop |
+| C3 | an index-conditioned MARKET order as a bracket child, two of them in one group | stage 3 | protection placed after the fill instead: a different design, back to the owner |
+| C4 | what TWS does to conditional children when their parent is cancelled | stage 3 | recorded either way; decides who cancels them |
+| C5 | the conditions listed with the working orders after the fill; a level amended | stage 4 | no broker-confirmed protection: not passed, flat by the limit close |
+| C6 | the condition FIRES on the index's last price, and how long it takes | stage 4, the trigger | the fallback close; the capability stays unproven |
+| C7 | the broker cancels the sibling exit when one fills, and how it reports it | stage 4 | the runner cancels it (confirmed); recorded; not passed |
+| C8 | a one-share market sale fills and is reported like a real fill (no precaution dialog blocks it) | stage 4 | manual close; recorded |
+
+### What `paper-test-3` does NOT show
+
+Conditional orders kept overnight or outside regular hours (they are never sent then); a feed gap
+while a condition waits; the trigger's latency in a fast market (one session, one print); the
+product's own path (the runtime, the mapping and the gateway are not used: the stages are scripted
+at the order adapter, and `IbkrPaperBroker` still refuses conditions); and whether TWS honours the
+explicit `transmit=false` and condition-flag presence (shown only indirectly, by what is echoed).
+
+### Running `paper-test-3`: one recorded suite per build, checks per stage, one approval
+
+Config: the same private file with `orders = "paper-test-3"`, then
+`python scripts/ibkr_paper_init_journal.py` once (a new journal for this experiment; with
+`PYTHONDONTWRITEBYTECODE=1`, as every command in the pinned checkout, below).
+
+**The suite rule (the owner, 1 December 2026; it replaces the suite before each order-capable
+stage for this experiment only):** ONE full suite with the broker SDK importable, on the
+session's pinned commit in a clean checkout, COMPLETED BEFORE the US market opens on the session
+day, recorded in the session's evidence; valid only while the build is unchanged (same commit,
+same tree, same checkout, clean). `scripts/ibkr_paper_build_record.py` records it and checks it,
+and the experiment script enforces it:
+
+- **The checkout.** One used for nothing else (for example a new `git worktree` of the pinned
+  commit). Clean means: no tracked change, no untracked file, no ignored file under `src` or
+  `scripts` (a bytecode cache, an extension module or a stray `.pyc` there could be imported
+  instead of the reviewed source), and no ignored `*.py` file at the checkout's root (a
+  `conftest.py` there would change the suite's own result); git's porcelain listing with ignored
+  files is read NUL-separated, so an unusual file name cannot hide from it. Export
+  `PYTHONDONTWRITEBYTECODE=1` in the shell before any command in it (the experiment script
+  itself never writes bytecode); `git clean -ndX -- src scripts` lists the ignored files there,
+  and `record` and `check` name the first five paths that are not clean.
+- **Record, the evening before the session or its morning, before the open:**
+
+      python scripts/ibkr_paper_build_record.py record --log <state_dir>/ibkr_paper_orders/paper-test-3.evidence/suite-<commit>.log --out <state_dir>/ibkr_paper_orders/paper-test-3.evidence/build-<commit>.json
+
+  It refuses a checkout that is not clean and an SDK that does not import; then it RUNS the full
+  suite itself (`tests` and `docs/research/g0_x_probe`) with the interpreter it runs under, in
+  the checkout, with `TRADINGBOT_BLOCK_IBAPI`, `PYTEST_ADDOPTS` and `PYTEST_PLUGINS` removed from
+  the environment (an exported `-k` or `--deselect` would otherwise shorten the run), `PYTHONPATH`
+  the checkout's `src` and no bytecode written, its output into the log (a new file outside the
+  checkout); then it checks the checkout again. A run that does not exit 0, whose last line
+  reports a failure, an error, a deselected test or no passed test, or after which the checkout is
+  not clean, is not recorded (and `check` refuses such a record). The record (a new file) holds the commit, the tree, the checkout's path, the Python
+  and `ibapi` versions, where `tradingbot` was imported from, the command, the exact last line,
+  the counts, the log's SHA-256 and when the suite started and completed. Its name must be
+  exactly `build-<commit>.json` in that folder: the experiment script looks for it there.
+- **The date rule (one rule, the same in the code and here):** the suite must have completed
+  after the previous regular session's close (16:00 New York on the previous weekday: Monday's is
+  Friday's) and before the session day's open (09:30 New York). The evening before counts; a
+  record from any earlier day does not. Without a network the code cannot know market holidays:
+  on the day after one it still takes the weekday before as the previous session, which only
+  makes the rule stricter; **the owner checks that the session day itself is a trading day**.
+- **Before EVERY stage:** `python scripts/ibkr_paper_build_record.py check --record <the record>`:
+  exit 0 and `BUILD OK` only when this checkout is the recorded one, clean, at the recorded
+  commit and tree; the log is still there with its hash; this Python and this `ibapi` are the
+  recorded ones; `tradingbot` is imported from the recorded checkout's `src`; and the date rule
+  holds. Stages 2, 3 and 4 do not rely on the owner running it: `scripts/ibkr_paper_experiment.py`
+  refuses them before connecting (`refused (nothing was sent): BUILD REFUSED: ...`, exit 2)
+  unless the same check passes for the checkout it runs from, against that checkout's
+  `build-<commit>.json`, with its own Python, the SDK and the `tradingbot` it actually imported;
+  it prints `build: OK ...` before the stage starts. Then the broker-state checks the stage itself
+  makes (position, open orders, executions, completed orders).
+
+**ONE owner approval for the named session:** it names the date, the pinned commit and the stages
+in order, and covers those stages only. The lead reports after every stage; the owner can stop the
+session at any stage boundary. TWS: the API message log at Detail, "Bypass Order Precautions for
+API orders" recorded; Read-Only API ON for stage 0, OFF for stages 1 to 4, back ON at the end;
+the owner at the paper TWS until the account is confirmed flat.
+
+**Emergency stop for `paper-test-3`.** The TWS window is the source of truth. In the paper TWS:
+cancel every working SPY order of the experiment you can see there (the two index exits are SELL
+orders at market with a condition on the S&P 500 index; a resting closing limit is a SELL LMT);
+while any SPY closing limit shows working or PendingCancel, do not sell by hand; then look at the
+SPY position: only if it shows 1, sell 1 with a limit at the bid; if -1, buy 1 with a limit at the
+ask; if 0, do nothing. The software path is `abort` (above). The index exits are DAY orders: a
+share held at 16:00 ET is unprotected overnight; the experiment must end flat the same day.
+
+### Not known until the session (questions the session answers)
+
+Whether SPX delivers a LAST with its own timestamp (tick 45) at market-data type 1 on this account;
+the statuses TWS gives a conditional child before and after its parent fills, and whether it sends
+an orderStatus for the children when the parent fills; whether the open-order echo carries every
+condition field (a false direction, the false condition flags) or omits false booleans; whether
+TWS keeps `ocaGroup`/`ocaType` as sent; what TWS does to conditional children when their parent is
+cancelled; how fast a price condition fires after the print that meets it and which data it needs;
+whether TWS cancels the sibling itself and reports it by an orderStatus; whether a precaution
+dialog stops a market order on paper; whether an amendment of a condition's level is answered
+with an open-order echo before the order is released.
 
 ## Emergency stop
 

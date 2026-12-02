@@ -1,10 +1,12 @@
 """The staged paper experiments (``scripts/ibkr_paper_experiment.py``). CONNECTS to TWS.
 
-Two experiment definitions share the stage functions (``ExperimentPlan``, ``PLANS``):
-``paper-test-1`` (below; over, it can never place again) and ``paper-test-2`` (YOUR CALL 17,
-NOT authorized: stage 2 one unfillable order, 1; stage 3 the unfillable bracket, 2; stage 4 the
-lifecycle with the protective stop verified after the entry fills, at most 7; 10 in total;
-acknowledgement timeout: HALT). See docs/IBKR_PAPER_ORDERS.md.
+Three experiment definitions (``ExperimentPlan``, ``PLANS``): ``paper-test-1`` (below; over, it
+can never place again) and ``paper-test-2`` (YOUR CALL 17: stage 2 one unfillable order, 1; stage
+3 the unfillable bracket, 2; stage 4 the lifecycle with the protective stop verified after the
+entry fills, at most 7; 10 in total; acknowledgement timeout: HALT) share the stage functions of
+this module; ``paper-test-3`` (DECIDED 71/72, NOT authorized: one share of SPY with index-fired
+protection; 1 + 3 + 9 = 13) has its own stage functions in ``paper_test_3.py`` and its plan here.
+See docs/IBKR_PAPER_ORDERS.md.
 
 paper-test-1:
 
@@ -87,6 +89,9 @@ ACK_CANCEL_IF_WORKING = "CANCEL_IF_WORKING"
 # stage kinds: what each stage function does
 REFUSAL, LOOKUPS, SINGLE, BRACKET, LIFECYCLE = ("refusal", "lookups", "single", "bracket",
                                                 "lifecycle")
+# paper-test-3's own stage kinds (paper_test_3.py)
+INDEX_LOOKUPS, INDEX_SINGLE, INDEX_BRACKET, INDEX_LIFECYCLE = (
+    "index_lookups", "index_single", "index_bracket", "index_lifecycle")
 
 
 @dataclass(frozen=True)
@@ -140,7 +145,16 @@ PAPER_TEST_2_PLAN = ExperimentPlan(
     ack_timeout=ACK_HALT,  # the owner's rule; ACK_CANCEL_IF_WORKING is the one-line alternative
     callback_ack_required=True, stop_proof_after_fill=True, strict_stop_read=True,
     codes={BRACKET: ("STAGE2_", "STAGE3_"), LIFECYCLE: ("STAGE3_", "STAGE4_")})
-PLANS = {p.experiment: p for p in (PAPER_TEST_1_PLAN, PAPER_TEST_2_PLAN)}
+# paper-test-3 (DECIDED 71/72; NOT authorized): one share of SPY, protected by two exits the S&P
+# 500 index releases at the broker. 0 + 0 + 1 + 3 + 9 = 13 = PAPER_TEST_3.max_submissions.
+PAPER_TEST_3_STAGES = ("stage0-refusal", "stage1-lookups", "stage2-conditional-single",
+                       "stage3-conditional-bracket", "stage4-index-lifecycle")
+PAPER_TEST_3_PLAN = ExperimentPlan(
+    experiment="paper-test-3", stages=PAPER_TEST_3_STAGES,
+    kinds=(REFUSAL, INDEX_LOOKUPS, INDEX_SINGLE, INDEX_BRACKET, INDEX_LIFECYCLE),
+    submissions=(0, 0, 1, 3, 9), ack_timeout=ACK_HALT, callback_ack_required=True,
+    strict_stop_read=True)
+PLANS = {p.experiment: p for p in (PAPER_TEST_1_PLAN, PAPER_TEST_2_PLAN, PAPER_TEST_3_PLAN)}
 
 
 def _plan(cfg: PaperOrderConfig) -> ExperimentPlan:
@@ -1573,7 +1587,14 @@ def _abort(cfg: PaperOrderConfig, ev: dict) -> None:
 _RUN = {STAGES[0]: _stage0, STAGES[1]: _stage1, STAGES[2]: _stage2, STAGES[3]: _stage3,
         ABORT: _abort}
 _BY_KIND = {REFUSAL: _stage0, LOOKUPS: _stage1, SINGLE: _stage_single, BRACKET: _stage2,
-            LIFECYCLE: _stage3}
+            LIFECYCLE: _stage3,
+            # paper-test-3 (paper_test_3.py, imported at the end of this module)
+            INDEX_LOOKUPS: lambda cfg, ev: _p3.stage1(cfg, ev),
+            INDEX_SINGLE: lambda cfg, ev: _p3.stage2(cfg, ev),
+            INDEX_BRACKET: lambda cfg, ev: _p3.stage3(cfg, ev),
+            INDEX_LIFECYCLE: lambda cfg, ev: _p3.stage4(cfg, ev)}
+# abort per experiment: paper-test-3 protects with index exits (SELL MKT), not stops
+_ABORT_BY_EXPERIMENT = {"paper-test-3": lambda cfg, ev: _p3.abort(cfg, ev)}
 
 
 def _renumber(plan: ExperimentPlan, stage: str, ev: dict) -> None:
@@ -1590,6 +1611,8 @@ def _renumber(plan: ExperimentPlan, stage: str, ev: dict) -> None:
 def ending_codes(plan: ExperimentPlan) -> frozenset[str]:
     """Every abnormal ending code a stage of ``plan`` can report."""
     out = set()
+    if plan is PAPER_TEST_3_PLAN:
+        return _p3.ENDINGS
     for kind in plan.kinds:
         prefix = {SINGLE: "STAGE2_", BRACKET: "STAGE2_", LIFECYCLE: "STAGE3_"}.get(kind)
         if prefix is None:
@@ -1613,7 +1636,8 @@ def run_stage(stage: str, config_path: str | os.PathLike | None = None) -> tuple
                 "started_at": datetime.now(UTC).isoformat(), "passed": False,
                 "submissions_before": _journal_used(cfg),
                 "submissions_of_stage": 0 if stage == ABORT else plan.of(stage)}
-    run = _abort if stage == ABORT else _BY_KIND[plan.kind(stage)]
+    run = (_ABORT_BY_EXPERIMENT.get(plan.experiment, _abort) if stage == ABORT
+           else _BY_KIND[plan.kind(stage)])
     try:
         run(cfg, ev)
     except StageRefused as exc:
@@ -1631,3 +1655,7 @@ def run_stage(stage: str, config_path: str | os.PathLike | None = None) -> tuple
         ev["session_diagnostics"] = {"error": redact_accounts(
             f"diagnostics not serialisable: {type(exc).__name__}: {exc}")}
         return ev, _write(cfg, stage, ev)
+
+
+# paper-test-3's stage functions use this module's helpers; imported last (a cycle by design).
+from tradingbot.ibkr_orders import paper_test_3 as _p3

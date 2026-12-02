@@ -69,6 +69,12 @@ class CapReached(CounterError):
     """The experiment's submission cap is used up: nothing more is sent."""
 
 
+# Caps fields added after paper-test-1 and paper-test-2 were defined, with their defaults. A field
+# at its default is left out of the digest, so the digest (and the journal header) of an
+# experiment that does not use it is exactly what it was before the field existed.
+_LATER_CAPS_FIELDS = {"index_condition": None, "oca_type": 0, "market_quote_max_age_seconds": 0}
+
+
 def caps_digest(caps: ExperimentCaps) -> str:
     def norm(v):
         if isinstance(v, frozenset):
@@ -77,7 +83,8 @@ def caps_digest(caps: ExperimentCaps) -> str:
             return str(v)
         return v
 
-    body = {k: norm(v) for k, v in asdict(caps).items()}
+    body = {k: norm(v) for k, v in asdict(caps).items()
+            if not (k in _LATER_CAPS_FIELDS and v == _LATER_CAPS_FIELDS[k])}
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
                           ).hexdigest()
 

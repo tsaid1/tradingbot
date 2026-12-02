@@ -17,10 +17,14 @@ class OrderSpec:
     order_ref: str
     action: str  # BUY | SELL
     quantity: int
-    order_type: str  # LMT | STP (anything else is refused by the guard)
+    order_type: str  # LMT | STP; MKT only where the caps allow it (anything else: refused)
     limit_price: Decimal | None = None
     stop_price: Decimal | None = None
     tif: str = "DAY"
+    # paper-test-3 (``conditions.IndexTrigger``): release the order when the experiment's index
+    # crosses a level. Every entry becomes one wire condition; the guard refuses more than the
+    # caps allow (one) and any condition where the caps allow none. Empty: as before.
+    index_triggers: tuple = ()
 
 
 @dataclass(frozen=True)

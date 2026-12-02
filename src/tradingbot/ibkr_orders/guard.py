@@ -19,6 +19,7 @@ from enum import Enum
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tradingbot.ibkr_orders.caps import ExperimentCaps
+from tradingbot.ibkr_orders.conditions import PRICE, OrderCondition
 
 
 class RefusalReason(str, Enum):
@@ -57,6 +58,21 @@ class RefusalReason(str, Enum):
     MODIFICATION_INVALID = "MODIFICATION_INVALID"  # changes side/type/contract/parent/TIF/account
     BUY_NOT_LIMIT = "BUY_NOT_LIMIT"  # a BUY STP becomes a market order when triggered
     STOP_NOT_PROTECTIVE = "STOP_NOT_PROTECTIVE"  # a SELL STP that neither protects nor reduces
+    # --- paper-test-3: conditions, the conditional market SELL, one-cancels-all ---
+    CONDITION_NOT_ALLOWED = "CONDITION_NOT_ALLOWED"  # the caps allow no condition at all
+    CONDITION_COUNT = "CONDITION_COUNT"  # more conditions than the caps allow (one)
+    # not a price condition fired by the caps' trigger method, or cancel-order / outside-RTH set
+    CONDITION_KIND = "CONDITION_KIND"
+    CONDITION_CONTRACT = "CONDITION_CONTRACT"  # not on the index the session itself resolved
+    CONDITION_LEVEL_INVALID = "CONDITION_LEVEL_INVALID"  # not a positive level on the index tick
+    MARKET_WITHOUT_CONDITION = "MARKET_WITHOUT_CONDITION"  # a market SELL with no condition
+    # a conditional market SELL that neither protects a BUY parent nor reduces a held long
+    MARKET_NOT_PROTECTIVE = "MARKET_NOT_PROTECTIVE"
+    # no LIVE two-sided quote, each side at most the caps' age, to judge a market SELL's value
+    MARKET_PRICE_UNKNOWN = "MARKET_PRICE_UNKNOWN"
+    OCA_INVALID = "OCA_INVALID"  # a one-cancels-all group that is not the two exits of one entry
+    # an amendment of a conditional order that changes anything but the condition's level
+    CONDITIONAL_MODIFICATION_INVALID = "CONDITIONAL_MODIFICATION_INVALID"
 
 
 @dataclass(frozen=True)
@@ -101,6 +117,11 @@ class ProposedOrder:
     parent_id: int = 0  # 0 = no parent
     transmit: bool = True
     oca_group: str = ""
+    # --- paper-test-3 (defaults: an order exactly as before) ---
+    conditions: tuple[OrderCondition, ...] = ()  # every condition that will go on the wire
+    conditions_cancel_order: bool = False  # Order.conditionsCancelOrder (must stay False)
+    conditions_ignore_rth: bool = False  # Order.conditionsIgnoreRth (must stay False)
+    oca_type: int = 0  # Order.ocaType of a paper-test-3 group (earlier experiments: see _proto)
 
 
 @dataclass(frozen=True)
@@ -113,6 +134,9 @@ class WorkingOrder:
     remaining: Decimal
     parent_id: int = 0
     parent_working: bool = False  # the parent is itself still working (child not yet active)
+    # its one-cancels-all group, the later of this session's send and the broker's echo; "" =
+    # none or unknown (an order of another client or of an earlier session's journal)
+    oca_group: str = ""
 
 
 @dataclass(frozen=True)
@@ -124,6 +148,30 @@ class ContractFacts:
     min_tick: Decimal | None
     time_zone_id: str
     liquid_hours: str
+
+
+@dataclass(frozen=True)
+class IndexFacts:
+    """The index the session itself resolved for the caps' one allowed condition (paper-test-3)."""
+
+    con_id: int
+    symbol: str
+    sec_type: str
+    currency: str
+    min_tick: Decimal | None
+
+
+@dataclass(frozen=True)
+class MarketQuote:
+    """The experiment contract's quote a conditional market SELL's value is judged at
+    (paper-test-3), read for that submission. ``bid_at`` / ``ask_at``: each side's own time as the
+    read-only adapter dated it; ``live``: labelled LIVE with market-data type 1 delivered."""
+
+    bid: Decimal | None
+    ask: Decimal | None
+    bid_at: datetime | None
+    ask_at: datetime | None
+    live: bool
 
 
 @dataclass(frozen=True)
@@ -144,6 +192,15 @@ class GuardContext:
     still_to_send: int = 0  # further placeOrder calls of the same bracket after this one
     parent: ProposedOrder | None = None  # set for a child of a bracket being placed now
     original: ProposedOrder | None = None  # set for a modification: the order as it stands
+    # --- paper-test-3 (None / empty for every other experiment) ---
+    index: IndexFacts | None = None  # the index the session resolved
+    market_quote: MarketQuote | None = None  # read for this submission (a market SELL)
+    bracket: tuple[ProposedOrder, ...] = ()  # every order of the bracket being placed now
+    # a market SELL's value without a usable quote (``market_sell_value``): for an amendment of a
+    # bracket child, its BUY parent's limit as the session sent it; for an exit of a held long,
+    # the price this experiment's own BUY filled at (its executions)
+    parent_limit: Decimal | None = None
+    entry_fill_price: Decimal | None = None
 
 
 def _refuse(reason: RefusalReason, detail: str = "") -> Refusal:
@@ -218,16 +275,25 @@ def _in_hours(now: datetime, facts: ContractFacts) -> Refusal | None:
 
 
 def _other_working_sells(ctx: GuardContext, order: ProposedOrder) -> Decimal:
-    """Working sells in the contract other than this order. One-cancels-other siblings (children
-    of the same parent) count once, at the larger remaining; this order's own siblings do not count
-    against it (they are the same protection)."""
+    """Working sells in the contract other than this order. One-cancels-other siblings count
+    once, at the larger remaining; this order's own siblings do not count against it (they are
+    the same protection). Siblings are children of the same parent; where the caps define a
+    one-cancels-all type (``caps.oca_type``: paper-test-3) they must ALSO be in the same
+    non-empty group (the independent review: only a confirmed one-cancels-all group justifies
+    netting), else each counts on its own. The earlier experiments' caps define none: the same
+    parent, exactly as before."""
+    grouped = bool(ctx.caps.oca_type)
     groups: dict[object, Decimal] = {}
     for w in ctx.working:
         if w.order_id == order.order_id or w.action != "SELL" or w.con_id != order.con_id:
             continue
-        if order.parent_id and w.parent_id == order.parent_id:
+        if order.parent_id and w.parent_id == order.parent_id and (
+                not grouped or (order.oca_group and w.oca_group == order.oca_group)):
             continue  # an OCA sibling of this order
-        key = ("p", w.parent_id) if w.parent_id else ("o", w.order_id)
+        if w.parent_id and (not grouped or w.oca_group):
+            key = ("p", w.parent_id, w.oca_group if grouped else "")
+        else:
+            key = ("o", w.order_id)
         groups[key] = max(groups.get(key, Decimal(0)), w.remaining)
     return sum(groups.values(), Decimal(0))
 
@@ -236,6 +302,173 @@ def _working_buys(ctx: GuardContext, order: ProposedOrder) -> Decimal:
     return sum((w.remaining for w in ctx.working
                 if w.order_id != order.order_id and w.action == "BUY"
                 and w.con_id == order.con_id), Decimal(0))
+
+
+def _conditions_refusal(order: ProposedOrder, ctx: GuardContext) -> Refusal | None:
+    """paper-test-3: at most the caps' number of conditions (one), each a PRICE condition fired by
+    the caps' trigger method on the index the session itself resolved, at a positive level on the
+    index's tick, never cancelling the order and never outside regular hours. With no condition
+    and both flags False: nothing to check (every earlier order)."""
+    conds = order.conditions
+    if (not conds and order.conditions_cancel_order is False
+            and order.conditions_ignore_rth is False):
+        return None
+    cap = ctx.caps.index_condition
+    if cap is None:
+        return _refuse(RefusalReason.CONDITION_NOT_ALLOWED,
+                       f"{ctx.caps.name} allows no condition on an order")
+    if not isinstance(conds, tuple) or len(conds) > cap.max_per_order:
+        return _refuse(RefusalReason.CONDITION_COUNT,
+                       f"{len(conds) if isinstance(conds, tuple) else conds!r} conditions; at most "
+                       f"{cap.max_per_order}, never a conjunction")
+    if order.conditions_cancel_order is not False or order.conditions_ignore_rth is not False:
+        return _refuse(RefusalReason.CONDITION_KIND, "conditionsCancelOrder and "
+                       "conditionsIgnoreRth must both be False")
+    idx = ctx.index
+    for c in conds:
+        if (not isinstance(c, OrderCondition) or c.kind != PRICE
+                or c.trigger_method != cap.trigger_method or not isinstance(c.is_more, bool)):
+            return _refuse(RefusalReason.CONDITION_KIND, "only a price condition fired by the "
+                           f"index's last price (trigger method {cap.trigger_method})")
+        if (idx is None or not idx.con_id
+                or (idx.symbol, idx.sec_type, idx.currency)
+                != (cap.symbol, cap.sec_type, cap.currency)):
+            return _refuse(RefusalReason.CONDITION_CONTRACT,
+                           f"the {cap.symbol} index is not resolved by this session")
+        if c.con_id != idx.con_id or c.exchange != cap.exchange:
+            return _refuse(RefusalReason.CONDITION_CONTRACT,
+                           f"{c.con_id}@{c.exchange!r} is not the session-resolved {cap.symbol} "
+                           f"{idx.con_id}@{cap.exchange!r}")
+        level = c.price
+        if not isinstance(level, Decimal) or not level.is_finite() or level <= 0:
+            return _refuse(RefusalReason.CONDITION_LEVEL_INVALID, f"level {level!r}")
+        tick = idx.min_tick
+        if not isinstance(tick, Decimal) or not tick.is_finite() or tick <= 0:
+            return _refuse(RefusalReason.CONDITION_LEVEL_INVALID, "the index tick is unknown")
+        if not _on_tick(level, tick):
+            return _refuse(RefusalReason.CONDITION_LEVEL_INVALID,
+                           f"{level} is not a multiple of {tick}; refused, never rounded")
+    return None
+
+
+def _market_bid(ctx: GuardContext) -> Decimal | Refusal:
+    """paper-test-3: the bid a conditional market SELL's value is judged at. A LIVE quote of
+    market-data type 1, both sides present and positive, bid not above ask, each side at most
+    ``caps.market_quote_max_age_seconds`` old at ``ctx.now`` and not from the future. Else
+    ``MARKET_PRICE_UNKNOWN``: no such quote, no order."""
+    q, limit, now = ctx.market_quote, ctx.caps.market_quote_max_age_seconds, ctx.now
+    if now.tzinfo is None or now.utcoffset() is None:
+        return _refuse(RefusalReason.CLOCK_NOT_AWARE)
+    if q is None or not isinstance(limit, int) or limit <= 0:
+        return _refuse(RefusalReason.MARKET_PRICE_UNKNOWN, "no quote was read for this order")
+    if q.live is not True:
+        return _refuse(RefusalReason.MARKET_PRICE_UNKNOWN, "the quote is not LIVE (type 1)")
+    for side, value in (("bid", q.bid), ("ask", q.ask)):
+        if not isinstance(value, Decimal) or not value.is_finite() or value <= 0:
+            return _refuse(RefusalReason.MARKET_PRICE_UNKNOWN, f"no usable {side}")
+    if q.bid > q.ask:
+        return _refuse(RefusalReason.MARKET_PRICE_UNKNOWN, f"crossed {q.bid} > {q.ask}")
+    for side, at in (("bid", q.bid_at), ("ask", q.ask_at)):
+        if not isinstance(at, datetime) or at.tzinfo is None or at.utcoffset() is None:
+            return _refuse(RefusalReason.MARKET_PRICE_UNKNOWN, f"the {side}'s time is unknown")
+        age = (now - at).total_seconds()
+        if not 0 <= age <= limit:
+            return _refuse(RefusalReason.MARKET_PRICE_UNKNOWN,
+                           f"the {side} is {age:.3f} s old (limit {limit} s)")
+    return q.bid
+
+
+# What a conditional market SELL's value is judged at (``market_sell_value``).
+VALUED_AT_BID = "the live bid"
+VALUED_AT_PARENT_LIMIT = "its BUY parent's limit"
+VALUED_AT_ENTRY_FILL = "this experiment's entry fill price"
+
+
+def _positive(value) -> bool:
+    return isinstance(value, Decimal) and value.is_finite() and value > 0
+
+
+def market_sell_value(order: ProposedOrder, ctx: GuardContext) -> tuple[str, Decimal] | Refusal:
+    """paper-test-3: (what, price) a conditional market SELL's value is judged at; the guard
+    caps quantity x price at the caps' order value. Such a SELL protects a bracketed BUY or
+    reduces a held long, so it can only reduce exposure: it is NEVER refused solely for want of
+    a quote (the lead's decision on the independent review's B2; the owner's to accept or
+    reverse at merge). The live bid when a usable quote exists (``_market_bid``). Without one: a
+    bracket child at its BUY parent's limit (the parent placed with it, ``ctx.parent``; for an
+    amendment, the parent as the session sent it, ``ctx.parent_limit``); an exit of a held long
+    (the position read and the experiment's own fills agree on more than 0) at this
+    experiment's own entry fill price (``ctx.entry_fill_price``). Otherwise
+    ``MARKET_PRICE_UNKNOWN``; a clock that is not aware stays ``CLOCK_NOT_AWARE``."""
+    bid = _market_bid(ctx)
+    if not isinstance(bid, Refusal):
+        return VALUED_AT_BID, bid
+    if bid.reason != RefusalReason.MARKET_PRICE_UNKNOWN:
+        return bid
+    parent = ctx.parent
+    if parent is not None:  # a child placed with its bracket
+        if parent.action == "BUY" and parent.order_type == "LMT" and _positive(parent.limit_price):
+            return VALUED_AT_PARENT_LIMIT, parent.limit_price
+        return _refuse(RefusalReason.MARKET_PRICE_UNKNOWN,
+                       f"{bid.detail}; and its parent is not a BUY limit to value it at")
+    if order.parent_id and _positive(ctx.parent_limit):  # an amendment of a bracket child
+        return VALUED_AT_PARENT_LIMIT, ctx.parent_limit
+    pos, implied = ctx.position, ctx.implied_position
+    if _positive(pos) and implied == pos:  # an exit of a held long
+        if _positive(ctx.entry_fill_price):
+            return VALUED_AT_ENTRY_FILL, ctx.entry_fill_price
+        return _refuse(RefusalReason.MARKET_PRICE_UNKNOWN,
+                       f"{bid.detail}; and no entry fill price of this experiment is known")
+    return _refuse(RefusalReason.MARKET_PRICE_UNKNOWN,
+                   f"{bid.detail}; and it is neither a bracket child with a known parent limit "
+                   "nor an exit of a held long")
+
+
+def _conditional_amendment_refusal(order: ProposedOrder, o: ProposedOrder) -> Refusal | None:
+    """An amendment of a conditional order (or of a market order) leaves it the same order:
+    side, quantity, type, contract, group, parent, flags and the condition's kind, contract,
+    direction and trigger, with ONLY the condition's level changed."""
+    if len(order.conditions) != len(o.conditions) or len(o.conditions) != 1:
+        return _refuse(RefusalReason.CONDITIONAL_MODIFICATION_INVALID,
+                       "a conditional order keeps exactly its one condition")
+    levels = tuple(replace(c, price=oc.price) for c, oc in zip(order.conditions, o.conditions,
+                                                                strict=True))
+    if replace(order, conditions=levels, transmit=o.transmit) != o:
+        return _refuse(RefusalReason.CONDITIONAL_MODIFICATION_INVALID,
+                       "only the condition's level may change")
+    return None
+
+
+def _oca_refusal(order: ProposedOrder, ctx: GuardContext) -> Refusal | None:
+    """paper-test-3 (``caps.oca_type``): a one-cancels-all group holds exactly the two exits of
+    one entry: both SELL, the same quantity, children of the same BUY parent placed with them in
+    one bracket, the group named from the experiment's reference prefix and the entry's
+    reference, of the caps' type. A bracket with two exits must group them."""
+    caps, parent = ctx.caps, ctx.parent
+    if not order.oca_group:
+        if parent is not None and len(ctx.bracket) > 2:
+            return _refuse(RefusalReason.OCA_INVALID,
+                           "the two exits of one entry must share one group")
+        return None
+    if order.oca_type != caps.oca_type:
+        return _refuse(RefusalReason.OCA_INVALID, f"ocaType {order.oca_type}, not "
+                       f"{caps.oca_type}")
+    if order.action != "SELL" or not order.parent_id:
+        return _refuse(RefusalReason.OCA_INVALID, "only the SELL exits of one entry")
+    if ctx.original is not None:
+        return None  # an amendment: the group is unchanged (the modification rules)
+    if parent is None:
+        return _refuse(RefusalReason.OCA_INVALID, "a group is placed only with its entry")
+    name = f"{caps.ref_prefix}{parent.order_ref}.OCA"
+    if order.oca_group != name:
+        return _refuse(RefusalReason.OCA_INVALID, f"group {order.oca_group!r}, not {name!r}")
+    members = [m for m in ctx.bracket if m.oca_group == order.oca_group]
+    if (len(members) != 2 or order.order_id not in {m.order_id for m in members}
+            or any(m.action != "SELL" or m.quantity != order.quantity
+                   or m.parent_id != parent.order_id or m.oca_type != order.oca_type
+                   for m in members)):
+        return _refuse(RefusalReason.OCA_INVALID, "the group must be exactly two SELL exits of "
+                       "the same quantity, children of the same entry")
+    return None
 
 
 def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
@@ -273,7 +506,11 @@ def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
         return _refuse(RefusalReason.WRONG_CONTRACT_ID,
                        f"{order.con_id} is not the session-resolved {facts.con_id}")
     # --- order shape ---
-    if order.order_type == "MKT" or "MKT" in order.order_type.split():
+    # A market order is refused unless the caps allow "MKT" AND a condition (paper-test-3); even
+    # then only as the conditional protective SELL (below).
+    market = order.order_type == "MKT" or "MKT" in order.order_type.split()
+    if market and (order.order_type != "MKT" or "MKT" not in caps.order_types
+                   or caps.index_condition is None):
         return _refuse(RefusalReason.MARKET_ORDER)
     if order.order_type not in caps.order_types:
         return _refuse(RefusalReason.ORDER_TYPE_NOT_ALLOWED, order.order_type)
@@ -289,35 +526,66 @@ def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
         return _refuse(RefusalReason.QUANTITY_INVALID, str(qty))
     if qty > caps.max_order_quantity:
         return _refuse(RefusalReason.ORDER_QUANTITY_CAP, f"{qty} > {caps.max_order_quantity}")
-    if order.order_type == "LMT":
-        price, other = order.limit_price, order.stop_price
-    else:  # STP
-        price, other = order.stop_price, order.limit_price
-    if (other is not None or not isinstance(price, Decimal) or not price.is_finite()
-            or price <= 0):
-        return _refuse(RefusalReason.PRICE_INVALID, f"{order.order_type} needs exactly one "
-                       "positive price of its own kind")
-    if facts.min_tick is None or not facts.min_tick.is_finite() or facts.min_tick <= 0:
-        return _refuse(RefusalReason.TICK_UNKNOWN)
-    if not _on_tick(price, facts.min_tick):
-        return _refuse(RefusalReason.OFF_TICK_PRICE, f"{price} is not a multiple of "
-                       f"{facts.min_tick}; refused, never rounded")
-    if qty * price > caps.max_order_notional:
-        return _refuse(RefusalReason.NOTIONAL_CAP, f"{qty} x {price} > {caps.max_order_notional}")
+    # --- conditions (paper-test-3; an order without one is unaffected) ---
+    refusal = _conditions_refusal(order, ctx)
+    if refusal is not None:
+        return refusal
+    if market:  # paper-test-3: only the conditional SELL, valued by market_sell_value
+        if order.action != "SELL":
+            return _refuse(RefusalReason.BUY_NOT_LIMIT, "a BUY must be a limit order, not MKT")
+        if not order.conditions:
+            return _refuse(RefusalReason.MARKET_WITHOUT_CONDITION,
+                           "a market SELL must carry the one allowed index condition")
+        if order.limit_price is not None or order.stop_price is not None:
+            return _refuse(RefusalReason.PRICE_INVALID, "a market order carries no price")
+        value = market_sell_value(order, ctx)
+        if isinstance(value, Refusal):
+            return value
+        what, price = value
+        if qty * price > caps.max_order_notional:
+            return _refuse(RefusalReason.NOTIONAL_CAP, f"{qty} x {what} {price} > "
+                           f"{caps.max_order_notional}")
+    else:
+        if order.order_type == "LMT":
+            price, other = order.limit_price, order.stop_price
+        else:  # STP
+            price, other = order.stop_price, order.limit_price
+        if (other is not None or not isinstance(price, Decimal) or not price.is_finite()
+                or price <= 0):
+            return _refuse(RefusalReason.PRICE_INVALID, f"{order.order_type} needs exactly one "
+                           "positive price of its own kind")
+        if facts.min_tick is None or not facts.min_tick.is_finite() or facts.min_tick <= 0:
+            return _refuse(RefusalReason.TICK_UNKNOWN)
+        if not _on_tick(price, facts.min_tick):
+            return _refuse(RefusalReason.OFF_TICK_PRICE, f"{price} is not a multiple of "
+                           f"{facts.min_tick}; refused, never rounded")
+        if qty * price > caps.max_order_notional:
+            return _refuse(RefusalReason.NOTIONAL_CAP,
+                           f"{qty} x {price} > {caps.max_order_notional}")
     # --- the clock and the broker-reported liquid hours ---
     if ctx.now.tzinfo is None or ctx.now.utcoffset() is None:
         return _refuse(RefusalReason.CLOCK_NOT_AWARE)
     hours = _in_hours(ctx.now, facts)
     if hours is not None:
         return hours
-    # --- a modification may change price or size only ---
+    # --- a modification may change price or size only (a conditional order: its level only) ---
     if ctx.original is not None:
         o = ctx.original
-        same = replace(order, quantity=o.quantity, limit_price=o.limit_price,
-                       stop_price=o.stop_price, transmit=o.transmit)
-        if same != o:
-            return _refuse(RefusalReason.MODIFICATION_INVALID,
-                           "a modification may change only price or quantity")
+        if o.conditions or order.conditions or market or o.order_type == "MKT":
+            refusal = _conditional_amendment_refusal(order, o)
+            if refusal is not None:
+                return refusal
+        else:
+            same = replace(order, quantity=o.quantity, limit_price=o.limit_price,
+                           stop_price=o.stop_price, transmit=o.transmit)
+            if same != o:
+                return _refuse(RefusalReason.MODIFICATION_INVALID,
+                               "a modification may change only price or quantity")
+    # --- one-cancels-all (paper-test-3 only: the earlier experiments have no such rule) ---
+    if caps.oca_type:
+        refusal = _oca_refusal(order, ctx)
+        if refusal is not None:
+            return refusal
     # --- position rules: long only, capped, never short ---
     pos, implied = ctx.position, ctx.implied_position
     if pos is None or not isinstance(pos, Decimal) or not pos.is_finite():
@@ -365,6 +633,9 @@ def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
         if order.order_type == "STP":
             return _refuse(RefusalReason.STOP_NOT_PROTECTIVE, "a stop must protect a bracketed "
                            "BUY or reduce a held long")
+        if market:
+            return _refuse(RefusalReason.MARKET_NOT_PROTECTIVE, "a conditional market SELL must "
+                           "protect a bracketed BUY or reduce a held long (it would open a short)")
         return _refuse(RefusalReason.SHORT_SALE, "nothing long to sell")
     capacity = pos - _other_working_sells(ctx, order)
     if qty > capacity:
