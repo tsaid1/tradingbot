@@ -62,7 +62,8 @@ mode"). Relative paths resolve against the config file.
   lockout_clear_requires_full_reconnect` (default `true`, see `docs/OPERATIONS.md`), `[mock]
   account, quotes` (a static simulated market).
 * `[paper]` (paper mode only, and required there): `order_config`, the private order config that
-  names the one experiment; see "Paper mode".
+  names the one experiment, and optional `instructions` (`"live"`, the default, or `"operator"`:
+  the one kind of instruction line the session acts on); see "Paper mode".
 * Optional `[risk]`: the owner's risk-gate table (`docs/RISK_GATES.md`). Absent (as shipped): the
   fixed cash baseline (long cash stock or ETF only; no borrowing, short sale, future, option or
   CFD). Present: complete or the service refuses to start (field paths only, never a value), and
@@ -505,7 +506,8 @@ the setup the owner approved for the index, with one share; an explicit entry pr
 it. The private order config can only name the experiment, and paper mode accepts only
 `paper-runtime-1` (checked before the broker SDK is imported, by the binding and by the service).
 Paper mode refuses a what-if mapping, a candidate lexicon, any source but a local replay file (and
-in it any line not written live: the provenance lock, below), and any broker but this binding;
+in it any line not of the session's one kind: the provenance lock, below), and any broker but this
+binding;
 every other mode refuses this binding, any order-capable paper
 binding and any broker that declares PAPER or LIVE. There is no second way to the wire, and the
 order session treats the three kinds of request differently:
@@ -534,6 +536,7 @@ order session treats the three kinds of request differently:
 mode = "paper"
 [paper]
 order_config = "~/.config/tradingbot/ibkr/paper_orders.toml"  # private; orders = "paper-runtime-1"
+# instructions = "operator"   # lines the owner writes himself (below); the default is "live"
 [source]
 kind = "replay"
 file = "<private folder>/session-posts.jsonl"                  # the owner's own file, mode 0600
@@ -558,14 +561,81 @@ user's own regular file, no symlink, not readable by others (0600). It is refuse
 any session opens, and at every poll a file that is not private is not read (the source fails and
 backs off; nothing is decided).
 
-**The provenance lock** (the owner's decision of 2 December 2026). Paper mode acts only on a line
-written live: a line whose `provenance` is not `LIVE_API_USER_CONTEXT` is refused before anything
-acts on it (`PAPER_REPLAY_LINE_NOT_LIVE`, journaled and alerted at once, by its identifiers and
-its provenance, never its text). It is consumed and never read again. It is not interpreted,
-mapped, gated, decided or sent, no quote is read for it, and it never enters the publisher's book:
-the lines that follow are read against the book exactly as the live lines made it. Without the
-lock such a line would be decided as history (as of its own publication, every quote read stamped
-no later than that), outside the signal-age rule. Mock and shadow modes have no such lock.
+**The provenance lock** (the owner's decisions of 2 December 2026, DECIDED 82 and 91). A paper
+session acts on ONE kind of line, the kind its config declares (`[paper] instructions`). A live
+session (the default) acts only on a line written live: a line whose `provenance` is not
+`LIVE_API_USER_CONTEXT` is refused before anything acts on it (`PAPER_REPLAY_LINE_NOT_LIVE`,
+journaled and alerted at once, by its identifiers and its provenance, never its text). An operator
+session acts only on an `OPERATOR_AUTHORED` line written by the one writer (below); any other
+line, a live one included, is refused the same way (`PAPER_OPERATOR_LINE_REFUSED`, its reason
+`PAPER_REPLAY_LINE_NOT_OPERATOR` and the provenance). A refused line is consumed and never read
+again. It is not interpreted, mapped, gated, decided or sent, no quote is read for it, and it
+never enters the book: the lines that follow are read against the book exactly as the admitted
+lines made it. Without the lock such a line would be decided as history (as of its own
+publication, every quote read stamped no later than that), outside the signal-age rule. A state
+directory serves one kind: a live session refuses a directory an operator session used, and the
+reverse. Mock and shadow modes have no such lock.
+
+**Operator-authored instructions** (`[paper] instructions = "operator"`; the owner's DECIDED 89 and
+91; `runtime/operator_lines.py`, `scripts/paper_operator_line.py`). The owner writes each
+instruction himself, for the session, and the session acts on it as execution evidence, never as
+evidence of what the publisher said. Timeline spend stays at $0: nothing is read from X.
+
+- *Identity.* Every line carries `provenance = "OPERATOR_AUTHORED"`, a value of its own: not paid
+  content, not live. Its author is `OPERATOR` (never a publisher's numeric X id), so an operator
+  line never claims the publisher's identity or a verified publisher post. Its `verified_author`
+  is true because the gateway acts on no line without it; on an operator line that value is
+  asserted by the line itself (the writer writes it) and protected only by the file's permissions
+  (0600, the owner's user): nothing outside the line verifies it (for an X source, by contrast,
+  the adapter sets it from the session and the pinned endpoint). The lock checks only that a line
+  asserts it together with the author `OPERATOR`.
+- *The one writer.* `scripts/paper_operator_line.py --config <paper runtime config> '<text>'`
+  takes the instruction and NO time. It stamps `published_at` and `received_at` from the machine
+  clock in UTC at the moment it writes, and appends exactly one line, in one `O_APPEND` write
+  (then `fsync`), to the session's replay file (the config's `[source] file`, private, 0600). Each
+  line carries the file's id, a sequence number and the SHA-256 of the line before it, so the file
+  is a hash chain. The writer holds an exclusive lock while it reads and appends (two writers at
+  once are serialised, each chaining to the other's line). It refuses (nothing written) a config
+  that is not an operator session's, a file that is not the user's own 0600 file, a file whose
+  chain is broken or whose last line is incomplete, an empty instruction, and a machine clock that
+  reads earlier than the last line's stamp (the clock stepped back: write again once it has
+  passed). `--new-file` keeps the current file as evidence (renamed `<file>.<UTC time>.kept`
+  beside it, untouched) and starts an empty private one.
+- *At read* (the session's source, `OperatorLineSource`). Only complete lines are read: a line
+  still being written is waited for, never refused and never acted on. The chain is verified from
+  the first line at every poll, and the line before the cursor must still be the line read there
+  (its SHA-256 is kept with the cursor), so a line edited, inserted, reordered or removed, after a
+  later line was written or after the service read it, a restart included, breaks the chain. That
+  line and every later line of the file are refused, journaled and alerted
+  (`PAPER_OPERATOR_CHAIN_BROKEN`, once, at the poll that finds it; `PAPER_OPERATOR_LINE_REFUSED`
+  for each line), until a new file: the break is kept, so a file put back by hand stays refused.
+  Also refused, each alone: a line whose two times differ, a revision other than 1, an author that
+  is not `OPERATOR`, a line stamped before the line before it. A new file is another file at the
+  path (another inode: `--new-file` moves the old one aside) whose first line is not the first
+  line read so far; it is read from its first line and journaled (`PAPER_OPERATOR_NEW_FILE`);
+  while it is still empty, nothing is read and nothing is broken. The same file emptied or cut
+  short in place is a break ("lines were removed"): only `--new-file` starts a new file.
+- *The 90 seconds.* An admitted operator line is decided as a live line is: at the clock's now
+  when it is read, never as history, and never if stamped before the service's first start. The
+  gateway's signal-age rule (-5 s to +90 s) counts from its stamp, and the opening's send deadline
+  has the stamp plus 90 s as one of its terms; every other check, the close fix and the
+  compression lock are unchanged. A line read more than 90 s after it was written (written while
+  the service was stopped, for example) or stamped in the future is blocked
+  (`SOURCE_STALE_OR_FUTURE`) before anything is sent.
+- *Kept apart.* The session's start record (`PAPER_SESSION_INPUTS`, which the start message
+  prints, and `SERVICE_START`) carries `instructions = "operator"` and "operator-authored:
+  execution evidence, not publisher evidence"; so does the lifecycle view (the Execution page).
+  Every decision row carries `provenance = OPERATOR_AUTHORED`. An operator session takes no
+  `[interpreter] review_log_path` (`PAPER_OPERATOR_REVIEW_LOG_REFUSED`: its lines are never the
+  publisher's vocabulary), and the coverage report (the families the publisher names) skips its
+  rows.
+- *What the chain proves, and what it does not.* It proves the order and integrity of lines once
+  their hash is fixed: a line edited, inserted, reordered or removed after a later line was
+  written over it, or after the service's cursor passed it, breaks the chain. It does NOT prove
+  who wrote a line. Anything running as the owner's user (the file is his, mode 0600) can append
+  a line in the writer's format, with any stamp it chooses, or rewrite every line the service has
+  not yet read; such a line passes the chain and the lock and is acted on as the owner's. Hence
+  the session's precondition: nothing but the owner's writer writes the file (the runbook).
 
 **The build record.** Before any order session is built, `runtime.paper.build_broker` runs the
 adapter's check (`scripts/ibkr_paper_build_record.py`, `check_record`) on this checkout's record in
@@ -579,7 +649,9 @@ sets `sys.dont_write_bytecode`).
 **What the session's approval names.** At start the runtime records `PAPER_SESSION_INPUTS` (the
 journal, the store, and the start message of `run_service.py`): the SHA-256 of the runtime config
 as it was read and parsed, of the lexicon as parsed, of the replay file as it is at start, and of
-the committed mapping.
+the committed mapping; for an operator session also `instructions = "operator"` and the statement
+"operator-authored: execution evidence, not publisher evidence" (a live session's inputs are as
+before: they name no kind, and its config's digest pins it).
 
 **Exit mode.** The bounded one of the paper experiments (`runtime.paper.EXECUTION_OVERRIDES`): the
 protective exits are DAY orders (they lapse at the close, so a share still held then is unprotected
@@ -802,14 +874,23 @@ In it the owner also states that he accepts:
 - The replay file is empty or holds only this session's posts, private (mode 0600), the owner's
   own.
 - The alert channel is watched for the whole session: `PAPER_HALT`,
-  `PAPER_WORKING_ORDER_WHILE_FLAT`, `PAPER_SENT_RECORD_NOT_WRITTEN`, `PAPER_REPLAY_LINE_NOT_LIVE`,
-  `UNPROTECTED_POSITION`, the broker alerts and the watchdog's `HEARTBEAT_STALE`.
+  `PAPER_WORKING_ORDER_WHILE_FLAT`, `PAPER_SENT_RECORD_NOT_WRITTEN`, `PAPER_REPLAY_LINE_NOT_LIVE`
+  (a live session) or `PAPER_OPERATOR_LINE_REFUSED`, `PAPER_OPERATOR_CHAIN_BROKEN` and
+  `PAPER_OPERATOR_NEW_FILE` (an operator session), `UNPROTECTED_POSITION`, the broker alerts and
+  the watchdog's `HEARTBEAT_STALE`.
+- An operator session only: its three preconditions hold, for the whole session (the operator
+  session's paragraph below): nothing running as your user writes the instruction file but your
+  own writer (the agents and workers that run under your account are processes running as your
+  user: stop them, or keep them away from that file); the machine does not sleep; its clock is
+  not stepped.
 - Start the service (`scripts/run_service.py --config <paper runtime config>`). Its start message
   prints the session inputs; the approval names exactly those digests. Any `BUILD REFUSED` or
   replay-file refusal: do not start.
 - Start the heartbeat watchdog at once (below) and see its first check pass.
 
-**Who writes the replay file, and how** (the lead's reading, the owner's to accept). Every line of
+**Who writes the replay file, and how** (the lead's reading, the owner's to accept; for lines the
+owner writes himself the owner has since decided the operator session below, DECIDED 89 and 91,
+whose lines say truthfully that he wrote them). In a live session, every line of
 a session's replay file is written by the owner, for that session, at the moment he gives the
 instruction. It is the owner's instruction in the publisher's format (one `SourcePost` record per
 line), recorded as such in the session's evidence, and never evidence of what the publisher said.
@@ -822,6 +903,50 @@ other provenance is refused by the provenance lock (above) before anything acts 
 (`PAPER_REPLAY_LINE_NOT_LIVE`); if its instruction still stands, write it again as a live line at
 the moment it is given. A line published before the runtime's first start is never acted on.
 Append one line at a time at the end of the file; it stays private (mode 0600).
+
+**An operator session** (`[paper] instructions = "operator"`). The owner writes every line himself,
+on the session machine, with the one writer, and with nothing else.
+
+*Three preconditions, for the whole session* (the reviewer's round 5). Each is the owner's to keep;
+the product cannot check them:
+
+1. **Nothing but your writer writes the instruction file.** The chain proves the order and the
+   integrity of lines once they are fixed; it does not prove who wrote a line. Anything running as
+   your user (your macOS account) can add a line in the writer's format, with any time it likes, or
+   rewrite the lines the service has not read yet, and the service acts on such a line as yours.
+   The agents, workers and other automation that run under your account are processes running as
+   your user: for the session, stop them or make sure none of them touches that file.
+2. **The machine does not sleep.** A line written before a sleep is read after it, and is then too
+   old (refused), or the session's exits go unwatched meanwhile.
+3. **The clock is not stepped.** Your stamp and the service's clock are the same clock. If it steps
+   back between your writing a line and the service reading it, the line looks younger by the size
+   of the step and can be acted on more than 90 seconds after you wrote it (a step forward only
+   makes lines look older, which is safe). Keep network time on and do not set the clock by hand.
+
+What you do:
+
+- Before the start, create the session's file: `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python
+  scripts/paper_operator_line.py --config <paper runtime config> --new-file` (an earlier file at
+  that path is kept as evidence, renamed `<file>.<UTC time>.kept`). Use a state directory no live
+  session used (it is refused otherwise, and the reverse).
+- To give an instruction while the service runs: `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python
+  scripts/paper_operator_line.py --config <paper runtime config> '<the instruction>'`, the text in
+  SINGLE quotes (in double quotes the shell would replace `$SPX` with nothing). It prints the line
+  it wrote, its number and its stamp. The 90 seconds run from that stamp: the service reads the
+  file every cycle (`cadence_seconds`), so a line is normally read within one cycle; one read
+  later than 90 s after its stamp is blocked and not acted on. Never edit the file, never write a
+  time: the writer has no time argument.
+- `PAPER_OPERATOR_LINE_REFUSED`: that line was not acted on; if the instruction still stands,
+  write it again (a new line). `PAPER_OPERATOR_CHAIN_BROKEN`: the file was changed; every later
+  line of it is refused. Start a new file (`--new-file`; the old one is kept as evidence) and
+  write the instruction again. The writer itself refuses a broken file. Nothing in a refused line
+  was acted on. Start a new file only after the service has read every line of the old one (or
+  after a break): a line of the old file not yet read is never read (`PAPER_OPERATOR_NEW_FILE`
+  names how far the old file was read). `--new-file` refuses while the service's store shows such
+  a line (wait one cycle and run it again; `--force` starts the new file anyway). While the old file is moved aside and the new one created,
+  one poll may find no file (a source failure, retried at the next cycle; nothing is decided).
+- The results are evidence about execution, never about the publisher: the session's records say
+  so (above).
 
 **Liveness, for the whole session.** There is no background thread: the exits are watched (a sold
 exit's sibling secured, an entry cancelled at its deadline, the reconciliation rule, the HALT and

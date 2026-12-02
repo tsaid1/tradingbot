@@ -34,10 +34,13 @@ from pathlib import Path
 
 from tradingbot.execution.broker import BrokerEnvironment, TimeInForce, broker_environment
 from tradingbot.runtime.mapping import PAPER_MODE, MappingPolicy
+from tradingbot.runtime.operator_lines import OperatorLineSource
 from tradingbot.runtime.sources import PrivateFileError, ReplayFileSource, read_private_file
 from tradingbot.source_events import Provenance
 
 EXPERIMENT_NAME = "paper-runtime-1"
+# The kinds of instruction line a session may act on, one per session ([paper] instructions).
+INSTRUCTIONS_LIVE, INSTRUCTIONS_OPERATOR = "live", "operator"
 REPO = Path(__file__).resolve().parents[3]
 MAPPING_FILE = REPO / "config" / "paper_runtime_1_sp500.toml"
 # The committed paper mapping's SHA-256: changing the file needs this constant changed (review).
@@ -80,14 +83,22 @@ def order_capable_problem(mode: str, broker) -> str | None:
 
 
 def service_problem(*, broker, source, allow_what_if_mapping: bool,
-                    allow_candidate_lexicon: bool) -> str | None:
-    """Why the runtime service may not run in paper mode with these, or None."""
+                    allow_candidate_lexicon: bool,
+                    instructions: str = INSTRUCTIONS_LIVE) -> str | None:
+    """Why the runtime service may not run in paper mode with these, or None. ``instructions``:
+    the session's kind; an operator session reads through the chain reader only, and a live
+    session never does."""
     if allow_what_if_mapping:
         return "a what-if mapping never runs in paper mode"
     if allow_candidate_lexicon:
         return "a candidate lexicon never runs in paper mode"
     if not isinstance(source, ReplayFileSource):
         return "paper mode reads its instructions from a local replay file only"
+    if instructions not in (INSTRUCTIONS_LIVE, INSTRUCTIONS_OPERATOR):  # a config built in code
+        return f"paper mode knows no instruction kind {instructions!r} (\"live\" or \"operator\")"
+    if (instructions == INSTRUCTIONS_OPERATOR) != isinstance(source, OperatorLineSource):
+        return ("an operator session reads its replay file through the operator line reader, and "
+                "only an operator session does (runtime.operator_lines)")
     from tradingbot.ibkr_orders.caps import EXPERIMENTS
     from tradingbot.ibkr_orders.runtime_binding import IndexExitPaperBroker
     if (not isinstance(broker, IndexExitPaperBroker)
@@ -173,25 +184,109 @@ def replay_file_sha256(path: str | Path) -> str:
 # publication, every quote read stamped no later than that), outside the signal-age rule: paper
 # mode refuses it, before anything acts on it, with this reason, journaled and alerted.
 LINE_NOT_LIVE = "PAPER_REPLAY_LINE_NOT_LIVE"
+# ONE KIND PER SESSION (the owner's DECIDED 91): ``[paper] instructions`` names the one kind of line
+# the session acts on. "live" (the default: the lock above, unchanged) or "operator": then only an
+# OPERATOR_AUTHORED line written by the one writer is acted on, and a live line is refused with
+# ``LINE_NOT_OPERATOR``; every other provenance is refused in both. A refusal in an operator
+# session is journaled and alerted as ``OPERATOR_LINE_REFUSED`` (its reason names the rule).
+LINE_NOT_OPERATOR = "PAPER_REPLAY_LINE_NOT_OPERATOR"
+OPERATOR_LINE_REFUSED = "PAPER_OPERATOR_LINE_REFUSED"
+# KEPT APART (DECIDED 89: "Record the results as evidence about execution"): what an operator
+# session's start record and every evidence export of it say.
+OPERATOR_EVIDENCE = "operator-authored: execution evidence, not publisher evidence"
 
 
-def line_problem(post) -> str | None:
-    """Why paper mode refuses this replay line before acting on it (``LINE_NOT_LIVE`` and the
-    line's provenance), or None: only a line whose provenance is ``LIVE_API_USER_CONTEXT`` is
-    acted on (``RuntimeService._handle``)."""
-    if post.provenance == Provenance.LIVE_API_USER_CONTEXT:
-        return None
-    return f"{LINE_NOT_LIVE}: provenance {getattr(post.provenance, 'value', post.provenance)}"
+def instructions(config) -> str:
+    """The kind of instruction line a paper config declares ("live" when it says nothing)."""
+    paper = getattr(config, "paper", None)
+    return getattr(paper, "instructions", INSTRUCTIONS_LIVE) if paper is not None \
+        else INSTRUCTIONS_LIVE
+
+
+def line_problem(post, instructions: str = INSTRUCTIONS_LIVE, chain: str | None = None,
+                 ) -> str | None:
+    """Why paper mode refuses this replay line before acting on it, or None: the lock admits
+    exactly the session's kind (``RuntimeService._handle``).
+
+    * "live" (unchanged): only a line whose provenance is ``LIVE_API_USER_CONTEXT``
+      (``LINE_NOT_LIVE`` and the line's provenance otherwise);
+    * "operator": only an ``OPERATOR_AUTHORED`` line (``LINE_NOT_OPERATOR`` otherwise) that is
+      itself as the writer writes it (``operator_line_problem``) and whose place in the file's
+      chain holds (``chain``: the reader's verdict, ``runtime.operator_lines``)."""
+    if instructions == INSTRUCTIONS_LIVE:
+        if post.provenance == Provenance.LIVE_API_USER_CONTEXT:
+            return None
+        return f"{LINE_NOT_LIVE}: provenance {getattr(post.provenance, 'value', post.provenance)}"
+    if instructions != INSTRUCTIONS_OPERATOR:  # never configured (parse refuses it): fail closed
+        return f"{LINE_NOT_OPERATOR}: the session declares no known kind ({instructions!r})"
+    if post.provenance != Provenance.OPERATOR_AUTHORED:
+        return (f"{LINE_NOT_OPERATOR}: provenance "
+                f"{getattr(post.provenance, 'value', post.provenance)}"
+                + (f"; {chain}" if chain else ""))
+    return chain or operator_line_problem(post)
+
+
+# OPERATOR-AUTHORED LINES (the owner's DECIDED 89 and 91): an instruction the owner wrote himself
+# is identified truthfully. What it says about its AUTHOR: the owner (``OPERATOR_AUTHOR_ID``),
+# never the publisher's identity or a verified publisher post. ``verified_author`` must be true
+# because the gateway acts on no line without it (``gate_source``: SOURCE_NOT_AUTHENTICATED). On an
+# operator line it is ASSERTED by the line itself (the writer writes it true) and protected only by
+# the file's permissions (0600, the owner's user); nothing outside the line verifies it, and this
+# lock checks only that the line asserts it together with the author ``OPERATOR_AUTHOR_ID``.
+OPERATOR_LINE_NOT_OWNERS = "PAPER_OPERATOR_LINE_NOT_THE_OWNERS"
+
+
+def operator_identity_problem(post) -> str | None:
+    """Why an OPERATOR_AUTHORED line does not identify its author truthfully, or None: its author
+    must be ``OPERATOR_AUTHOR_ID`` (never a publisher's id), ``verified_author`` asserted (see
+    above: by the line itself), its text complete and not a repost (what the one writer always
+    writes)."""
+    from tradingbot.source_events import OPERATOR_AUTHOR_ID
+    if post.author_id != OPERATOR_AUTHOR_ID:
+        return (f"{OPERATOR_LINE_NOT_OWNERS}: author {post.author_id!r}, not {OPERATOR_AUTHOR_ID!r} "
+                "(an operator line never claims another author)")
+    if not post.verified_author or not post.text_complete or post.is_repost:
+        return (f"{OPERATOR_LINE_NOT_OWNERS}: not as the writer writes it (verified_author "
+                f"{post.verified_author}, text_complete {post.text_complete}, is_repost "
+                f"{post.is_repost})")
+    return None
+
+
+# THE TIMESTAMP IS THE WRITING (DECIDED 91): the one writer stamps both times of a line at the
+# moment it writes it, and an instruction is never revised (write a new line instead).
+OPERATOR_TIMES_DIFFER = "PAPER_OPERATOR_LINE_TIMES_DIFFER"
+OPERATOR_REVISION = "PAPER_OPERATOR_LINE_REVISION"
+
+
+def operator_line_problem(post) -> str | None:
+    """Why paper mode refuses this OPERATOR_AUTHORED line for what the line itself says, or None:
+    its author (``operator_identity_problem``), a revision other than 1, or a ``published_at``
+    that is not its ``received_at`` (both are the moment the writer wrote it). The chain (the
+    file's order and integrity) is the reader's (``runtime.operator_lines``)."""
+    problem = operator_identity_problem(post)
+    if problem:
+        return problem
+    if post.revision != 1 or post.revised_at is not None:
+        return f"{OPERATOR_REVISION}: revision {post.revision} (an instruction is written once)"
+    if post.published_at != post.received_at:
+        return (f"{OPERATOR_TIMES_DIFFER}: published_at {post.published_at.isoformat()} is not "
+                f"received_at {post.received_at.isoformat()} (the writer stamps both at once)")
+    return None
 
 
 def session_inputs(config, *, lexicon_sha256: str | None, replay_sha256: str) -> dict:
     """What the session's approval names (the review's section 1): the SHA-256 of the runtime
     config as it was read and parsed (None: not read from a file), of the lexicon as parsed (None:
-    no lexicon), of the replay file at start, and the committed mapping's."""
-    return {"experiment": EXPERIMENT_NAME,
-            "runtime_config_sha256": getattr(config, "source_sha256", None),
-            "lexicon_sha256": lexicon_sha256, "replay_file_sha256": replay_sha256,
-            "mapping_sha256": MAPPING_SHA256}
+    no lexicon), of the replay file at start, and the committed mapping's. An operator session
+    also names its kind (``instructions``); a live session's inputs are exactly as before."""
+    inputs = {"experiment": EXPERIMENT_NAME,
+              "runtime_config_sha256": getattr(config, "source_sha256", None),
+              "lexicon_sha256": lexicon_sha256, "replay_file_sha256": replay_sha256,
+              "mapping_sha256": MAPPING_SHA256}
+    if instructions(config) == INSTRUCTIONS_OPERATOR:
+        inputs["instructions"] = INSTRUCTIONS_OPERATOR
+        inputs["evidence"] = OPERATOR_EVIDENCE
+    return inputs
 
 
 def anchor_limits(mapping: MappingPolicy) -> dict[str, float]:
@@ -290,8 +385,11 @@ def build_broker(order_config: Path, *, state_dir: Path, session_factory=None):
 
 
 __all__ = ["BUILD_RECORD_SCRIPT", "EXECUTION_OVERRIDES", "EXIT_VALIDITY_SECONDS", "EXPERIMENT_NAME",
-           "LINE_NOT_LIVE", "MAPPING_FILE", "MAPPING_SHA256", "PAPER_HALT_FILE", "PAPER_MODE",
+           "INSTRUCTIONS_LIVE", "INSTRUCTIONS_OPERATOR", "LINE_NOT_LIVE", "LINE_NOT_OPERATOR",
+           "MAPPING_FILE", "MAPPING_SHA256", "OPERATOR_EVIDENCE", "OPERATOR_LINE_NOT_OWNERS",
+           "OPERATOR_LINE_REFUSED",
+           "OPERATOR_REVISION", "OPERATOR_TIMES_DIFFER", "PAPER_HALT_FILE", "PAPER_MODE",
            "WORKING_WHILE_FLAT", "PaperStartRefused", "anchor_limits", "build_broker",
-           "build_problem", "build_record_path", "line_problem", "load_mapping",
-           "order_capable_problem", "replay_file_sha256", "service_problem", "session_inputs",
-           "working_while_flat"]
+           "build_problem", "build_record_path", "instructions", "line_problem", "load_mapping",
+           "operator_identity_problem", "operator_line_problem", "order_capable_problem",
+           "replay_file_sha256", "service_problem", "session_inputs", "working_while_flat"]

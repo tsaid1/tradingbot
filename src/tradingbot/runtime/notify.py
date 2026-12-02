@@ -90,6 +90,12 @@ PAPER_HALT_SIBLING_FILLED = "PAPER_HALT_SIBLING_FILLED"
 # Paper mode: a replay line whose provenance is not LIVE_API_USER_CONTEXT was refused before
 # anything acted on it (the provenance lock; identifiers and its provenance only).
 PAPER_REPLAY_LINE_NOT_LIVE = "PAPER_REPLAY_LINE_NOT_LIVE"
+# Paper mode, an operator session (DECIDED 91): a line refused before anything acted on it (not an
+# OPERATOR_AUTHORED line as the one writer writes it, or at a broken place of its file's chain); the
+# file's chain found broken (every later line refused until a new file); a new file read.
+PAPER_OPERATOR_LINE_REFUSED = "PAPER_OPERATOR_LINE_REFUSED"
+PAPER_OPERATOR_CHAIN_BROKEN = "PAPER_OPERATOR_CHAIN_BROKEN"
+PAPER_OPERATOR_NEW_FILE = "PAPER_OPERATOR_NEW_FILE"
 
 
 @runtime_checkable
