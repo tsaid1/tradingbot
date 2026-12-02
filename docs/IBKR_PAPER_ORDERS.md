@@ -751,13 +751,28 @@ fractions and points are code constants in `paper_test_3.py`):
    index's tick) and the target exit (at or above + 1.5%, rounded up), in one group. All three
    acknowledged by callback and echoed as sent, else the entry and its exits are cancelled
    (confirmed) and the stage ends. The entry must fill within 120 s, else the same cancels and
-   `STAGE4_ENTRY_NOT_FILLED`.
+   `STAGE4_ENTRY_NOT_FILLED`. **That path is instrumented (C10b, below)**, and one rule was added
+   to it: a fill of the entry reported AFTER its cancel was confirmed (seen in the confirming
+   reads, or in one fresh read after them) is a held share like any fill reported meanwhile, so
+   the stage goes on to the protection check, and from there to the fallback close when the exits
+   are gone (`_Lifecycle.abandon`; the finding is in the C10b paragraph).
 3. **Protection confirmed.** Within 15 s of the entry's fill, and again after a 30 s hold: each
    exit reported working (PreSubmitted or Submitted) by an orderStatus naming this client after the
    fill (or after the hold; a lookup's reply counts and is marked), each in the BROKER's open-orders
    answer working, quantity 1, linked to the entry, its condition and group echoed there exactly as
    sent; the position read 1 equal to the experiment's own fills 1. A position disagreement halts.
    Otherwise a failure ends in the fallback close.
+   **Then the cancel of the filled entry (C10a, no submission).** ONE cancel of the entry's own
+   order id, the entry being filled and both exits confirmed working twice; TWS's reply or none
+   within the session's cancel wait (3 s), the exits looked at throughout; then a fresh read of
+   the position and both exits (the same check as the two before it), compared with the read after
+   the hold. Exactly as before: recorded, and the stage goes on to the raise. A share held and the
+   protection not confirmed exactly as before (an exit missing, changed, cancelled or not listed):
+   the runner's existing recovery, `_Lifecycle.unprotected` (the fallback close below, or the halt
+   on a position disagreement), with the result `STAGE4_PROTECTION_LOST_AT_PARENT_CANCEL`; never a
+   pass. An exit's fill: the hazard, as everywhere. Not sent once an exit has reported a fill (the
+   raise's own look then runs the hazard). Sent once, never retried; a stage that submitted never
+   runs again, so once per journal.
 4. **Stop raised.** One amendment: the stop exit's level up 10 index points; it passes only when
    the broker's echo shows the new level and is otherwise as sent. Rejected or refused (the
    original stands), or echoed with the new level but another field different: the fallback
@@ -786,6 +801,99 @@ fractions and points are code constants in `paper_test_3.py`):
    at the entry's fill price, point 1), confirmed working by the broker's answer within 15 s.
    After the last unfilled attempt the share is held with that exit
    (`STAGE4_CLOSE_NOT_FILLED`). Worst case: 3 + 1 + 1 + (1 + 1) x 2 = 9.
+7. **The reconnect evidence (C9), after the stage has ended.** Reads only, below.
+
+### Stage 4's four recorded observations (DECIDED 78 and 79; no added submission)
+
+The owner approved the builder brief for these four; each paper session is still approved
+separately. None of them adds a submission: the caps, the count of 13 and every stage's
+submissions are as before. The only added frame is C10a's one cancel. A cancel is never a
+submission: `PaperOrderSession._send_cancel` issues its one-shot CANCEL_ORDER permit without
+recording anything in the journal (`_send_place` records every PLACE_ORDER first) and without
+asking the guard; the wire check decodes only PLACE_ORDER. Each observation has its own line, with
+its own result code, in the capability table (below) and in the evidence; none passes or fails the
+stage by itself (C10a's recovery, when entered, is the stage's own ending).
+
+- **C9, the reconnect evidence** (`c9_reconnect`; `paper_test_3._reconnect_evidence`). A closing
+  step of stage 4, not a stage of its own: it needs this stage's own record of what was sent and
+  received, and it adds no command, no approval line and no submission; the stage list, the plan
+  and the build record's check are unchanged. Only when the stage ended FLAT with no working order
+  of this client (its own last reads: the pass's reconciliation, else the ending's reads) and
+  without an error: the stage's session is disconnected, and a NEW session connects with the same
+  config (the same client id, the same day). It reads its position and this client's open orders
+  first: a share held or an order working ends it there (`NOT_FLAT_AT_RECONNECT`, and the stage's
+  message gains that read and the TWS procedure). Otherwise it reads the completed orders and the
+  day's executions and records, against this stage's own record: whether the earlier Cancelled
+  sibling exit is listed with its reference and final status; whether every order of the stage is
+  listed with its reference and the same final status, and its completed-order message carries its
+  echo whole (the fields `echo_differences` compares, with the message's field presence beside
+  it); whether every execution comes back whole (order id, client id, permanent id, reference,
+  side, quantity, price, time). Result: `SHOWN`, `NOT_WHOLE` (naming what did not come back),
+  `NOT_RUN` (why) or `READ_FAILED`. Never an account id; it never sends or cancels anything.
+- **C10a, the cancel of the filled entry** (`c10a_parent_cancel`; `_Lifecycle.parent_cancel`):
+  step 3 above. Recorded: the outbound cancel with its time; TWS's reply as received (the first
+  callback for the entry after the send that is not a lookup's answer: its error code and text, or
+  its status) or `NO_REPLY` when the cancel wait passed; every callback for the entry and both
+  exits after the send, and any after the fresh read; the fresh read and its differences from the
+  read before it. Result: `EXITS_UNCHANGED`, `PROTECTION_NOT_CONFIRMED` (the recovery entered),
+  `EXIT_FILLED` (the hazard), `NOT_SENT` (an exit had reported a fill) or `NOT_REACHED`. The
+  frame goes through the session's own cancel frame, `PaperOrderSession._send_cancel`: the
+  session's `cancel` refuses an order it already knows final (a filled entry) without any frame.
+- **C10b, the entry's cancel while its fill is unknown** (`c10b_entry_cancel`;
+  `_Lifecycle.abandon`): the existing path when the entry has not filled in time (and when the
+  bracket's acknowledgement or echo failed), instrumented; no trade and no cancel added. Recorded,
+  on the session's monotonic clock with each event's UTC time beside it: when the cancel was
+  decided and sent; every callback for the entry and both exits afterwards, in arrival order (a
+  fill, the cancel's confirmation, an error); one fresh read of the entry, both exits, the
+  position and the entry's executions; what the stage then did. A partial fill cannot occur with
+  one share. Result: `OBSERVED` with its ordering (`FILL_BEFORE_CANCEL_SENT`,
+  `FILL_BEFORE_CANCEL_CONFIRMATION`, `CANCEL_CONFIRMED_THEN_FILL`), or `NOT_OBSERVED_IN_PAPER`
+  (the entry filled within its timeout, or the cancel was confirmed and no fill came). On paper
+  the overlap may never occur (an entry at the ask fills at once): the evidence then says "not
+  observed in paper", and that gap goes to the decision on the runtime's session. No trade is
+  repeated, no wait widened and no entry priced away from the ask to make it happen.
+  **Finding, fixed inside the existing rules:** on the merged code, a fill of the entry reported
+  AFTER its cancel was confirmed was not treated as a held share: during the confirming reads the
+  stage halted (`STAGE4_CANCEL_NOT_CONFIRMED_BY_READ`) with the share unprotected, and after them
+  it ended `STAGE4_ENTRY_NOT_FILLED`, "cancelled (confirmed by a read)", with the share held. Now
+  such a fill, seen in the confirming reads or in the one fresh read after them, takes the path of
+  any fill reported meanwhile (the protection check, then the fallback close). What no runner can
+  see: a fill reported after the stage's own last read. C9's read after a flat ending would show
+  it (`NOT_FLAT_AT_RECONNECT`); otherwise the TWS window, as every ending's TWS procedure says.
+- **C11, the deadline slack** (`c11_deadline_slack`; `observations.deadline_slack`). A
+  MEASUREMENT for the entry: it changes nothing stage 4 sends, and the staged runner has no send
+  deadline of its own. One clock: this machine's UTC wall clock, the one the runtime's check
+  before every frame reads. The index's own last-trade time is the exchange's clock (whole
+  seconds), related to this one only by the machine's clock synchronisation; the share's sides
+  are dated by this machine's receipt of their latest price. Recorded: the decision's reads in the
+  order they ran, each with its start, end and duration (the index's contract lookup, its stream
+  opened, the share's quote with each side's price time, the index's last with its own time); the
+  session's own reads inside its place, from the call to the first frame; the actual send
+  deadline; each frame of the bracket and the transmitting frame, each with its SIGNED slack in ms
+  (deadline minus frame: positive, the frame left before the deadline); the time from the
+  transmitting frame to the fill. **The deadline (the lead's reading, stated as such):** computed
+  by the SAME rule as the runtime's (`runtime_binding.IndexExitPaperBroker.entry_deadline`, not on
+  main, so restated in `observations.entry_deadline` with its constants and never imported): the
+  earliest of the publication plus the signal-age limit, the index value's own time plus its age
+  limit, and the execution quote's older side plus its age limit (the committed paper mapping's
+  limits: ninety, five and three seconds). The staged runner has no publication: the moment the
+  stage's decision began stands in for it, the latest a publication could have been, and it never
+  binds here. A test fails when the restated rule drifts from the runtime's
+  (`tests/test_ibkr_paper_test_3_observations_pure.py`, skipped while the runtime's module is
+  absent). A frame that left after the deadline is recorded as "the runtime's deadline would have
+  prevented this frame, by N ms" (`FRAME_AFTER_DEADLINE`); no transmitting frame is `NO_FRAME`,
+  and when a time rule of the staged runner (the guard's liquid-hours rule, re-checked
+  immediately before every frame) stopped it, it says so with the times.
+
+**What the fake assumes for the three answers nobody has seen yet** (`tests/_ibkr_fake_tws_spx.py`;
+each is an assumption, not a fact about TWS): (1) to a cancel of a FILLED entry, the fake by
+default refuses with code 161 and touches nothing (`filled_entry_cancel`; the tests also make it
+send nothing, cancel one exit, cancel both, or answer late); (2) to a cancel of a working,
+unfilled entry, the fake by default confirms it at once (code 202 and Cancelled) and cancels its
+exits with it; a fill racing that cancel happens only where a test scripts it
+(`entry_cancel_race`: the fill first, or the confirmation first and the fill after it, at once or
+held back); (3) across a reconnect the fake keeps every order and execution of the day and lists
+every final order with all its fields as received, conditions included.
 
 The evidence records, for every stage: each frame sent and each acknowledgement with its delay and
 whether by callback (`callback_ack`, `session_diagnostics.order_events`); the conditions and
@@ -795,10 +903,13 @@ the first index print at or beyond the trigger level seen by the session, the ex
 fill, the sibling's cancel and who cancelled it), the fill prices of every execution
 (`executions`, `lookups_after`), the final position, open orders, executions and completed orders
 by lookup; for stage 1 the index's conId, minimum tick and print cadence; for stage 2 its limit
-with the bid and the fraction of it (`order`, repeated in the proof of C2); and at the end a
-capability table C1 to C8 (`capabilities`: SHOWN, NOT SHOWN or FAILED, each with the fields that
-prove it; a capability a stage does not address is NOT SHOWN there), with the `FLAGS` line
-(above) beside it.
+with the bid and the fraction of it (`order`, repeated in the proof of C2); for stages 2 to 4 the
+decision's reads with their times (`decision_reads`); for stage 4 the four observations
+(`c9_reconnect`, `c10a_parent_cancel`, `c10b_entry_cancel`, `c11_deadline_slack`); and at the end a
+capability table C1 to C11 (`capabilities`: for C1 to C8 SHOWN, NOT SHOWN or FAILED, each with the
+fields that prove it; for C9 to C11 each observation's own result code, with a one-line summary; a
+capability a stage does not address is NOT SHOWN there), with the `FLAGS` line (above) beside it.
+The script prints the table as one line after every stage (`capabilities: ...`).
 
 ### The main hazard: a second exit after the share is sold
 
@@ -807,13 +918,15 @@ ever fired. The handling:
 
 - the two exits are one one-cancels-all group of type 1, held at the broker;
 - the moment either exit reports any fill (its status or an execution of this client), as stage 4
-  sees it: the waits for the entry's fill, the hold and the trigger's 20 s look at both exits
-  every 0.05 s, the protection checks between their reads, the trigger's index read before every
+  sees it: the waits for the entry's fill, the hold, the answer to the cancel of the filled
+  entry (C10a) and the trigger's 20 s look at both exits every 0.05 s, the protection checks
+  (C10a's fresh read included) between their reads, the trigger's index read before every
   poll (every 0.1 s) and the fallback's quote reads before every read; the waits that do not
   look are bounded: the acknowledgement and echo waits of the bracket and of each amendment (at
-  most the 5 s acknowledgement wait each), the confirming reads (at most 3 reads 2 s apart) and
-  the close's own 10 s (the exits are cancelled then); a look follows each of them, comes before
-  every amendment, and comes on any exception (below). Then `_secure_sibling` runs: it waits up
+  most the 5 s acknowledgement wait each), the confirming reads (at most 3 reads 2 s apart), the
+  one read C10b adds after the entry's cancel (one lookup of each kind) and the close's own 10 s
+  (the exits are cancelled then); a look follows each of them, comes before every amendment and
+  before C10a's cancel, and comes on any exception (below). Then `_secure_sibling` runs: it waits up
   to 2 s (`SIBLING_WAIT_SECONDS`) for the broker's own cancel of the sibling; if none, this
   runner sends the cancel itself and waits as long again; then a read must show the sibling gone
   from the open orders and Cancelled in the completed orders;
@@ -901,7 +1014,7 @@ Every other ending prints the SPY TWS procedure:
 | `STAGE3_BOTH_EXITS_FILLED`, `STAGE4_BOTH_EXITS_FILLED` | halt: the account may be short one share | reconcile by hand: only if TWS shows -1, buy 1 there (limit at the ask) |
 | `STAGE4_ACK_NOT_BY_CALLBACK`, `STAGE4_ECHO_MISMATCH` (before the fill), `STAGE4_ENTRY_NOT_FILLED` | ending: the entry and its exits cancelled and confirmed | confirm in TWS |
 | `STAGE4_ENTRY_NOT_CONFIRMED_CANCELLED`, `STAGE4_CANCEL_NOT_CONFIRMED_BY_READ` | halt | reconcile by hand in TWS |
-| `STAGE4_PROTECTION_UNCONFIRMED`, `STAGE4_PROTECTION_LOST`, `STAGE4_RAISE_NOT_ECHOED`, `STAGE4_TRIGGER_NO_INDEX`, `STAGE4_TRIGGER_NOT_SENT`, `STAGE4_TRIGGER_REJECTED`, `STAGE4_TRIGGER_NOT_RELEASED` | the fallback close (never a pass); the result names why | normally flat: confirm in TWS; otherwise as the message says |
+| `STAGE4_PROTECTION_UNCONFIRMED`, `STAGE4_PROTECTION_LOST`, `STAGE4_PROTECTION_LOST_AT_PARENT_CANCEL` (C10a), `STAGE4_RAISE_NOT_ECHOED`, `STAGE4_TRIGGER_NO_INDEX`, `STAGE4_TRIGGER_NOT_SENT`, `STAGE4_TRIGGER_REJECTED`, `STAGE4_TRIGGER_NOT_RELEASED` | the fallback close (never a pass); the result names why | normally flat: confirm in TWS; otherwise as the message says |
 | `STAGE4_POSITION_DISAGREEMENT`, `STAGE4_RAISE_OUTCOME_UNKNOWN`, `STAGE4_TRIGGER_OUTCOME_UNKNOWN` | halt | reconcile by hand in TWS |
 | `STAGE4_EXIT_FILLED_UNEXPECTEDLY`, `STAGE4_TARGET_EXIT_FILLED`, `STAGE4_TRIGGER_LATE`, `STAGE4_SIBLING_CANCELLED_BY_RUNNER`, `STAGE4_ECHO_MISMATCH` (after the trigger), `STAGE4_NOT_CLEAN` | ending after a sale, sibling confirmed cancelled; not a pass | confirm flat in TWS |
 | `STAGE4_EXIT_CANCEL_NOT_CONFIRMED`, `STAGE4_PROTECTION_CANCEL_NOT_CONFIRMED`, `STAGE4_CLOSE_OUTCOME_UNKNOWN`, `STAGE4_PROTECTION_NOT_RESTORED` | halt | reconcile by hand in TWS at once (a share may be unprotected) |
@@ -930,6 +1043,10 @@ reconciliation by hand as every halt.
 | C6 | the condition FIRES on the index's last price, and how long it takes | stage 4, the trigger | the fallback close; the capability stays unproven |
 | C7 | the broker cancels the sibling exit when one fills, and how it reports it | stage 4 | the runner cancels it (confirmed); recorded; not passed |
 | C8 | a one-share market sale fills and is reported like a real fill (no precaution dialog blocks it) | stage 4 | manual close; recorded |
+| C9 | after a disconnect and a reconnect the same day, the completed orders list the earlier Cancelled sibling exit, and the echoes and executions come back whole | stage 4, after a flat ending (reads only) | recorded (`NOT_WHOLE` names what did not come back): the runtime's restart after a secured pair then ends in a false but safe HALT; its runbook must say so, or the restart design changes |
+| C10a | what TWS answers to ONE cancel of the filled entry, and what it does to its two exits | stage 4, after the protection is confirmed twice | exits touched: the existing recovery closes the share, not passed; and the runtime's cancel of an entry at its deadline is not safe as built (no runtime session until redesigned) |
+| C10b | the entry's cancel while its fill is unknown: the order of the fill and cancel callbacks | stage 4, only if the entry does not fill in time | `NOT_OBSERVED_IN_PAPER` is not a failure: that gap goes to the runtime session's decision |
+| C11 | the actual send deadline and the transmitting frame on one clock: the signed slack | stage 4's entry | a negative slack is recorded as a frame the runtime's deadline would have prevented; its limits are then proposed again to the owner before a runtime session |
 
 ### What `paper-test-3` does NOT show
 
@@ -938,6 +1055,14 @@ while a condition waits; the trigger's latency in a fast market (one session, on
 product's own path (the runtime, the mapping and the gateway are not used: the stages are scripted
 at the order adapter, and `IbkrPaperBroker` still refuses conditions); and whether TWS honours the
 explicit `transmit=false` and condition-flag presence (shown only indirectly, by what is echoed).
+Of the four recorded observations: C9 shows one reconnect of this client the same day, not a
+restart of TWS itself nor a reconnect on another day; C10a shows TWS's answer to a cancel of an
+entry that is KNOWN filled, sent seconds after the fill, which is the runtime's race only in part
+(the runtime's cancel at its deadline would leave before its fill is known, within moments of it);
+C10b will most likely be "not observed in paper", since an entry at the ask fills at once; C11
+measures the staged runner's own reads (a held index stream, its own quote read), not the
+runtime's (a short index window, its own execution quote), on one session's timing, and the
+publication's limit never binds there.
 
 ### Running `paper-test-3`: one recorded suite per build, checks per stage, one approval
 
@@ -999,6 +1124,25 @@ session at any stage boundary. TWS: the API message log at Detail, "Bypass Order
 API orders" recorded; Read-Only API ON for stage 0, OFF for stages 1 to 4, back ON at the end;
 the owner at the paper TWS until the account is confirmed flat.
 
+**The four recorded observations at the session (C9 to C11; nothing new to do by hand).** A build
+recorded before these four were added is NOT valid for a session of this code: its commit differs,
+so `check` and the experiment script refuse it (`BUILD REFUSED`); record the new build as above.
+Nothing else about `record` and `check` changes, and the stage list, the plan and the commands are
+the same. After every stage the script prints one more line, `capabilities: ...`, the table with
+each line's result code (stages 1 to 3 show the four new lines as NOT SHOWN). In stage 4 the
+operator sees nothing new while it runs and does nothing new by hand:
+- C10a's cancel goes out by itself after the protection is confirmed the second time; when its
+  line reads `PROTECTION_NOT_CONFIRMED`, the stage has ended in the fallback close
+  (`STAGE4_PROTECTION_LOST_AT_PARENT_CANCEL`) and the owner does what that ending's message says,
+  as for every fallback ending;
+- C10b needs nothing; its line most likely reads `NOT_OBSERVED_IN_PAPER`;
+- C11 needs nothing: it is computed after the stage from what was recorded;
+- C9 runs by itself after a flat ending: a few seconds more, a new connection with the same client
+  id, reads only. When its line reads `NOT_FLAT_AT_RECONNECT`, the stage's message ends with that
+  read and the TWS procedure: follow it at once, in the TWS window.
+
+The lead reports the four lines after stage 4 with the rest of the evidence.
+
 **Emergency stop for `paper-test-3`.** The TWS window is the source of truth. In the paper TWS:
 cancel every working SPY order of the experiment you can see there (the two index exits are SELL
 orders at market with a condition on the S&P 500 index; a resting closing limit is a SELL LMT);
@@ -1017,7 +1161,11 @@ TWS keeps `ocaGroup`/`ocaType` as sent; what TWS does to conditional children wh
 cancelled; how fast a price condition fires after the print that meets it and which data it needs;
 whether TWS cancels the sibling itself and reports it by an orderStatus; whether a precaution
 dialog stops a market order on paper; whether an amendment of a condition's level is answered
-with an open-order echo before the order is released.
+with an open-order echo before the order is released. And the three the fake can only assume
+(the four observations, above): what TWS answers to a cancel of a filled entry, and whether it
+touches that entry's exits (C10a); in which order the fill and the cancel's confirmation are
+reported when they overlap (C10b); what the completed orders and executions carry after a
+reconnect (C9).
 
 ## Emergency stop
 

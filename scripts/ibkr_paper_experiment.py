@@ -146,6 +146,11 @@ def main(argv: list[str] | None = None) -> int:
           + (f" - {evidence['error']}" if evidence.get("error") else ""))
     print(f"submissions: {evidence.get('submissions_before')} -> "
           f"{evidence.get('submissions_after')}")
+    if evidence.get("capabilities"):  # paper-test-3: its capability table, one line
+        print("capabilities: " + "; ".join(
+            f"{k} {v.get('verdict')}" + (f" ({v['proof']['summary']})" if isinstance(
+                v.get("proof"), dict) and v["proof"].get("summary") else "")
+            for k, v in evidence["capabilities"].items()))
     print(f"evidence: {path}")
     if args.stage == "stage1-lookups":
         print(SUITE_REMINDER_3 if evidence.get("experiment") == "paper-test-3" else SUITE_REMINDER)

@@ -663,7 +663,9 @@ def test_stage4_lost_trigger_acknowledgement_without_release_halts(tws, p3, monk
     ev = run(S4, p3)
     assert ev["result"] == "STAGE4_TRIGGER_OUTCOME_UNKNOWN" and not ev["passed"]
     assert "Reconcile by hand in TWS" in ev["why_failed"]
-    assert tws.count("CANCEL_ORDER") == tws_cancels_before_stage4(ev)
+    # stage 4's one cancel is C10a's, of the filled entry (DECIDED 79): no exit was cancelled
+    assert tws.count("CANCEL_ORDER") == tws_cancels_before_stage4(ev) + 1
+    assert ev["c10a_parent_cancel"]["sent"]
 
 
 def tws_cancels_before_stage4(ev) -> int:
@@ -1060,8 +1062,11 @@ def test_b2_close_attempt_1_without_a_quote_cancels_nothing(tws, p3, monkeypatch
     assert {v["valued_at"] for v in values if v["order_id"] == stop.order_id
             and v["at"] > ev["timeline"][0]["at"]} >= {"its BUY parent's limit"}
     assert stop.working and target.working and position(tws) == 1
-    stage4_cancels = tws.count("CANCEL_ORDER") - tws_cancels_before_stage4(ev)
-    assert stage4_cancels == 0
+    stage4_cancels = [r.orderId for n, r in tws.requests if n == "CANCEL_ORDER"][
+        tws_cancels_before_stage4(ev):]
+    # only C10a's one cancel of the filled entry (DECIDED 79): no exit was cancelled
+    assert stage4_cancels == [ev["c10a_parent_cancel"]["order_id"]]
+    assert stop.order_id not in stage4_cancels and target.order_id not in stage4_cancels
 
 
 # --- B4: no printed instruction leaves a market SELL working on a share that is gone ------------------

@@ -11,7 +11,9 @@ market order, filled at the touch. Conditions are judged only at a print, never 
 placement or amendment itself (``ticker`` prints in the background). When a child fills, the broker cancels its one-cancels-all
 siblings (``oca_broker_cancels``). Amendments replace the conditions. Every open-order echo is
 the order exactly as received unless ``echo_edit`` changes it (a broker that echoes something
-else). Knobs below.
+else). The answers nobody has seen from the real TWS yet (a cancel of a filled entry; a cancel
+racing the entry's fill) are knobs whose defaults are ASSUMPTIONS (``filled_entry_cancel``,
+``entry_cancel_race``). Every order and execution is kept across a reconnect. Knobs below.
 """
 from __future__ import annotations
 
@@ -64,6 +66,20 @@ class FakeSpxTws(FakeOrderTws):
         self.echo_edit = None  # callable(order_id, OrderProto): change what the broker echoes
         self.fill_price_offset = 0.0  # a market SELL fills at bid + this
         self.on_release = None  # callable(FakeOrder): instead of filling a released order
+        # --- two answers nobody has seen from the real TWS yet (paper-test-3's C10a and C10b);
+        # the defaults are ASSUMPTIONS (docs/IBKR_PAPER_ORDERS.md says so) ---
+        # a cancel of a FILLED entry (C10a): "refuse" (161, nothing touched: the default),
+        # "silent" (no answer at all), "cancel_stop" (its stop exit cancelled, then 161),
+        # "cancel_children" (both exits cancelled, then 161), "refuse_later" (161 held back until
+        # ``release_held``)
+        self.filled_entry_cancel = "refuse"
+        # a cancel of a WORKING, unfilled entry (C10b): None (confirmed with 202 + Cancelled, its
+        # children with it per ``cancel_children_with_parent``: the default); "fill_wins" (the
+        # entry fills first, then the cancel is refused, 161); "cancel_then_fill" (the cancel
+        # confirmed as by default, then the entry's fill reported at once); "cancel_then_fill_later"
+        # (the same, the fill held back until ``release_held``)
+        self.entry_cancel_race = None
+        self.held: list = []  # answers held back by a knob above
         self.index_streams: set[int] = set()
         self.on.update({
             "REQ_CONTRACT_DATA": FakeSpxTws.contract_handler,
@@ -235,6 +251,13 @@ class FakeSpxTws(FakeOrderTws):
             conn.push(error_frame(req.orderId, 10147,
                                   f"OrderId {req.orderId} that needs to be cancelled is not found."))
             return
+        entry = not fo.order.parentId and bool(s.children(fo.order_id))
+        if entry and fo.status == "Filled" and s.filled_entry_cancel != "refuse":
+            s._cancel_filled_entry(conn, fo)
+            return
+        if entry and fo.working and s.entry_cancel_race is not None:
+            s._cancel_racing_entry(conn, fo)
+            return
         if fo.status in TERMINAL or fo.rejected:
             conn.push(error_frame(req.orderId, 161, "Cancel attempted when order is not in a "
                                                     "cancellable state."))
@@ -246,6 +269,54 @@ class FakeSpxTws(FakeOrderTws):
             s._set(target, "Cancelled")
             conn.push(error_frame(target.order_id, 202, "Order Canceled - reason:"))
             conn.push(s._status(target))
+
+    _REFUSED = "Cancel attempted when order is not in a cancellable state."
+
+    def _cancel_filled_entry(self, conn: FakeConnection, fo: FakeOrder) -> None:
+        """C10a: the answers ``filled_entry_cancel`` names other than the default refusal."""
+        mode, refuse = self.filled_entry_cancel, error_frame(fo.order_id, 161, self._REFUSED)
+        if mode == "silent":
+            return
+        if mode == "refuse_later":
+            self.held.append(lambda: conn.push(refuse))
+            return
+        kids = [c for c in self.children(fo.order_id) if c.working]
+        if mode == "cancel_stop":
+            kids = [c for c in kids if not c.order.conditions[0].isMore]
+        for c in kids:
+            self._set(c, "Cancelled")
+            conn.push(error_frame(c.order_id, 202, "Order Canceled - reason:"))
+            conn.push(self._status(c))
+        conn.push(refuse)
+
+    def _cancel_racing_entry(self, conn: FakeConnection, fo: FakeOrder) -> None:
+        """C10b: the entry's fill and its cancel overlap, in the order ``entry_cancel_race``
+        names."""
+        mode = self.entry_cancel_race
+        if mode == "fill_wins":
+            self.fill(fo.order_id, 1, fo.order.lmtPrice)  # the children become active
+            conn.push(error_frame(fo.order_id, 161, self._REFUSED))
+            return
+        kids = ([c for c in self.children(fo.order_id) if c.status not in TERMINAL]
+                if self.cancel_children_with_parent else [])
+        for target in [fo, *kids]:
+            self._set(target, "Cancelled")
+            conn.push(error_frame(target.order_id, 202, "Order Canceled - reason:"))
+            conn.push(self._status(target))
+
+        def late_fill() -> None:
+            self.fill(fo.order_id, 1, fo.order.lmtPrice)
+
+        if mode == "cancel_then_fill":
+            late_fill()
+        else:
+            self.held.append(late_fill)
+
+    def release_held(self) -> None:
+        """Send the answers held back by ``filled_entry_cancel`` / ``entry_cancel_race``."""
+        held, self.held = self.held, []
+        for f in held:
+            f()
 
     def fill(self, order_id: int, qty: str | int = 1, price: float | None = None) -> str:
         fo = self.orders[order_id]
