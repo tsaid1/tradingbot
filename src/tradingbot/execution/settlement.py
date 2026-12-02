@@ -45,6 +45,8 @@ from tradingbot.execution import operator_catalog as cat
 from tradingbot.execution.broker import TERMINAL_STATUSES, BrokerError, OrderSide, OrderStatus
 from tradingbot.execution.coordinator import (
     COMPLETED_LOOKBACK,
+    DECLARED_FILL_FROM_EARLIER_VERSION,
+    EARLIER_DECLARATION_REBASED,
     ENTRY_STATE_UNKNOWN,
     OPERATOR_EXECUTION_ATTRIBUTED,
     OPERATOR_RELEASE_ATTESTED,
@@ -58,7 +60,14 @@ from tradingbot.execution.coordinator import (
     _contract_from,
 )
 from tradingbot.execution.reconcile import DiscrepancyKind
-from tradingbot.execution.store import UNRESOLVED_STATES, Intent, IntentState, OrderRow, Role
+from tradingbot.execution.store import (
+    DECLARED_RULE,
+    UNRESOLVED_STATES,
+    Intent,
+    IntentState,
+    OrderRow,
+    Role,
+)
 from tradingbot.models import Action, PositionSide, StrictModel
 
 # The intent-outcome exceptions a settlement ends (they describe the outcome now declared).
@@ -69,6 +78,19 @@ SETTLED_KINDS = (
     UNKNOWN_OUTCOME_EXIT_NOT_RESENT,  # default exit mode, review S2
 )
 MIN_NOTE_CHARS = 8
+# A FILLED declaration the broker's executions do not cover yet may be corrected once: still
+# partly evidenced (PARTIAL), or kept after its order ended with fewer executions than declared
+# because the broker's confirmed position agreed with the declaration (KEPT).
+CORRECTABLE_STATES = ("PARTIAL", "KEPT")
+
+
+def _correctable(declared: dict) -> bool:
+    """A declaration the operator may correct with the order's total: PARTIAL or KEPT, or one an
+    earlier version recorded and did not finish (DECLARED or PARTIAL without this version's
+    mark), which the correction re-bases under this version's rule (correction 1, item 4)."""
+    if declared["declared_state"] in CORRECTABLE_STATES:
+        return True
+    return declared.get("declared_rule") is None and declared["declared_state"] == "DECLARED"
 
 
 class OperatorResult(StrictModel):
@@ -192,7 +214,7 @@ def settle_intent(
     if done is not None:
         return done
     declared = coord.store.declared_fill(order_ref)
-    if outcome == "FILLED" and declared is not None and declared["declared_state"] == "PARTIAL":
+    if outcome == "FILLED" and declared is not None and _correctable(declared):
         return _correct_declaration(coord, request_id, order_ref, declared, confirmation, note,
                                     operator, quantity, avg_price)
     intent = coord.store.intent(order_ref)
@@ -298,8 +320,18 @@ def _correct_declaration(coord, request_id, order_ref, declared, confirmation, n
     """Review F10: the one second settlement allowed. A FILLED declaration the broker evidences
     only in part may be corrected by a new FILLED settlement naming the true total: never below
     what the broker's executions already show, never above the order, and never one the broker's
-    position contradicts. It only changes what the declaration still counts; the block lifts
-    only when the broker's executions then cover it."""
+    position contradicts. One that gives an exit's declared shares back needs the broker's
+    position to hold them without another intent of unknown outcome having filled (correction
+    2, as the evidence pass's gate). It only changes what the declaration still counts; the
+    block lifts only when the broker's executions then cover it.
+
+    Correction 1, item 4: it is also how the operator deals with a declaration an earlier version
+    recorded and did not finish (DECLARED_FILL_FROM_EARLIER_VERSION): the broker's executions of
+    the order that are held meanwhile count as shown (never below them), the row is re-based
+    under this version's rule (the total as ``declared_quantity``, the mark) in the same
+    transaction as its journal row, and the record resolves; the held executions are then
+    applied by the next sync and replace the rest. Accepted only if the follower position the
+    broker's position must then equal agrees with it."""
     intent = coord.store.intent(order_ref)
     idea = intent.idea_id
     refuse = lambda reasons, before=None: _refuse(
@@ -324,15 +356,22 @@ def _correct_declaration(coord, request_id, order_ref, declared, confirmation, n
         return refuse(["BROKER_UNREADABLE"], before)
     try:
         broker_positions = coord.broker.positions()
+        executions = coord.broker.executions()
     except BrokerError:
         coord.mark_broker_unreadable("operator settlement", BrokerError("read failed"))
         return refuse(["BROKER_UNREADABLE"], before)
     declared = coord.store.declared_fill(order_ref)
-    if declared["declared_state"] != "PARTIAL":
+    if not _correctable(declared):
         return refuse([f"DECLARATION_ALREADY_{declared['declared_state']}"], before)
+    earlier = declared["declared_rule"] is None
     got = sum(f["quantity"] for f in coord.store.evidenced_fills(order_ref))
-    if quantity < got:
-        problems.append(f"CORRECTION_BELOW_BROKER_EVIDENCE:{quantity}<{got}")
+    # Executions of the order the broker shows that the ledger has not applied (held for an
+    # earlier version's declaration; none otherwise, the sync above applied them): they will
+    # replace the declared rest, so the total is never below them either.
+    waiting = sum(f.quantity for f in executions
+                  if f.order_ref == order_ref and not coord.store.has_fill(f.exec_id))
+    if quantity < got + waiting:
+        problems.append(f"CORRECTION_BELOW_BROKER_EVIDENCE:{quantity}<{got + waiting}")
     if quantity > intent.quantity:
         problems.append(f"FILL_EXCEEDS_ORDER:{quantity}>{intent.quantity}")
     contract = _contract_from(intent.contract)
@@ -341,21 +380,39 @@ def _correct_declaration(coord, request_id, order_ref, declared, confirmation, n
     if problems:
         return refuse(problems, before)
     counted = got + declared["quantity"]
-    contradiction = _position_contradiction(coord, intent, quantity - counted, broker_positions,
-                                            "FILLED")
+    if intent.action in (Action.REDUCE, Action.CLOSE):
+        # Correction 1 (the review's floor): a correction raising an exit's total beyond what the
+        # idea holds would take the ledger through zero; refused as a first settlement is.
+        pos = coord.store.position(idea)
+        if pos is None or quantity - counted > pos.quantity:
+            return refuse(["EXIT_FILL_EXCEEDS_FOLLOWER_POSITION"], before)
+    contradiction = _position_contradiction(
+        coord, intent, quantity - counted, broker_positions, "FILLED",
+        gives_back=intent.action in (Action.REDUCE, Action.CLOSE) and quantity < counted)
     if contradiction:
         return refuse([contradiction], before)
     now = coord.clock()
-    coord.store.set_declared_remainder(declared["exec_id"], max(quantity - got, 0), "PARTIAL",
-                                       now, declared_quantity=quantity, price=str(price))
-    coord.store.log(
-        now, "OPERATOR_SETTLEMENT_CORRECTED", order_ref=order_ref, idea_id=idea,
-        request_id=request_id, action=cat.SETTLE, target=order_ref, outcome="FILLED",
-        status="APPLIED", declared_before=declared["declared_quantity"],
-        declared_quantity=quantity, declared_price=str(price), evidenced=got, before=before,
-        operator=operator, note=note, note_sha256=note_digest(note),
-        rule="a partly evidenced FILLED declaration corrected; lifts only on broker evidence",
-    )
+    extra = {"rebased": True, "waiting": waiting} if earlier else {}
+    with coord.store.tx() as c:
+        coord.store.set_declared_remainder(declared["exec_id"], max(quantity - got, 0),
+                                           "PARTIAL", now, declared_quantity=quantity,
+                                           price=str(price), rule=DECLARED_RULE, c=c)
+        coord.store.log(
+            now, "OPERATOR_SETTLEMENT_CORRECTED", order_ref=order_ref, idea_id=idea, c=c,
+            request_id=request_id, action=cat.SETTLE, target=order_ref, outcome="FILLED",
+            status="APPLIED", declared_before=declared["declared_quantity"],
+            declared_quantity=quantity, declared_price=str(price), evidenced=got, before=before,
+            operator=operator, note=note, note_sha256=note_digest(note),
+            rule="a partly evidenced FILLED declaration corrected; lifts only on broker evidence",
+            **extra,
+        )
+        if earlier and coord.store.resolve_exceptions(
+                now, DECLARED_FILL_FROM_EARLIER_VERSION, idea_id=idea, order_ref=order_ref, c=c):
+            coord.store.log(now, EARLIER_DECLARATION_REBASED, order_ref=order_ref, idea_id=idea,
+                            c=c, request_id=request_id, declared_quantity=quantity,
+                            waiting=waiting,
+                            rule="the operator's total re-based the earlier version's "
+                            "declaration under this version's rule")
     return OperatorResult(status="APPLIED", before=before, after=_state(coord, order_ref, idea))
 
 
@@ -383,9 +440,14 @@ def _fill_problems(coord, intent: Intent, quantity: int, price: Decimal, applied
     return out
 
 
-def _position_contradiction(coord, intent: Intent, delta: int, broker_positions, outcome) -> str:
+def _position_contradiction(coord, intent: Intent, delta: int, broker_positions, outcome,
+                            gives_back: bool = False) -> str:
     """After the settlement the follower's net position in the contract must be one the broker can
-    be holding: equal to the broker's, allowing only for other intents of unknown outcome there."""
+    be holding: equal to the broker's, allowing only for other intents of unknown outcome there.
+    ``gives_back`` (correction 2: a correction giving an exit's declared shares back): such an
+    intent that would explain a broker position short of the follower's counts only as possibly
+    filled, never as filled, so the broker's position must hold the follower's without it; the
+    refusal names those intents (their outcome first, then the correction again)."""
     key = _contract_key(coord, intent)
     ledger = sum(
         (1 if p.position_side == PositionSide.LONG else -1) * p.quantity
@@ -393,6 +455,7 @@ def _position_contradiction(coord, intent: Intent, delta: int, broker_positions,
     )
     after = ledger + _sign(intent.side) * delta
     lo = hi = 0
+    possibly = []  # the intents whose fill alone could explain a broker short of ``after``
     for other in coord.store.intents(UNRESOLVED_STATES):
         if other.order_ref == intent.order_ref or other.action == Action.MODIFY:
             continue
@@ -401,9 +464,14 @@ def _position_contradiction(coord, intent: Intent, delta: int, broker_positions,
         left = max(other.quantity - coord.store.filled_quantity(other.order_ref), 0)
         signed = _sign(other.side) * left
         lo, hi = lo + min(0, signed), hi + max(0, signed)
+        if signed * (after - ledger) < 0:
+            possibly.append(other.order_ref)
     broker = sum(p.quantity for p in broker_positions if p.contract.contract_key == key)
     if not (after + lo <= broker <= after + hi):
         return f"BROKER_POSITION_CONTRADICTS_{outcome}:follower_after={after},broker={broker}"
+    if gives_back and (broker - after) * (after - ledger) < 0:
+        return (f"BROKER_POSITION_HOLDS_IT_ONLY_IF_FILLED:{','.join(possibly)}:"
+                f"follower_after={after},broker={broker}")
     return ""
 
 
@@ -444,7 +512,10 @@ def _apply_settlement(coord, intent, rows, outcome, fill_qty, price, request_id,
     store = coord.store
     now = coord.clock()
     entry_row = next(r for r in rows if r.order_ref == intent.order_ref)
-    total = store.filled_quantity(intent.order_ref) + fill_qty
+    # Read through the caller's transaction (correction 1): what it has written for the order
+    # already counts (before, another connection read the committed state only).
+    total = c.execute("SELECT COALESCE(SUM(quantity),0) FROM exec_fills WHERE order_ref=?",
+                      (intent.order_ref,)).fetchone()[0] + fill_qty
     if outcome == "FILLED":
         state = IntentState.FILLED if total >= intent.quantity else IntentState.CANCELLED
         entry_status = OrderStatus.FILLED.value if state == IntentState.FILLED else "Cancelled"
@@ -455,9 +526,11 @@ def _apply_settlement(coord, intent, rows, outcome, fill_qty, price, request_id,
     unverified = _unverified_text(coord, intent, request_id, outcome)
     extra = {"part_of": part_of} if part_of else {}
     if fill_qty > 0:
+        # the declaration keeps the operator's TOTAL for the order (the broker's
+        # executions applied before it included), so that they never replace any of it.
         store.apply_fill(
             exec_id=f"OPERATOR:{request_id}", order=entry_row, quantity=fill_qty,
-            price=price, executed_at=now, at=now, c=c, declared=True,
+            price=price, executed_at=now, at=now, c=c, declared=True, declared_total=total,
         )
     c.execute(
         "UPDATE exec_intents SET state=?, broker_status=?, reasons=?, updated_at=? "
@@ -1119,6 +1192,14 @@ def clear_exception(
         coord._key_of(pos.symbol, pos.asset_class, pos.contract_key) if pos else f"IDEA:{idea}"
     )
     blocking = _blocking_in(coord, report, key, exclude=e)
+    earlier = e.kind == DECLARED_FILL_FROM_EARLIER_VERSION
+    if earlier:
+        # The executions held for the earlier version's row are the record's own lines: the
+        # contract must reconcile clean as it stands apart from them (correction 1, item 4).
+        held = [d for d in report.blocking if d.kind == DiscrepancyKind.UNAPPLIED_EXECUTION
+                and d.order_ref == ref]
+        blocking = _blocking_in(coord, report.model_copy(update={"discrepancies": [
+            d for d in report.discrepancies if d not in held]}), key, exclude=e)
     reasons = [f"CONTRACT_NOT_CLEAN:{','.join(blocking)}"] if blocking else []
     if e.kind == SETTLED_INTENT_CONTRADICTED and ref:
         # Review N4: the order that contradicted the settlement must have ended at the broker.
@@ -1128,11 +1209,32 @@ def clear_exception(
             return refuse(["BROKER_UNREADABLE"])
         if problem:
             reasons.insert(0, problem)
+    row, waiting = None, 0
+    if earlier and not reasons:
+        row = coord.store.declared_fill(ref)
+        if row is None or row["declared_rule"] is not None \
+                or row["declared_state"] not in ("DECLARED", "PARTIAL"):
+            return refuse(["DECLARATION_NOT_FROM_AN_EARLIER_VERSION"])
+        try:
+            waiting = sum(f.quantity for f in coord.broker.executions()
+                          if f.order_ref == ref and not coord.store.has_fill(f.exec_id))
+        except BrokerError:
+            return refuse(["BROKER_UNREADABLE"])
     if reasons:
         return refuse(reasons)
     now = coord.clock()
     with coord.store.tx() as c:
         coord.store.resolve_exception_id(exc_id, now, c)
+        if row is not None:
+            counted, total = coord.store.adopt_earlier_declaration(row["exec_id"], waiting, now, c)
+            coord.store.log(
+                now, EARLIER_DECLARATION_REBASED, order_ref=ref, idea_id=idea, c=c,
+                request_id=request_id, exec_id=row["exec_id"], counted_before=row["quantity"],
+                declared_before=row["declared_quantity"], still_counted=counted,
+                declared_quantity=total, waiting=waiting,
+                rule="cleared on a clean reconciliation: the ledger is kept as it stands and the "
+                "earlier version's declaration re-based so that the executions held for it "
+                "replace it and move nothing")
         coord.store.log(
             now, "OPERATOR_CLEARED", order_ref=ref, idea_id=idea, c=c, request_id=request_id,
             action=cat.CLEAR, target=str(exc_id), outcome=kind, status="APPLIED",

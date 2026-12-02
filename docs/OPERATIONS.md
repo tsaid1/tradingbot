@@ -22,6 +22,57 @@ sends an order.
   rotated at 5 MB, 5 kept.
 * A second service on the same state directory refuses to start (exit 2): the store is locked.
 
+## Before the first run on an existing journal (declared fills)
+
+This version counts a `FILLED` declaration and the broker's later report of it as one fill, and
+marks every declared row it writes. A declaration an earlier version recorded was counted by the
+earlier rule: the declared part, not the order's total, with the broker's executions added on top.
+There is no return to an earlier version once this version has recorded a declaration: an earlier
+version ignores the mark and the `KEPT` state, so it would read those rows with its own rule (it
+would count a late execution on top of a kept declaration). Before the first run on a journal an
+earlier version wrote:
+
+1. Stop the service, and make sure no `tb_operator.py apply` runs: the store must not change while
+   you look.
+2. List the declared rows, read only: `sqlite3 -readonly <state_dir>/execution.sqlite3 "SELECT
+   exec_id, order_ref, idea_id, role, quantity, declared_quantity, declared_state FROM exec_fills
+   WHERE declared_quantity IS NOT NULL ORDER BY rowid;"`. `quantity` is what still counts,
+   `declared_quantity` what was declared (an earlier version stored only the part declared after
+   the executions the broker had already reported). Also list the orders whose fills disagree with
+   their order row, the check this version makes at every start (`ORDER_FILLS_DISAGREE`, blocking):
+   `sqlite3 -readonly <state_dir>/execution.sqlite3 "SELECT o.order_ref, o.idea_id,
+   o.filled_quantity, COALESCE(SUM(f.quantity),0) FROM exec_orders o LEFT JOIN exec_fills f ON
+   f.order_ref=o.order_ref GROUP BY o.order_ref HAVING o.filled_quantity !=
+   COALESCE(SUM(f.quantity),0);"`. It should list nothing; an order it lists blocks its contract
+   from the first start, and again at every start while the two differ.
+3. For each row, compare in its contract: the ledger of every idea there (`SELECT idea_id,
+   quantity, status FROM exec_positions`), the order's executions already in the ledger (`SELECT
+   exec_id, quantity FROM exec_fills WHERE order_ref='<ref>' AND declared_quantity IS NULL`), the
+   broker's position, and every execution of the order at the broker, for every client.
+4. `REPLACED` rows are finished and never touched again. If the ledger of such an exit's idea is
+   below the broker's position, the earlier version counted that fill twice: reconciliation shows
+   the difference (not clean), but no record blocks the contract for it, and no command raises a
+   ledger. The only remedy is a trade at the broker: sell (for a short idea, buy back) the shares
+   the ledger lost until the account matches the ledger the earlier version left. Those are real
+   shares, and no stop of the bot's covers them. Decide that before the first run.
+5. `DECLARED` and `PARTIAL` rows are what to settle by hand before the first run. From the first
+   sync each is named by `DECLARED_FILL_FROM_EARLIER_VERSION` (alerts, below), left as it is,
+   its order's executions wait and its contract is blocked. Deal with each record the same
+   trading day: the waiting executions are read from the broker's execution list, which keeps
+   them only for its execution window (at IBKR, the day); after it the record counts none
+   waiting, your total is no longer checked against them, and they never reach the store's
+   fills. Work out the order's total from the broker's
+   executions (all clients; executions reported before your declaration included). If the ledger,
+   with that total and every execution of the order, would not equal the broker's position (an
+   exit row already `PARTIAL` usually means the earlier version moved the rest the wrong way),
+   trade the difference at the broker by hand first (where the ledger is below the broker, that
+   means selling real shares no stop of the bot's covers). Then queue `settle <ref> FILLED --quantity
+   <total> --price <avg>` and apply it while the service is still stopped (`tb_operator.py apply`):
+   it is accepted only if the ledger then agrees with the broker. Or start the service and CLEAR
+   the record once reconciliation is clean as it stands (the waiting executions aside).
+6. Start the service. On *Exceptions*, no `DECLARED_FILL_FROM_EARLIER_VERSION` is open (or each
+   open one is one you are working on) and reconciliation is clean.
+
 ## Halt and clear
 
 * Engage: the dashboard button, or `touch <paths.halt_file>`. While it exists, nothing that adds
@@ -59,6 +110,8 @@ an alert.
 | `EXECUTION_EXCEPTION` with `EXIT_REPLACEMENT_NOT_SENT` (default mode) | An exit held back under rule R has ended and no replacement is sent; the text says why: a later publisher exit of the idea was sent since and decides (`SUPERSEDED`: an order went to the broker under its ref; a later exit that was refused, halted or never sent does not supersede, so then the held-back exit's one replacement still goes once its end is proven and every check passes); the idea is flat (`IDEA_FLAT`), you completed the exit yourself (`OPERATOR_SATISFIED`: a FILLED settlement, or your attributed executions cover it, or flatten the idea) or took it over (`OPERATOR_TOOK_OVER`: any other applied settlement, release or attribution), the ended order was itself the one replacement (`ALREADY_REPLACED`: never a third order), or the check that refused the replacement (no usable quote, a netting the broker did not confirm, the account check). The stop is placed or sized for what is held. It blocks nothing. | If the publisher's exit should still be carried out for what is held, exit by hand and attribute your executions (`attribute`, below). Acknowledge. |
 | `EXECUTION_EXCEPTION` with `HELD_WITHOUT_WORKING_STOP` (default mode) | The one alert for an idea's shares without a working stop of the bot's, opened on the first reconciliation cycle that finds them (an ordinary resting exit included: a resting exit commits shares but protects none). Its text leads with the shares held WITHOUT a working stop and what the bot's stop covers, then what the resting or unresolved exits may still sell (with their refs and states: the idea's own, and in a contract ideas share every other idea's exit on the same side that may still sell, named with its idea), what a hand sale beside them risks, the release by its phrase where it applies, and how to attribute a hand sale. In a contract ideas share, or when fewer shares could be sold by hand than are without a stop, it also says how many the broker holds in the contract, how many of them the bot's working orders of every idea may still sell (stops, targets, exits), and so how many you could sell by hand without an order of the bot's selling them too; when the broker holds less than the ledger it says so and asks you, if you sold by hand, to attribute that sale rather than sell again. It says that no order of the bot's may still sell them only when no exit is named and every share without a stop could be sold by hand that way. Only the end of a reconciliation cycle opens, updates or resolves it, so one stretch without a working stop is one record and one notification (its text follows the quantities, one journal row per change); a sync outside the cycle leaves it as the last cycle left it. `UNPROTECTED_POSITION` may be open beside it (the protection check's own record, blocking; it states no such count). It blocks nothing by itself. | The shares are not safe to sell by hand while an exit the text names may work: cancel it at the broker first. Release an exit the text names as releasable once you have checked that no client has it (`release`, below); attribute a hand sale (`attribute`, below). It resolves at the end of the first cycle that finds the bot's stop covering every share held, or the idea flat. |
 | `EXECUTION_EXCEPTION` with `SURPLUS_EXIT_ORDER` (default mode) | An order under an exit's ref was listed working although it would carry that exit out a second time: the idea is flat, the exit had already filled (a second submission under the same ref did it), a second order was listed under that ref, or a resent exit was working beyond what the broker holds. Left alone it would sell (or buy) out of what the idea still holds, out of another idea's shares in the contract, or as a position on the other side. The bot cancels every order listed under that ref and confirms it by the broker's own order ids, at most 3 times, also when you had settled that exit `NOT_AT_BROKER` or `CANCELLED` (then the `SETTLEMENT_CONTRADICTED` alert, kind `SETTLED_INTENT_CONTRADICTED`, opens as well). A resent exit is judged beyond what is held only when the same lower position is read 3 times, at least 5 s apart, over 10 s and again on a fresh read (one empty or lagging read never cancels it), so a true excess is cancelled at least 10 s after it first shows (10 s at a 5 s cadence; a restart or a failed broker read in between starts the count again). It is told once per exit. It usually means the broker did not report an order for a while: worth knowing even when nothing is left to do. | If `SURPLUS_EXIT_CANCEL_UNCONFIRMED` is open for the same ref, the cancel is not confirmed: cancel the order by hand at the broker. If `LEDGER_REVERSAL` is open, it filled first: flatten the excess. Otherwise nothing is left to do: acknowledge. |
+| `EXECUTION_EXCEPTION` with `DECLARED_FILL_FROM_EARLIER_VERSION` | A `FILLED` declaration an earlier version of the bot recorded and did not finish (`DECLARED` or `PARTIAL`). That version kept the declared part rather than the order's total, applied the broker's executions on top, and moved a declared rest the wrong way for an exit, so this version never reads such a row with its own rule: it names the row (its execution id, what still counts and what was declared), leaves its quantities alone and does not apply the broker's executions of its order while the record is open (the text says how many wait). It opens at the first sync after the upgrade; new exposure in the contract is blocked; it also names any stop or target of the bot's working for more than the broker holds. Rows an earlier version finished (`REPLACED`) get no record and are never touched. | Do the upgrade check (above). Then either settle the order's total (`settle <ref> FILLED --quantity <total> --price <avg>`, executions reported before your declaration included): accepted only if the ledger, every execution of the order applied, then agrees with the broker's position; or, once reconciliation is clean as it stands (the waiting executions aside), CLEAR it: the ledger is kept and the waiting executions replace the declaration. If neither is accepted, the earlier version left the ledger wrong: trade the difference at the broker by hand first. |
+| `EXECUTION_EXCEPTION` with `ORDER_FILLS_DISAGREE` | Checked at every start: an order row of the bot whose filled quantity differs from the sum of the fills the store holds for it. Every change of the ledger keeps the two equal, so the store was changed outside the bot or damaged. The text names the order and both numbers; new exposure in the contract is blocked. | Compare the idea's ledger with the broker's executions of the order and its position; fix the account at the broker if needed; CLEAR it once reconciliation is clean. It opens again at the next start while the two differ. |
 | `EXECUTION_EXCEPTION` with `SURPLUS_EXIT_CANCEL_UNCONFIRMED` (default mode) | The bot asked the broker to cancel a `SURPLUS_EXIT_ORDER` and the cancel was not confirmed. The order may still work beside a flat or smaller position and could open a position on the other side. New exposure in the contract is blocked and no stop is placed beside it. The bot asks again whenever the order is listed, at most 3 times in all. | Cancel the order by hand at the broker. The record clears only on a confirmed cancel, or once the broker no longer lists the order and shows it in its completed orders; its mere absence from the open orders never clears it. Meanwhile its remaining quantity counts as working (even when its exit has filled): no stop is sized beside it and a later close that with it could exceed the position is refused. The release does not apply to it, and the idea being flat does not clear it: if the order's completed row is past the completed orders the bot reads (6 hours by default; at IBKR at most the day) and the order is not listed again, nothing clears it: the record and the instrument's block stay for good. |
 | `EXECUTION_EXCEPTION` with `EXIT_REFUSED_BESIDE_UNCONFIRMED_EXIT` (default mode) | Urgent. A publisher close (or reduce) was refused, nothing sent, because an earlier exit that may still work (its cancel unconfirmed, of unknown outcome after a lost acknowledgement, or settled by you and not yet proven ended) and this one together could exit more than this idea holds (or, at the broker, more than the contract holds) and open a position on the other side. Shares are held without a working stop. The text starts with the quantity without a stop (the same live count as the idea's alert, followed as it changes), the unresolved order with its unfilled quantity and why it counts, then the action. The publisher's exit may be missed: that is the owner's rule, to avoid an unintended reverse position. New exposure in the contract is blocked. | Check the unresolved order at the broker now, for every client; cancel it there by hand if it still works. The shares without a stop are not safe to sell by hand while that order may be live (short by up to its unfilled quantity). Once it is absent for every client, release it (`release`, below, naming the unresolved order's ref). If you sell by hand anyway, sell no more than the idea's `HELD_WITHOUT_WORKING_STOP` says could be sold by hand without an order of the bot's selling them too (in a contract ideas share, other ideas' stops may sell from the same position), and attribute the executions (`attribute`, below). It clears only when no such order counts any more (its own record cleared on broker evidence, its end proven, or your release taken effect) and the bot's stop covers every share, or when the idea is flat. A stop you place by hand does not clear it. |
 | `EXECUTION_EXCEPTION` with `STOP_WITHHELD_AFTER_SETTLEMENT` (default mode) | You settled an exit (a reduce or a close) `NOT_AT_BROKER` or `CANCELLED`; protection is not restored on that settlement alone. The exit still counts as working for its unfilled quantity, so the bot's stop does not cover those shares (a reduce's stop stays at its reduced size). It stops counting, and the bot sizes or places its stop for the uncovered quantity only, once the broker shows a terminal record of each order sent under the exit's ref (none listed working), the broker's position equals the ledger's on 3 spaced reads over 10 s, and every working order on the exit side of the contract is the bot's own. This is the settled order's own record: the text leads with the settled exit and what it may still sell of what is held (held; may still be sold by the unresolved order; the count of shares without a working stop is the idea's own alert's, `HELD_WITHOUT_WORKING_STOP`), and says which condition is missing now (it is rewritten when that changes); until then another client's order or a late fill cannot be ruled out, and protection of those shares is left to you. Those shares are NOT safe to sell by hand: while the settled exit may be live it can sell a share a second time (short by up to its unfilled quantity). New exposure in the contract is blocked. | Check the exit at the broker for every client and cancel it if found. Once it is absent for every client, release it (`release`, below): the bot then needs only the position confirmed and every exit-side order its own, and places only its own stop. If you sell by hand anyway, sell no more than the idea's `HELD_WITHOUT_WORKING_STOP` says could be sold by hand without an order of the bot's selling them too, then attribute the executions (`attribute`, below). It clears when that evidence is in and the bot's stop covers every share, or when the idea is flat. While a stop or order of yours works on the exit side the bot never sizes its own stop beside it, so the record and the instrument's block stay until the idea is flat (a release does not change that); without a release the same holds when the exit never reached the broker (no order can show a terminal record) or its terminal record is older than the completed orders the bot reads (6 hours by default). |
@@ -112,13 +165,43 @@ of the queue; write what you checked, never a credential or a full account numbe
   normal adoption; the intent's journal shows your declaration and the evidence that
   contradicted it.
   A `FILLED` declaration is recorded as declared, not as broker evidence: when the broker's own
-  executions for that order arrive they replace it, so the ledger never holds both. While they
+  executions for that order arrive they replace it, so the ledger never holds both (an exit's as
+  an entry's; before this change an exit's was taken twice). That holds for a declaration this
+  version recorded; one an earlier version recorded is deliberately never replaced (see the check
+  before the first run, above). Declare the order's
+  total: executions the broker reported before your declaration count towards it. While they
   cover only part of what you declared, the declared rest still counts and the contract stays
   blocked; correct it with a new `settle <ref> FILLED` naming the true total (never below what the
   broker shows). If the broker's quantity or average price differs from your declaration,
   `SETTLEMENT_DIFFERS_FROM_BROKER` opens and alerts (blocking only for a quantity); CLEAR it once
   reconciliation is clean.
-* `clear <id> LEDGER_REVERSAL | SETTLED_INTENT_CONTRADICTED | PARTIAL_GROUP`: applied only if a
+  When an exit you declared is shown over by the broker with fewer executions than you declared,
+  the bot does not simply believe the executions: the shares you declared sold come back to the
+  ledger only if the broker's position in the contract, read the same over the reconciliation
+  window (3 reads over 10 s with the defaults), holds them without counting on another order of
+  the bot's of unknown outcome in the contract having filled; then the alert above says so, and
+  that the position is the whole contract's (what it holds may be another difference there). If
+  the broker's position agrees with your declaration, your declaration stands (the alert says: you
+  declared N, the broker's executions show M and the order over, the position agrees with your
+  declaration); if the missing execution is reported later it simply replaces your declaration.
+  Check the order at the broker and CLEAR the alert once reconciliation is clean. While the
+  position is not confirmed yet, agrees with neither, or would hold the shares only if another
+  order of unknown outcome has filled, your declaration still counts and
+  `SETTLEMENT_UNVERIFIED` says why and keeps the contract blocked; it also names any stop or
+  target of the bot's working for more than the broker holds, which the bot leaves working (with
+  `UNPROTECTED_POSITION`) until the lower position is confirmed and then resizes, and, when the
+  broker holds more than the ledger keeps, says that a share beyond it may be without a stop of
+  the bot's. Check the position and the order's executions at the broker (all clients), then
+  correct the settlement (`settle <ref> FILLED` with the true total) or fix the account. A
+  correction that gives declared shares back is refused the same way
+  (`BROKER_POSITION_HOLDS_IT_ONLY_IF_FILLED:<refs>`) while only a fill of the orders it names
+  would make the position hold them: find those orders' outcome at the broker and settle them
+  first. A restart starts the window again. The rule trusts the broker's position as read: reads
+  that agree while all are stale (a fill missed by both the execution list and the position)
+  look like a true position.
+* `clear <id> LEDGER_REVERSAL | SETTLED_INTENT_CONTRADICTED | PARTIAL_GROUP |
+  SETTLEMENT_DIFFERS_FROM_BROKER | DECLARED_FILL_FROM_EARLIER_VERSION | ORDER_FILLS_DISAGREE`:
+  applied only if a
   sync and reconciliation made at that moment show the contract clean (the record's own line
   excepted). A `SETTLED_INTENT_CONTRADICTED` also needs the contradicting order ended at the
   broker: while it is working, or no terminal completed-orders row shows it, the clear is refused
