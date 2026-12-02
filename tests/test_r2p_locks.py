@@ -690,3 +690,149 @@ def test_the_opening_deadline_is_the_earliest_observation_plus_its_limit():
     assert b.entry_deadline()[0] is None
     b.anchor_limits = None
     assert b.entry_deadline()[0] is None
+
+
+# ================================================================== the reconciliation rule's text
+
+
+def _rule(broker_holds: int, ledger_holds: int, *rows):
+    """``runtime.paper.working_while_flat`` on stand-ins: the broker's position in the pinned
+    contract, the ledger's, and the experiment's working orders (no entry of the core works)."""
+    from types import SimpleNamespace as NS
+    broker = NS(experiment_orders=lambda: list(rows), experiment_contract_id=lambda: 9100001,
+                positions=lambda: [NS(contract=NS(con_id=9100001), quantity=broker_holds)])
+    store = NS(intents=lambda states: [], filled_quantity=lambda ref: 0)
+    coordinator = NS(ledger=lambda: [NS(quantity=ledger_holds)], store=store)
+    return dict(P.working_while_flat(coordinator, broker))
+
+
+def _row(oid: int, action: str = "SELL"):
+    ref = "TB-d5ae76e47c22c26052e9." + {101: "STP", 102: "TGT"}.get(oid, f"X{oid}")  # real-sized
+    return replace(_snap(oid), order_ref=ref, action=action,
+                   order_type="MKT" if action == "SELL" else "LMT")
+
+
+@pytest.mark.parametrize(("broker_holds", "ledger_holds"), [(0, 1), (0, 0), (-1, 0)])
+def test_the_rule_says_cancel_at_once_when_the_broker_holds_no_share(broker_holds, ledger_holds):
+    """The broker holds no share (whatever the ledger says): a working sale would open a short."""
+    found = _rule(broker_holds, ledger_holds, _row(101), _row(102))
+    assert len(found) == 2
+    for ref, text in found.items():
+        oid = 101 if ref.endswith(".STP") else 102
+        assert "the broker holds no share" in text and "DO NOT CANCEL" not in text
+        assert f"CANCEL ORDER {oid} IN THE TWS WINDOW AT ONCE" in text[:300]  # the alert's cut
+
+
+def test_the_rule_says_do_not_cancel_when_the_broker_holds_the_share_and_the_ledger_not():
+    """The review of 9b41e1f (before any session, item 1): the broker HOLDS the share and the
+    ledger does not. The working sales are that share's protection: the text says DO NOT CANCEL,
+    that the ledger disagrees with the broker and what to check; never to cancel. A working buy
+    that is not the core's entry is still named to be cancelled."""
+    found = _rule(1, 0, _row(101), _row(102), _row(103, "BUY"))
+    for oid in (101, 102):
+        text = next(t for r, t in found.items() if r.endswith(".STP" if oid == 101 else ".TGT"))
+        assert text.startswith(f"DO NOT CANCEL order {oid} ")
+        assert "The ledger disagrees with the broker" in text
+        assert "check this experiment's executions in TWS" in text
+        assert len(text) <= 300  # the alert shows the first 300 characters
+        assert "CANCEL ORDER" not in text and "short" not in text
+    buy = next(t for r, t in found.items() if "order 103" in t)
+    assert "CANCEL ORDER 103 IN THE TWS WINDOW" in buy
+
+
+def test_the_rule_finds_nothing_when_both_hold_the_share():
+    assert _rule(1, 1, _row(101), _row(102)) == {}
+
+
+# ================================================================== open_orders and its parent
+
+
+def test_the_open_orders_override_is_the_parents_apart_from_the_guard_and_listed():
+    """The review of 9b41e1f (section 4, C3): ``IndexExitPaperBroker.open_orders`` reimplements
+    ``IbkrPaperBroker.open_orders`` instead of calling it (``_listed`` must be set from the whole
+    read before any row is judged, so ``super()`` cannot be used without a second read). Proved
+    identical apart from that: structurally, the parent's two statements (the read, mapped to a
+    ``BrokerError``; the rows mapped by ``_order``) appear unchanged in the override, around
+    nothing but the look at the exits, the assignment of ``_listed`` and its reset."""
+    import ast
+    import inspect
+    import textwrap
+
+    def body(fn):
+        return ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0].body
+
+    parent, child = body(IbkrPaperBroker.open_orders), body(IndexExitPaperBroker.open_orders)
+    child = [s for s in child if not (isinstance(s, ast.Expr)  # the docstrings
+                                      and isinstance(s.value, ast.Constant))]
+    parent = [s for s in parent if not (isinstance(s, ast.Expr)
+                                        and isinstance(s.value, ast.Constant))]
+    read, rows = parent
+    guard, child_read, listed, wrapped = child
+    assert ast.unparse(guard) == "self._guard(acting=False)"
+    assert ast.dump(child_read) == ast.dump(read)
+    assert ast.unparse(listed) == ("self._listed = {s.order_id for s in snaps if s.own and "
+                                   "(not s.reason)}")
+    assert isinstance(wrapped, ast.Try) and [ast.dump(s) for s in wrapped.body] == [ast.dump(rows)]
+    assert [ast.unparse(s) for s in wrapped.finalbody] == ["self._listed = None"]
+    assert not wrapped.handlers and not wrapped.orelse
+
+
+@pytest.mark.parametrize("listed", [(101, 102), (101,), ()])
+def test_the_open_orders_override_answers_as_the_parent_with_the_same_listing(listed):
+    """C3, behaviourally on the SDK-free stub: for every listing (both exits, one, none) the
+    override's rows equal the parent's method run with ``_listed`` set to what the override
+    derives from the same read; ``_listed`` is reset after the read; a failed read is the same
+    ``BrokerError``."""
+    from tradingbot.ibkr.errors import IbkrError
+    s = EchoSession()
+    s.listed = listed
+    b = IndexExitPaperBroker(s)
+    rows = b.open_orders()
+    assert b._listed is None
+    b._listed = set(listed)
+    assert IbkrPaperBroker.open_orders(b) == rows
+    b._listed = None
+
+    def fails():
+        raise IbkrError("the session's read failed")
+
+    s.open_orders = fails
+    with pytest.raises(BrokerError) as mine:
+        b.open_orders()
+    with pytest.raises(BrokerError) as theirs:
+        IbkrPaperBroker.open_orders(b)
+    assert str(mine.value) == str(theirs.value) and b._listed is None
+
+
+# ================================================================== load_config's line endings
+
+
+@pytest.mark.parametrize("data", [b"a\nb", b"a\r\nb", b"a\rb", b"a\r\r\nb\r", b"\r\n\r\n\r",
+                                  b"x\n\ry\r\n", "é\rè\r\n".encode()])
+def test_load_config_translates_line_endings_exactly_as_read_text_did(tmp_path, data):
+    """The review of 9b41e1f (section 4, side note; C5): ``load_config`` now reads the file's
+    bytes once (paper mode records their SHA-256) and replaces "\\r\\n" and "\\r" by "\\n". That is
+    not a change on any mode's path: ``Path.read_text``, which it used before, decodes with
+    universal newlines and gives the same text for every byte string."""
+    p = tmp_path / "f.toml"
+    p.write_bytes(data)
+    assert p.read_text(encoding="utf-8") == data.decode("utf-8").replace("\r\n", "\n").replace(
+        "\r", "\n")
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+def test_load_config_parses_every_line_ending_as_before(tmp_path, ending):
+    """C5: a mock runtime config written with each line ending parses exactly as the code before
+    paper mode parsed it (``tomllib.loads(path.read_text(encoding="utf-8"))``)."""
+    import tomllib
+
+    from runtime_harness import SERVICE_MAPPING, required_toml
+
+    from tradingbot.runtime.config import load_config
+    text = ('mode = "mock"\n[paths]\nstate_dir = "state"\nhalt_file = "HALT"\n'
+            f'mapping_file = "{SERVICE_MAPPING}"\n[source]\nkind = "replay"\nfile = "posts.jsonl"\n'
+            + required_toml() + '[mock]\nquotes = { TLT = { bid = "88.40", ask = "88.42" } }\n')
+    p = tmp_path / "runtime.toml"
+    p.write_bytes(text.replace("\n", ending).encode())
+    before = parse_config(tomllib.loads(p.read_text(encoding="utf-8")), base=tmp_path.resolve())
+    assert load_config(p).model_dump() == before.model_dump()

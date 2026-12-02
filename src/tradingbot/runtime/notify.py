@@ -80,6 +80,13 @@ PRIVATE_PATH_IN_OTHER_GIT_TREE = "PRIVATE_PATH_IN_OTHER_GIT_TREE"
 PAPER_HALT = "PAPER_HALT"
 # Paper mode: a working order of the experiment while the ledger or the broker holds no share.
 PAPER_WORKING_ORDER_WHILE_FLAT = "PAPER_WORKING_ORDER_WHILE_FLAT"
+# Paper mode: the durable record of what was sent lacks orders this session sent (a write failed):
+# after a restart those exits would be reported unprotected and their sibling not secured.
+PAPER_SENT_RECORD_NOT_WRITTEN = "PAPER_SENT_RECORD_NOT_WRITTEN"
+# Paper mode, halted: the narrow retry of the named sibling's cancel ended, the sibling read
+# Cancelled, or read FILLED (the account may be short: buying back stays with the owner).
+PAPER_HALT_SIBLING_CANCELLED = "PAPER_HALT_SIBLING_CANCELLED"
+PAPER_HALT_SIBLING_FILLED = "PAPER_HALT_SIBLING_FILLED"
 
 
 @runtime_checkable

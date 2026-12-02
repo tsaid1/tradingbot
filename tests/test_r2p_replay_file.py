@@ -114,3 +114,43 @@ def test_load_config_records_the_digest_of_the_bytes_it_parsed(tmp_path):
     assert parse_config(raw, base=tmp_path).source_sha256 is None  # parsed in memory
     with pytest.raises(ValueError):  # never a key of the file
         parse_config({**raw, "_source_sha256": "x"}, base=tmp_path)
+
+
+@pytest.mark.parametrize("provenance", ["LIVE_API_USER_CONTEXT", "MANUAL"])
+def test_why_every_line_is_written_live_with_the_moment_it_is_written(tmp_path, provenance):
+    """The runbook's rule for the replay file (correction round 2, the review of 9b41e1f, before
+    any session item 4 (b)): the owner writes each line at the moment of the instruction, with
+    that moment as ``published_at`` and the provenance ``LIVE_API_USER_CONTEXT``, the one the
+    runtime decides at the moment it reads it, so the signal-age rule counts from
+    ``published_at``. With any other provenance a line is replayed as history: decided as of its
+    own publication, every quote read stamped no later than that. The signal-age rule then never
+    refuses it; a close written 120 s before it is read is refused only incidentally (its quote
+    judged stale), with a record that says nothing about the instruction's age."""
+    from datetime import timedelta
+
+    from r2p_harness import CLOSE_TEXT
+    from test_r2p_end_to_end import opened
+
+    from tradingbot.source_events import Provenance, SourcePost
+    with PaperRun(tmp_path) as run:
+        opened(run)
+        run.advance(110)  # well past the first start (a live line before it is never read)
+        run.cycle()
+        now = run.clock()
+        line = SourcePost(source_id="7399", post_id="7399", revision=1, author_id="1",
+                          verified_author=True, text=CLOSE_TEXT, text_complete=True,
+                          published_at=now - timedelta(seconds=120), received_at=now,
+                          provenance=Provenance(provenance))
+        with run.posts.open("a", encoding="utf-8") as fh:
+            fh.write(line.model_dump_json() + "\n")
+        run.cycle()
+        run.cycles(2)
+        close = run.decisions()[-1]
+        assert close["action"] == "CLOSE", close
+        if provenance == "LIVE_API_USER_CONTEXT":  # the rule holds: retained, not acted on
+            assert close["status"] == "BLOCK" and "SOURCE_STALE_OR_FUTURE" in close["reasons"]
+            assert len(run.frames()) == 3 and run.ledger() == [1]
+        else:  # decided as history: the signal-age rule is not what refuses it
+            assert "SOURCE_STALE_OR_FUTURE" not in close["reasons"], run.explain()
+            assert close["status"] == "REFUSED" and "BROKER_QUOTE_STALE" in close["reasons"]
+            assert len(run.frames()) == 3 and run.ledger() == [1]

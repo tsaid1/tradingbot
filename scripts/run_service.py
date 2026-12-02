@@ -6,7 +6,7 @@ nothing is ever sent to a broker but the read-only adapter's market-data and rea
 ONE named paper experiment, paper-runtime-1, on the paper account (docs/RUNTIME.md).
 
     PYTHONPATH=src python scripts/run_service.py --config path/to/runtime.toml
-    PYTHONPATH=src python scripts/run_service.py --config runtime.toml --once
+    PYTHONPATH=src python scripts/run_service.py --config runtime.toml --once  # not paper
     PYTHONPATH=src python scripts/run_service.py --config runtime.toml --source replay:posts.jsonl
     PYTHONPATH=src python scripts/run_service.py --config replay.toml --source replay:posts.jsonl \
         --allow-candidate-lexicon      # an offline replay with a CANDIDATE lexicon (docs/RUNTIME.md)
@@ -48,6 +48,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
+        if args.once and config.mode == "paper":  # liveness: nothing watches the exits after it
+            raise ConfigError("--once never runs in paper mode: the exits are watched only while "
+                              "the service runs (docs/RUNTIME.md, paper mode, liveness)")
         if args.source:
             kind, _, value = args.source.partition(":")
             if kind != "replay" or not value:

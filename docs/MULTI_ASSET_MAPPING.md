@@ -769,8 +769,10 @@ refuses to load.
    it runs in runtime mode `"paper"` only, and `"paper"` runs nothing else (docs/RUNTIME.md,
    "Paper mode").
    `RuntimeService.__init__` is the one place a policy that decides actions is built; it loads the
-   file once per process (`MappingPolicy.from_toml`), then calls `check_policy` and `check_mode`,
-   and never reloads it. A service built in shadow mode with this file, a what-if allowance and a
+   file once per process (in mock and shadow mode with `MappingPolicy.from_toml`; in paper mode
+   with `MappingPolicy.for_paper_experiment`, through `runtime.paper.load_mapping`, which reads
+   the file once, checks the SHA-256 of those bytes and parses the same bytes), then calls
+   `check_policy` and `check_mode`, and never reloads it. A service built in shadow mode with this file, a what-if allowance and a
    replay source is refused there; a mode other than mock, shadow or paper is refused before the
    file is read. The other places that load a mapping only read it, never decide, and never pass
    `allow_what_if`, so a what-if file is refused there: the shadow watch list

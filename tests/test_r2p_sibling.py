@@ -139,6 +139,9 @@ def test_between_cycles_the_sibling_is_cancelled_within_the_bound_of_the_fill(tm
 def test_a_sibling_that_cannot_be_confirmed_cancelled_halts_and_no_further_cycle_acts(tmp_path,
                                                                                     how):
     with PaperRun(tmp_path) as run:
+        # the narrow retry (tests/test_r2p_halt_retry.py) is the one broker call a halted runtime
+        # still makes; its interval is set long here, so that no attempt falls due in this test
+        run._set(RB, "HALT_RETRY_SECONDS", 3600.0)
         _, target = fired_stop(run)
         refuse_cancels(run, target, answer=how == "the cancel refused")
         report = run.cycle()
@@ -155,7 +158,8 @@ def test_a_sibling_that_cannot_be_confirmed_cancelled_halts_and_no_further_cycle
         (rec,) = events(run, "PAPER_SIBLING_NOT_SECURED")
         assert rec["result"] == "NOT_CONFIRMED" and rec["product_cancels"] == [target]
         assert run.tws.orders[target].working  # still working at the broker: the owner acts
-        # NO FURTHER CYCLE ACTS: no broker call at all, no post read, nothing sent
+        # NO FURTHER CYCLE ACTS: no broker call at all (no attempt of the narrow retry is due),
+        # no post read, nothing sent
         seen, cursor = len(run.tws.requests), run.service.source.cursor()
         run.post(ENTRY_TEXT)
         for _ in range(3):
@@ -179,6 +183,39 @@ def test_both_exits_sold_halts_saying_the_account_may_be_short(tmp_path):
         text = run.broker.halted()
         assert text.startswith("BOTH index exits sold") and "SHORT" in text
         assert run.cycle().skipped == "paper_halt"
+
+
+@pytest.mark.parametrize("record", ["the sibling missing", "a third member"])
+def test_a_sold_exit_whose_group_is_not_the_two_exits_halts(tmp_path, record):
+    """The review of 9b41e1f (section 4, C2): ``_secure`` treated a group with no recorded sibling
+    as secured (no other member to confirm: a vacuous confirmation). It now requires exactly the
+    two exits; otherwise HALT, naming the sold exit and saying to check TWS for any other order of
+    the experiment. Here the durable record of what was sent is edited and the process restarts
+    (the new process knows the pair from the record only); then the stop sells, the group off."""
+    import json
+    with PaperRun(tmp_path) as run:
+        opened(run)
+        stop, target = (f["order_id"] for f in run.frames()[1:])
+        path = run.config.paths.state_dir / P.SENT_RECORD
+        raw = json.loads(path.read_text())
+        if record == "the sibling missing":
+            del raw[str(target)]
+        else:
+            raw["999"] = {**raw[str(target)], "order_id": 999,
+                          "order_ref": raw[str(target)]["order_ref"] + "2"}
+        path.write_text(json.dumps(raw))
+        run.restart()
+        run.tws.oca_broker_cancels = False
+        run.tws.set_index(6649.0)
+        received(run, stop)
+        assert run.cycle().skipped == "paper_halt"
+        text = run.broker.halted()
+        assert text.startswith("PAIR NOT AS SENT") and f"order {stop} " in text
+        assert "CHECK IN THE TWS WINDOW AT ONCE" in text
+        (rec,) = events(run, "PAPER_SIBLING_NOT_SECURED")
+        assert rec["result"] == "NOT_THE_TWO_EXITS" and rec["sold"] == [stop]
+        assert events(run, "PAPER_SIBLING_SECURED") == []  # never secured vacuously
+        assert cancels(run) == [] and run.tws.orders[target].working  # the owner acts in TWS
 
 
 # ================================================================== a restart in between
@@ -210,7 +247,12 @@ def test_a_restart_while_halted_stays_halted(tmp_path):
         assert run.broker.halted() == text  # the marker, read by the new process
         seen = len(run.tws.requests)
         run.cycles(2)
-        assert len(run.tws.requests) == seen
+        # nothing but the narrow retry of the named target's cancel (its reads and that cancel)
+        assert {n for n, _ in run.tws.requests[seen:]} <= {
+            "REQ_ALL_OPEN_ORDERS", "REQ_COMPLETED_ORDERS", "REQ_EXECUTIONS", "REQ_POSITIONS",
+            "CANCEL_POSITIONS", "CANCEL_ORDER"}
+        assert {r.orderId for n, r in run.tws.requests[seen:] if n == "CANCEL_ORDER"} == {target}
+        assert run.broker.halt_retry()["order_id"] == target
         assert any(a["key"] == "PAPER:HALT" for a in run.service.store.alerts(open_only=True))
 
 
@@ -261,6 +303,34 @@ def test_the_owner_closes_the_share_by_hand_while_the_exits_work(tmp_path):
         run.cycles(2)
         assert P.WORKING_WHILE_FLAT not in run.open_exceptions()
         assert run.broker.opening_block is None and run.broker.halted() is None
+
+
+def test_the_broker_holds_the_share_and_the_ledger_says_flat_nothing_is_cancelled(tmp_path):
+    """The review of 9b41e1f (before any session, item 1): the broker HOLDS the share while the
+    ledger says flat (a test seam: the ledger reported empty) and both exits work. They are that
+    share's protection: each is an open exception that says DO NOT CANCEL and that the ledger
+    disagrees with the broker, and so does its alert; the product cancels nothing; openings are
+    blocked. No exit has sold, so the sibling securing (and the narrow retry) never touches it."""
+    with PaperRun(tmp_path) as run:
+        opened(run)
+        stop, target = (f["order_id"] for f in run.frames()[1:])
+        run.service.coordinator.ledger = list  # the ledger says flat (no position)
+        assert run.broker_position() == 1
+        run.cycles(2)
+        found = [e for e in run.service.coordinator.store.exceptions(open_only=True)
+                 if e.kind == P.WORKING_WHILE_FLAT]
+        assert sorted(e.order_ref for e in found) == sorted(
+            f["order_ref"].split(":", 1)[1] for f in run.frames()[1:])
+        for e in found:
+            oid = stop if e.order_ref.endswith(".STP") else target
+            assert e.detail.startswith(f"DO NOT CANCEL order {oid} ")
+            assert "The ledger disagrees with the broker" in e.detail
+            assert "CANCEL ORDER" not in e.detail
+        alerts = [m for k, _, m in run.notifier.sent if k == "PAPER_WORKING_ORDER_WHILE_FLAT"]
+        assert len(alerts) == 2 and all("DO NOT CANCEL" in m for m in alerts)
+        assert cancels(run) == [] and sorted(working_at_the_fake(run)) == sorted([stop, target])
+        assert run.broker.opening_block is not None
+        assert run.broker.halted() is None and events(run, "PAPER_SIBLING_SECURED") == []
 
 
 def test_the_entry_and_its_held_exits_while_it_works_unfilled_are_not_flagged(tmp_path):

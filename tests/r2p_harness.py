@@ -13,10 +13,24 @@ replaced by one that records each call and passes (``build_checks``; the check i
 raise: no network, no broker. The order config is INVENTED (never the owner's private file). Every
 wall clock the code under test and the fake read is set to ``start`` (``tests/_clock.py``) and
 flows from there; ``advance`` jumps it forward.
+
+THE DECISIONS PINNED (correction round 2, section E): in the lead's whole suite on a heavily loaded
+machine one opening was REJECTED. The product was right: the process stalled past the opening's
+send deadline (the execution quote's older side plus its age limit) between the decision's last
+read and the frame, or a read of the order session answered after the tests' short request
+timeout; either refuses the opening before any frame. So the session's reads wait the product's
+own request timeout (``PRODUCT_REQUEST_TIMEOUT``), and a cycle that decides a post (one ``post``
+since the last cycle) is pinned: from the end of its first index read to the end of the cycle
+every wall clock stands still (``_clock.pause``; monotonic time and every wait run on). The ages
+measured during the reads stay as real as before; the deadline checks after them no longer depend
+on the machine's load. No product limit is touched. ``PaperRun(pin_decisions=False)`` runs a
+decision unpinned, and ``tests/test_r2p_end_to_end.py`` keeps the rejection with an explicit
+stall.
 """
 from __future__ import annotations
 
 import contextlib
+import inspect
 import os
 import socket
 import sys
@@ -40,6 +54,7 @@ from _ibkr_paper_testing import FAST, OfflineTestSession
 import tradingbot.ibkr_orders.runtime_binding as RB  # loaded before the clock shim
 from tradingbot.ibkr_orders.config import load_order_config
 from tradingbot.ibkr_orders.counter import init_journal
+from tradingbot.ibkr_orders.session import PaperOrderSession
 from tradingbot.runtime import mock_multi_asset as M
 from tradingbot.runtime import paper as P
 from tradingbot.runtime.app import build_service
@@ -58,6 +73,9 @@ EXPLICIT_TEXT = "We are now long $SPX at 6800. Stop 6650. Target 6950."
 POLICY = {**M.POLICY, "quantity": 1, "quantity_per_add": 1, "max_notional_usd": "1000",
           "max_quote_age_seconds": 5}
 CYCLE = 5.0  # seconds between cycles, as the mock values' cadence
+# The order session's own default request timeout (the product's, never widened here)
+PRODUCT_REQUEST_TIMEOUT = inspect.signature(PaperOrderSession.__init__).parameters[
+    "request_timeout"].default
 
 
 def _no_network(*args, **kwargs):
@@ -68,11 +86,14 @@ class PaperRun:
     """One run: its own folder, fake TWS, order journal, state directory and service."""
 
     def __init__(self, root: str | Path, *, start: datetime = START, autofill: bool = True,
-                 tws: FakeSpxTws | None = None) -> None:
+                 tws: FakeSpxTws | None = None, pin_decisions: bool = True) -> None:
         self.root = Path(root)
+        self.pin_decisions = pin_decisions
+        self._posted = False  # a post appended since the last cycle: that cycle decides it
         self.root.mkdir(parents=True, exist_ok=True)
         self._undo: list[tuple[object, str, object]] = []
         self._offset = _clock.ShiftedDatetime.offset
+        self._paused = _clock.ShiftedDatetime.paused
         self.sessions: list = []
         self.service = None
         self._n = 0
@@ -131,7 +152,10 @@ class PaperRun:
         return p
 
     def _session(self, cfg):
-        s = OfflineTestSession(cfg)
+        # the session's reads wait the PRODUCT's own request timeout (PaperOrderSession's default),
+        # not the tests' shorter one: a read answered late on a loaded machine refused an opening
+        # before any frame (section E); every other test timing stays short (FAST)
+        s = OfflineTestSession(cfg, request_timeout=PRODUCT_REQUEST_TIMEOUT)
         s.test_clock = self.clock
         self.sessions.append(s)
         return s
@@ -161,10 +185,36 @@ class PaperRun:
                           provenance=Provenance.LIVE_API_USER_CONTEXT)
         with self.posts.open("a", encoding="utf-8") as fh:
             fh.write(post.model_dump_json() + "\n")
+        self._posted = True
         return sid
 
     def cycle(self):
-        return self.service.run_once()
+        """One cycle; a cycle that decides a post is pinned (see the module doc)."""
+        posted, self._posted = self._posted, False
+        if not (posted and self.pin_decisions):
+            return self.service.run_once()
+        with self.pinned_decision():
+            return self.service.run_once()
+
+    @contextlib.contextmanager
+    def pinned_decision(self):
+        """From the end of the next index read to the end of this block, every wall clock stands
+        still (the binding's ``reference_quote`` returns, then the clock pauses)."""
+        b = self.broker
+        read = b.reference_quote
+
+        def read_then_pause(contract):
+            try:
+                return read(contract)
+            finally:
+                _clock.pause()
+
+        b.reference_quote = read_then_pause
+        try:
+            yield
+        finally:
+            b.reference_quote = read
+            _clock.resume()
 
     def cycles(self, n: int, every: float = CYCLE) -> None:
         for _ in range(n):
@@ -188,6 +238,7 @@ class PaperRun:
                 with contextlib.suppress(Exception):  # already disconnected
                     s.disconnect()
             _clock.ShiftedDatetime.offset = self._offset
+            _clock.ShiftedDatetime.paused = self._paused
             while self._undo:
                 obj, name, value = self._undo.pop()
                 setattr(obj, name, value)
@@ -238,6 +289,41 @@ class PaperRun:
 
     def submissions(self) -> int:
         return self.session.submissions_used
+
+    def explain(self) -> str:
+        """EVERYTHING about this run's decisions, in full, for an assertion that did not see what it
+        expected (pytest cuts a long value; this text is never cut): every decision with every
+        reason; the execution core's journal lines of its orders (the binding's refusal text in
+        full, e.g. a SUBMIT_ERROR's ``error``); the service's failure events; the binding's index
+        and execution-quote reads with their ages at observation; the opening's send deadline;
+        the frames sent; the order session's own order events with their receipt times."""
+        out = []
+        decisions = self.decisions() if self.service is not None else []
+        for n, d in enumerate(decisions, 1):
+            out.append(f"DECISION {n}: {d['action']} {d['status']} ref {d['order_ref']} "
+                       f"mapping {d['mapping_reason']}")
+            out.append(f"  reasons: {d['reasons']}")
+            for e in self.service.coordinator.store.journal():
+                if d["order_ref"] and (e.order_ref or "").startswith(d["order_ref"]):
+                    out.append(f"  journal {e.event} {e.order_ref}: {e.detail}")
+        if self.service is not None:
+            for e in self.service.store.events():
+                if e["event"].endswith(("_FAILURE", "_FAILED")) or e["event"].startswith("PAPER_"):
+                    out.append(f"EVENT {e['event']}: {e['detail']}")
+            b = self.broker
+            for r in b.reference_reports:
+                out.append(f"INDEX READ: {r}")
+            for r in b.quote_reports:
+                out.append(f"QUOTE READ: {r}")
+            out.append(f"OPENING DEADLINE NOW: {b.entry_deadline()}; recorded: {b._deadlines}")
+            out.append(f"SUBMISSIONS USED: {self.submissions()}")
+        for n, f in enumerate(self.frames(), 1):
+            out.append(render_frame(n, f))
+        for s in self.sessions:
+            for e in s.order_events:
+                if e["event"] in ("SENT_PLACE", "SENT_CANCEL", "error"):
+                    out.append(f"SESSION {e}")
+        return "\n".join(out)
 
 
 def frame_record(req) -> dict:

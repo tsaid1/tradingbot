@@ -4,8 +4,10 @@ The owner merges this and approves each paper session. The service is the same a
 shadow mode (source -> interpreter -> mapping policy -> gateway -> execution core); only the
 broker differs: the order-capable binding of the experiment ``paper-runtime-1``
 (``IndexExitPaperBroker``) on a ``PaperOrderSession`` built from the private order config, which
-can only NAME the experiment. Every order passes the session's guard, its wire re-check and the
-submission journal (no second way to the wire).
+can only NAME the experiment. Every placement and amendment passes the session's guard, its
+re-check before the frame and the submission journal; a cancel passes only the session's own
+cancel path (a READY session, its own one-shot permit; never guarded, journaled or counted). There
+is no second way to the wire.
 
 This module is the ONLY place in the runtime that names the order package, and it imports it
 only inside its functions, which run in paper mode only: a mock or shadow process never loads it.
@@ -194,7 +196,12 @@ def working_while_flat(coordinator, broker) -> list[tuple[str, str]]:
     experiment while the ledger or the broker's position holds no share. Not counted: the
     execution core's own entry while it works unfilled (or of unknown outcome) and that entry's
     exits, held by the broker until it fills (they cannot fire before). READS the broker (its
-    open orders and positions); raises ``BrokerError`` when a read fails (nothing concluded)."""
+    open orders and positions); raises ``BrokerError`` when a read fails (nothing concluded).
+    The text distinguishes the cases. The broker holds no share (whatever the ledger says): a
+    working sale would open a short, so it says to cancel it in TWS at once. The broker HOLDS the
+    share and the ledger does not: a working sale is that share's protection, so it says DO NOT
+    CANCEL and that the ledger disagrees with the broker. Either way the product itself cancels
+    nothing here (only a sold exit's sibling, ``IndexExitPaperBroker.secure_siblings``)."""
     from tradingbot.execution.broker import OrderSide
     from tradingbot.execution.store import UNRESOLVED_STATES, IntentState
     from tradingbot.models import Action
@@ -214,7 +221,15 @@ def working_while_flat(coordinator, broker) -> list[tuple[str, str]]:
         if s.order_ref in entries or (s.parent_ref is not None and s.parent_ref in entries):
             continue
         what = f"order {s.order_id} ({s.order_ref}: {s.action} {s.total_quantity} {s.order_type})"
-        if s.action == OrderSide.SELL.value:
+        if s.action == OrderSide.SELL.value and held_broker > 0:
+            # the broker HOLDS the share and the ledger does not: this sale is that share's
+            # protection at the broker. Cancelling it would strip a held share (the review of
+            # 9b41e1f, before any session item 1): never advised, and the product cancels nothing
+            text = (f"DO NOT CANCEL {what}: the broker holds {held_broker} share(s) and the ledger "
+                    "none: it protects that share. The ledger disagrees with the broker: check "
+                    "this experiment's executions in TWS. No opening meanwhile; the product "
+                    "cancels nothing")
+        elif s.action == OrderSide.SELL.value:
             text = (f"{what} works while {who} holds no share: if it fires it sells a share that "
                     f"is not held (a short). CANCEL ORDER {s.order_id} IN THE TWS WINDOW AT ONCE")
         else:

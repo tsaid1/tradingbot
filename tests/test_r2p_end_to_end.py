@@ -47,7 +47,7 @@ def opened(run: PaperRun) -> str:
     run.cycle()
     run.cycles(2)
     (d,) = run.decisions()
-    assert d["status"] == "EXECUTED", d
+    assert d["status"] == "EXECUTED", run.explain()  # the whole decision, never cut
     return d["order_ref"]
 
 
@@ -149,6 +149,53 @@ def test_entry_stop_change_restart_and_publisher_close(tmp_path):
 def plan_value(intent, key):
     import json
     return json.loads(intent.plan)[key]
+
+
+@pytest.mark.parametrize("stall", ["past the deadline", "just inside it"])
+def test_an_opening_stalled_after_its_last_read_meets_its_send_deadline(tmp_path, stall):
+    """Correction round 2, section E. In the lead's whole suite on a heavily loaded machine one
+    opening was REJECTED with BROKER_REJECTED. Reproduced by stalling an opening step by step:
+    a stall after the decision's last read of the execution quote (the core's own entry check)
+    longer than the slack to the opening's send deadline (the earliest of its observations plus
+    its limit; the execution quote's older side plus its limit, here) makes the binding refuse
+    the opening: nothing sent, nothing counted, the decision the suite saw. The product is right;
+    the openings of these tests are now pinned (``PaperRun``), and this test keeps the rejection,
+    the stall made explicit: the pinned clock moved just past the deadline (or just inside it)."""
+    from datetime import timedelta
+
+    import _clock
+    with PaperRun(tmp_path) as run:
+        run.cycle()
+        run.advance(1)
+        run.post(ENTRY_TEXT)
+        quote, reads, deadlines = run.broker.quote, [], []
+
+        def then_stall(contract):
+            out = quote(contract)
+            reads.append(out)
+            if len(reads) == 2:  # the core's own entry check: the decision's last read
+                deadline, why = run.broker.entry_deadline()
+                deadlines.append(why)
+                _clock.set_now(deadline + timedelta(seconds=0.1 if stall == "past the deadline"
+                                                    else -0.1))
+            return out
+
+        run.broker.quote = then_stall
+        run.cycle()
+        run.cycles(2)
+        (d,) = run.decisions()
+        assert deadlines and deadlines[0] != "", deadlines
+        if stall == "past the deadline":
+            assert d["status"] == "REJECTED", run.explain()
+            assert d["reasons"][-3:] == ["BROKER_REJECTED", "PROTECTION_NOT_REQUIRED",
+                                         "SUBMIT_ERROR"], run.explain()
+            (error,) = [e.detail["error"] for e in run.service.coordinator.store.journal()
+                        if e.event == "SUBMIT_ERROR"]
+            assert error.startswith("ENTRY_SEND_DEADLINE_PASSED") and "nothing was sent" in error
+            assert run.frames() == [] and run.submissions() == 0
+        else:
+            assert d["status"] == "EXECUTED", run.explain()
+            assert len(run.frames()) == 3 and run.protection() == ["CONFIRMED"]
 
 
 # ================================================================== the index-fired stop
@@ -485,6 +532,54 @@ def test_a_record_that_cannot_be_written_never_masks_an_unknown_outcome(tmp_path
         events = [e["detail"]["detail"] for e in run.service.store.events()
                   if e["event"] == "PAPER_SENT_RECORD_NOT_WRITTEN"]
         assert events and "FileNotFoundError" in events[0]
+
+
+def record_alerts(run: PaperRun) -> list[dict]:
+    return [a for a in run.service.store.alerts(open_only=True) if a["key"] == "PAPER:RECORD"]
+
+
+def test_a_record_left_unwritten_alerts_until_it_is_written(tmp_path):
+    """The review of 9b41e1f (section 4, C4): PAPER_SENT_RECORD_NOT_WRITTEN was only an event,
+    yet the exits it lacks would be reported unprotected and not secured after a restart. It now
+    alerts (PAPER:RECORD), once, and the binding writes the record again (at its looks, every
+    ENTRY_RETRY_SECONDS); once written, the alert resolves."""
+    import time
+    with PaperRun(tmp_path) as run:
+        gone = tmp_path / "gone"
+        run.broker._record_path = gone / P.SENT_RECORD  # its folder does not exist
+        opened(run)
+        (alert,) = record_alerts(run)
+        assert alert["kind"] == "PAPER_SENT_RECORD_NOT_WRITTEN"
+        assert "FileNotFoundError" in alert["detail"] and "do not restart" in alert["detail"]
+        assert [k for k, _, _ in run.notifier.sent].count("PAPER_SENT_RECORD_NOT_WRITTEN") == 1
+        failures = [e for e in run.service.store.events()
+                    if e["event"] == "PAPER_SENT_RECORD_NOT_WRITTEN"]
+        assert len(failures) == 1  # the same failure again is journaled once
+        gone.mkdir()
+        run.broker._record_retry_at = time.monotonic()  # its next look is due now
+        run.cycles(1)
+        assert len(json.loads((gone / P.SENT_RECORD).read_text())) == 2  # the two exits
+        assert record_alerts(run) == [] and run.service.store.get("paper_record_unwritten") is None
+        assert any(e["event"] == "PAPER_SENT_RECORD_WRITTEN" for e in run.service.store.events())
+
+
+def test_a_record_left_unwritten_before_a_restart_stays_alerted_until_nothing_works(tmp_path):
+    """C4 across a restart: the new process cannot fill an earlier process's gap (it never sent
+    those orders), so the alert stays open (the exits are reported unprotected, fail closed) until
+    no order of the experiment works at the broker."""
+    with PaperRun(tmp_path) as run:
+        run.broker._record_path = tmp_path / "gone" / P.SENT_RECORD
+        opened(run)
+        stop, target = (f["order_id"] for f in run.frames()[1:])
+        run.restart()
+        run.cycles(1)
+        assert len(record_alerts(run)) == 1 and run.protection() == ["UNPROTECTED"]
+        for oid in (stop, target):  # the owner cancels both exits in TWS
+            run.tws.set_status(oid, "Cancelled")
+        run.cycles(1)
+        assert record_alerts(run) == []
+        assert any(e["event"] == "PAPER_SENT_RECORD_NO_LONGER_NEEDED"
+                   for e in run.service.store.events())
 
 
 def test_the_record_of_what_was_sent_is_written_durably(tmp_path, monkeypatch):

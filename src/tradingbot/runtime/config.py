@@ -404,6 +404,9 @@ def load_config(path: str | Path | None = None) -> RuntimeConfig:
     p = Path(path or DEFAULT_CONFIG_PATH).expanduser()
     try:
         data = p.read_bytes()  # read once: the bytes hashed are the bytes parsed
+        # Every mode, unchanged: ``Path.read_text`` (the code before paper mode) decodes in text
+        # mode with universal newlines, so "\r\n" and a lone "\r" were already read as "\n";
+        # reading bytes once needs that translation written out (tests/test_r2p_locks.py).
         text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         raw = tomllib.loads(text)
     except FileNotFoundError:

@@ -4,7 +4,8 @@ No socket, no private file, invented data only.
 
 * The index's age is measured at the read's OBSERVATION (its snapshot's own time less the last's
   exchange time), as SPY's sides are; not at the reference time taken before the read.
-* ONE index read per decision (and per cycle): a second request with the same reference time is
+* ONE index read per reference time (one for each post's decision; the cycle's reconciliation
+  after it reuses the decision's read): a second request with the same reference time is
   answered from it; the read's window is ``INDEX_STREAM_SECONDS``.
 * A SEND-TIME DEADLINE for an anchored opening: the earliest of the post's publication plus its
   signal-age limit, the index value's own time plus its limit, and the execution quote's older
@@ -159,6 +160,67 @@ def test_an_opening_that_would_leave_after_its_deadline_is_refused_at_the_frame(
         assert run.broker.next_deadline() is None  # nothing sent: nothing to cancel later
 
 
+@pytest.mark.parametrize("session_cancel", ["answered", "lost"])
+def test_the_deadline_refusing_the_transmitting_frame_leaves_nothing_live(tmp_path,
+                                                                         session_cancel):
+    """The review of 9b41e1f (before any session, item 3): the parent and the stop have gone
+    untransmitted (``transmit=False``) and the deadline passes before the TARGET's frame, the one
+    that would transmit the bracket. Nothing was transmitted (both orders held at the broker, no
+    execution); the journal holds the opening (two submissions: one opening per journal now
+    refuses any other); the core never sees protection. Who cancels the untransmitted parent
+    (and with it its held child): the order session's own partial-bracket rule at once
+    (``PaperOrderSession.place``, the adapter's code, unchanged); when that cancel is lost, the
+    binding's ``_expire_entries`` at the opening's deadline, confirmed by a read."""
+    with PaperRun(tmp_path) as run:
+        check, kinds = run.session.pre_send_check, []
+
+        def late_third(p, kind):
+            kinds.append(kind)
+            if len(kinds) == 3:  # the target's frame: the clock is past the opening's deadline
+                _clock.set_now(run.broker._sending[0] + timedelta(seconds=0.1))
+                if session_cancel == "lost":  # the session's own parent cancel goes unanswered
+                    real, dropped = run.tws.on["CANCEL_ORDER"], []
+
+                    def once(tws, conn, req):
+                        if not dropped:
+                            return dropped.append(req.orderId)
+                        return real(tws, conn, req)
+                    run.tws.on["CANCEL_ORDER"] = once
+            return check(p, kind)
+
+        run.session.pre_send_check = late_third
+        decide(run)
+        run.cycles(2)
+        assert kinds == ["PARENT", "CHILD", "CHILD"]
+        parent, stop = run.frames()
+        assert (parent["action"], parent["transmit"], stop["action"], stop["transmit"]) == (
+            "BUY", False, "SELL", False) and stop["order_ref"].endswith(".STP")
+        # nothing was transmitted: both held at the broker, never live, nothing executed
+        assert all(run.tws.orders[f["order_id"]].held for f in (parent, stop))
+        assert run.tws.execs == [] and run.broker_position() == 0
+        # the journal holds the opening: a second opening is refused from now on
+        assert [(e["order_id"], e["kind"], e["action"]) for e in run.session._counter.entries] \
+            == [(parent["order_id"], "PARENT", "BUY"), (stop["order_id"], "CHILD", "SELL")]
+        assert run.submissions() == 2 and run.broker._opening() is not None
+        assert any(RB.ENTRY_SEND_DEADLINE in str(e.detail)
+                   for e in run.service.coordinator.store.journal())
+        # the untransmitted parent cancelled, and its held child with it
+        assert [run.tws.orders[f["order_id"]].status for f in (parent, stop)] == ["Cancelled"] * 2
+        at_deadline = events(run, "PAPER_ENTRY_CANCELLED_AT_DEADLINE")
+        if session_cancel == "answered":  # the session's rule; the binding then only forgets it
+            assert cancels(run) == [parent["order_id"]] and at_deadline == []
+        else:  # the binding's deadline rule cancels it and confirms it by a read
+            assert cancels(run) == [parent["order_id"]] * 2
+            (rec,) = at_deadline
+            assert rec["order_id"] == parent["order_id"] and rec["confirmed_by_read"] is True
+        assert run.broker.next_deadline() is None
+        # the core never saw protection
+        d = run.decisions()[-1]
+        assert d["status"] == "CANCELLED" and "PROTECTION_NOT_REQUIRED" in d["reasons"], d
+        assert "CONFIRMED" not in run.protection() and run.ledger() in ([], [0])
+        assert "UNPROTECTED_POSITION" not in run.open_exceptions()
+
+
 def test_the_deadline_is_checked_before_the_order_session_too(tmp_path):
     """Already past when the core submits: refused by the binding before the session reads."""
     with PaperRun(tmp_path) as run:
@@ -230,6 +292,36 @@ def test_today_without_it_the_core_cancels_at_its_first_cycle_after_90_seconds(t
         run.cycles(2)  # past 90 s: the core's expiry
         assert cancels(run) == [entry]
         assert "ENTRY_EXPIRED_UNFILLED" in [e for e, _ in run.journal()]
+
+
+@pytest.mark.parametrize("when", ["before its deadline", "after its deadline", "deadline unknown"])
+def test_an_amendment_of_the_opening_is_held_to_its_send_deadline(tmp_path, when):
+    """The review of 9b41e1f (section 2, C1): the core never re-prices an entry (its three calls of
+    ``modify`` resize or amend protective orders), so an anchored entry is never amended today.
+    Were it amended (``modify`` of the working entry's limit), the frame is checked against the
+    opening's own deadline, as its first frames are: before it, the amendment leaves (counted);
+    after it, or with the deadline unknown, nothing leaves and nothing is counted. The binding's
+    look is switched off here, or it would cancel the entry at its deadline first."""
+    from decimal import Decimal
+
+    from tradingbot.execution.broker import BrokerError
+    with PaperRun(tmp_path, autofill=False) as run:
+        entry = unfilled_entry(run)
+        ref = run.decisions()[-1]["order_ref"]
+        run.broker._expire_entries = lambda: None
+        deadline, used = run.broker.next_deadline(), run.submissions()
+        if when == "after its deadline":
+            run.advance((deadline - run.clock()).total_seconds() + 0.1)
+        if when == "deadline unknown":
+            run.broker._deadlines.clear()
+        if when == "before its deadline":
+            run.broker.modify(ref, limit_price=Decimal("680.11"))
+            assert run.frames()[-1]["order_id"] == entry and run.frames()[-1]["limit"] == 680.11
+            assert run.submissions() == used + 1
+            return
+        with pytest.raises(BrokerError, match=RB.ENTRY_SEND_DEADLINE):
+            run.broker.modify(ref, limit_price=Decimal("680.11"))
+        assert len(run.frames()) == 3 and run.submissions() == used
 
 
 def test_the_deadline_record_is_the_order_and_its_time_only(tmp_path):

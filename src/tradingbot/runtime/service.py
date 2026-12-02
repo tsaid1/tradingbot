@@ -178,6 +178,8 @@ EXCEPTION_ALERT_KIND = {
 }
 # Paper mode's reconciliation rule (runtime.paper.working_while_flat): the kind it opens.
 WORKING_WHILE_FLAT = P.WORKING_WHILE_FLAT
+# Paper mode: the runtime store's key for a durable record of what was sent left unwritten.
+PAPER_RECORD_KEY = "paper_record_unwritten"
 # Alerted under their own keys (unprotected position, broker state), not as EXC:<id>.
 SEPARATELY_ALERTED = frozenset(
     {"UNPROTECTED_POSITION", PROTECTION_UNVERIFIED, BROKER_STATE_UNKNOWN, BROKER_RECONNECT_PENDING}
@@ -572,7 +574,15 @@ class RuntimeService:
             return report
         if session_state(self.store)["state"] == LOCKED_OUT:
             # Another account identity: no broker call at all (not even a cancel) until an
-            # operator clears the lockout against the expected account.
+            # operator clears the lockout against the expected account. PAPER MODE, ONE EXCEPTION
+            # (the lead's decision with the review of 9b41e1f): the binding's ``watch`` (above, in
+            # ``_paper_halted``, and between cycles, ``_paper_wait``) still SECURES under a
+            # lockout: it reads, cancels a sold exit's sibling, cancels an entry past its send
+            # deadline and, halted, retries the one cancel its HALT named (the narrow retry). A
+            # cancel adds no exposure, and the order session's own identity gate (a
+            # READY session) still binds it. Nothing is placed or amended by any path. No
+            # operator tool runs in paper mode, so there a lockout cannot be cleared: it ends the
+            # session (docs/RUNTIME.md).
             report.skipped = "identity_lockout"
             self._apply_operator_requests(locked_out=True)
             self._raise_alerts(self.clock(), report)
@@ -639,14 +649,24 @@ class RuntimeService:
     def _paper_wait(self, delay: float, sleep: Callable[[float], None]) -> None:
         """Paper mode, between cycles: the binding looks at the index exits every
         ``P.WATCH_SECONDS`` (in memory; it reads and acts only when an exit has sold: its sibling
-        secured, else the HALT, which ends the wait so the next cycle reports it)."""
+        secured, else the HALT, which ends the wait so the next cycle reports it). Already halted
+        when the wait begins (the cycle reported it), the wait runs its whole length (no busy
+        loop) while the binding's look runs the narrow retry at its own interval; every attempt
+        is journaled at once, and one that ends the retry ends the wait (alerted at once)."""
         steps = max(1, int(delay / P.WATCH_SECONDS))
+        halted = self.broker.halted() is not None
         for _ in range(steps):
             sleep(min(P.WATCH_SECONDS, delay))
             try:
                 self.broker.watch()
             except BrokerError:
-                return
+                if not halted:
+                    return
+                ended = any(r.get("outcome") for r in self.broker.retry_reports)
+                if self.broker.retry_reports:
+                    self._journal_paper_reports(self.clock())
+                if ended:
+                    return
 
     def next_delay(self) -> float:
         """Seconds until the next cycle: the source cadence (slowed by rate limits), or sooner when
@@ -708,9 +728,28 @@ class RuntimeService:
         for rec in self.broker.take_entry_reports():
             self.store.event(now, "PAPER_ENTRY_CANCELLED_AT_DEADLINE"
                              if rec.get("confirmed_by_read") else "PAPER_ENTRY_DEADLINE", **rec)
+        for rec in self.broker.take_retry_reports():  # the narrow retry while halted
+            self.store.event(now, "PAPER_HALT_RETRY_ENDED" if rec.get("outcome")
+                             else "PAPER_HALT_RETRY", **rec)
         problems, self.broker.record_problems = self.broker.record_problems, []
+        known = self.store.get(PAPER_RECORD_KEY)
+        last = (known or {}).get("detail")
         for text in problems:
-            self.store.event(now, "PAPER_SENT_RECORD_NOT_WRITTEN", detail=text)
+            if text != last:  # the same failure again: journaled once
+                self.store.event(now, "PAPER_SENT_RECORD_NOT_WRITTEN", detail=text)
+                last = text
+        # The record's state for the alert, kept across a restart (the review of 9b41e1f: the
+        # event alone did not alert). Resolved once this process wrote the record again, or
+        # (``_paper_reconcile``) once no order of the experiment works at the broker.
+        # An earlier process's gap is kept as it is: no later write can fill it.
+        unwritten, mine = self.broker.record_unwritten, self.started_at.isoformat()
+        if unwritten is not None and (not known or (known.get("process") == mine
+                                                    and known.get("detail") != unwritten)):
+            self.store.put(PAPER_RECORD_KEY, {"detail": unwritten, "since": now.isoformat(),
+                                              "process": mine}, now)
+        elif unwritten is None and known and known.get("process") == mine:
+            self.store.put(PAPER_RECORD_KEY, None, now)
+            self.store.event(now, "PAPER_SENT_RECORD_WRITTEN")
 
     def _paper_block_openings(self) -> None:
         """No opening while an exception of the reconciliation rule is open (the binding refuses
@@ -741,6 +780,16 @@ class RuntimeService:
         if found:
             report.reconciliation_clean = False
             report.unexplained.append(P.WORKING_WHILE_FLAT)
+        # an unwritten record left by an earlier process matters no more once nothing works
+        if self.store.get(PAPER_RECORD_KEY) and self.broker.record_unwritten is None:
+            try:
+                left = self.broker.experiment_orders()
+            except BrokerError:
+                return
+            if not left:
+                self.store.put(PAPER_RECORD_KEY, None, now)
+                self.store.event(now, "PAPER_SENT_RECORD_NO_LONGER_NEEDED",
+                                 rule="no order of the experiment works at the broker")
 
     def _probe_broker(self, now: datetime) -> bool:
         try:
@@ -1817,6 +1866,11 @@ class RuntimeService:
             keep.add("BROKER:IDENTITY")
             self.alerter.raise_(
                 "BROKER:IDENTITY", N.BROKER_IDENTITY_MISMATCH, "Broker identity lockout",
+                f"{session.get('reason')}: nothing is placed or amended any more; the paper "
+                "binding still reads and cancels to secure the exits (a sold exit's sibling, an "
+                "entry past its deadline). No operator tool runs in paper mode, so the lockout "
+                "cannot be cleared: put the account right in TWS, stop the service and end the "
+                "session (docs/RUNTIME.md, paper mode)" if self.paper else
                 f"{session.get('reason')}: the service no longer touches the broker and the halt "
                 "is engaged; clear the lockout once the expected account is connected", now,
             )
@@ -1879,6 +1933,19 @@ class RuntimeService:
                 keep.add("PAPER:HALT")
                 self.alerter.raise_("PAPER:HALT", N.PAPER_HALT,
                                     "PAPER SESSION HALTED: act in TWS at once", text, now)
+                retry = self.broker.halt_retry()  # the narrow retry's end, kept while halted
+                if retry is not None and retry["outcome"]:
+                    keep.add("PAPER:HALT_RETRY")
+                    self.alerter.raise_("PAPER:HALT_RETRY", *_retry_alert(retry), now)
+            unwritten = self.store.get(PAPER_RECORD_KEY)
+            if unwritten:
+                keep.add("PAPER:RECORD")
+                self.alerter.raise_(
+                    "PAPER:RECORD", N.PAPER_SENT_RECORD_NOT_WRITTEN,
+                    "PAPER: the record of what was sent is not written",
+                    f"{unwritten['detail']}. After a restart the exits it lacks are reported "
+                    "unprotected and their sibling is not secured by the product: do not restart "
+                    "while a share is held, and watch the exits in TWS", now)
             self.alerter.sweep("PAPER:", keep, now)
 
     def _heartbeat(self, report: CycleReport) -> None:
@@ -1972,6 +2039,22 @@ class RuntimeService:
         h.next_attempt_at = None
         h.last_success_at = now.isoformat()
         self.alerter.sweep(f"FAILURE:{component}", set(), now)
+
+
+def _retry_alert(retry: dict) -> tuple[str, str, str]:
+    """(kind, title, text) of the alert that says how the narrow retry while halted ended."""
+    what = f"order {retry['order_id']} ({retry['order_ref']})"
+    read = retry.get("as_read")
+    if retry["outcome"] == "FILLED":
+        return (N.PAPER_HALT_SIBLING_FILLED,
+                "PAPER HALT: the named sibling FILLED: the account may be SHORT",
+                (f"{what}, the sibling the HALT named, FILLED (as read: {read}). The account may "
+                 "be short: check the position in TWS at once and buy any short back by hand; the "
+                 "runtime buys nothing. The retry has stopped; the HALT stays"))
+    return (N.PAPER_HALT_SIBLING_CANCELLED, "PAPER HALT: the named sibling is now Cancelled",
+            (f"{what}, the sibling the HALT named, is gone from the open orders and Cancelled in "
+             f"the completed orders (as read: {read}). The retry has stopped. The HALT stays: "
+             "check the account in TWS, stop the service, then remove the HALT marker"))
 
 
 def exit_report_detail(p, record: dict | None, reach: tuple[str, object], asset: str | None = None) -> str:

@@ -48,10 +48,17 @@ no environment declared). ``IndexExitPaperBroker`` refuses any session whose cap
   (``PaperHalt``; the marker ``halt_file`` in the runtime's state directory, which only the owner
   removes): from then on it sends nothing (every placement, amendment and cancel is refused, and
   so is every frame at the session, ``pre_send_check``), and the text names the order and says to
-  cancel it in TWS at once.
+  cancel it in TWS at once;
+* THE NARROW RETRY WHILE HALTED (the owner's decision of 2 December 2026, DECIDED 78, point 3):
+  when the HALT was written because a sold exit's sibling could not be confirmed cancelled, the
+  binding names that one order (id and reference, ``HALT_RETRY_FILE`` beside the marker, written
+  before it) and, halted, retries its cancel alone at most every ``HALT_RETRY_SECONDS``, each
+  attempt read before and after; only while the broker's executions confirm the pair's sale, no
+  share is held and the order is listed as named. It stops at Cancelled or Filled; the HALT stays.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -115,6 +122,17 @@ ENTRY_RETRY_SECONDS = 5.0  # an expired entry whose cancel was not confirmed: as
 # cancel of its sibling is awaited this long from the fill's receipt, then this binding cancels it
 # and awaits the Cancelled status as long again.
 SIBLING_WAIT_SECONDS = 2.0
+# THE NARROW RETRY WHILE HALTED (the owner's decision of 2 December 2026, DECIDED 78, point 3): a
+# HALT written because the sibling of a SOLD exit could not be confirmed cancelled names that one
+# order (its id and reference) in this record beside the marker, written BEFORE the marker; while
+# the marker it names stands, the halted binding retries the cancel of that order alone and
+# verifies the outcome by a read. Nothing else acts while halted.
+HALT_RETRY_FILE = "PAPER_HALT.retry.json"
+# Between two attempts. Each attempt is one cancel (the session waits for its answer) and one
+# verifying read; five seconds leaves the broker time to answer each, keeps the retry to about a
+# dozen cancels a minute (far from any message pacing), and still removes the hazard within
+# seconds once the broker accepts. No busy loop: the wait between attempts is the runtime's own.
+HALT_RETRY_SECONDS = 5.0
 # A cancel confirmed by a read: gone from the open orders and Cancelled in the completed orders,
 # read at most this many times, this far apart (reads only).
 CONFIRM_READS = 3
@@ -138,8 +156,8 @@ ONE_OPENING = "ONE_OPENING_PER_JOURNAL"
 
 class PaperHalt(BrokerError):
     """HALT (nothing was sent because of it): an index exit sold the share and its sibling could
-    not be confirmed cancelled, or both exits sold. From then on the binding sends nothing; the
-    text names the order and says what to do in TWS at once."""
+    not be confirmed cancelled, or both exits sold. From then on the binding sends nothing but the
+    narrow retry's one cancel; the text names the order and says what to do in TWS at once."""
 
 
 def price_dated(snap):
@@ -189,6 +207,12 @@ class IndexExitPaperBroker(IbkrPaperBroker):
         # the HALT (the review's section 4): a marker in the runtime's state directory
         self._halt_path = None if halt_file is None else Path(halt_file)
         self._halt_text: str | None = None
+        # the narrow retry while halted: the one order its HALT named (durably, beside the marker)
+        self._retry_path = (None if self._halt_path is None
+                            else self._halt_path.with_name(HALT_RETRY_FILE))
+        self.retry_reports: list[dict] = []  # evidence: every attempt and its reads, in order
+        self._retry: dict | None = self._load_retry()
+        self._retry_at = 0.0  # monotonic: the next attempt (after a start: at once)
         self._secured: set[str] = set()  # one-cancels-all groups whose sibling is confirmed gone
         self._watching = False
         self.sibling_reports: list[dict] = []  # evidence: every securing of a sibling, in order
@@ -205,6 +229,11 @@ class IndexExitPaperBroker(IbkrPaperBroker):
         self._deadlines: dict[int, dict] = self._load_deadlines()
         self.entry_reports: list[dict] = []  # evidence: every entry cancelled at its deadline
         self.record_problems: list[str] = []  # the durable record not written (evidence)
+        # set while the durable record lacks what this process sent (a write failed); the runtime
+        # alerts it (PAPER_SENT_RECORD_NOT_WRITTEN): after a restart those exits would be reported
+        # unprotected and their sibling not secured by the product
+        self.record_unwritten: str | None = None
+        self._record_retry_at = 0.0  # monotonic: when the unwritten record is written again
         self._listed: set[int] | None = None  # this client's orders the current read listed
         session.pre_send_check = self._pre_send  # every frame of the session passes it
 
@@ -276,9 +305,11 @@ class IndexExitPaperBroker(IbkrPaperBroker):
         """The index's last and its own time, never a bid or an ask (see the module doc). Its
         age is measured at the read's OBSERVATION (the snapshot's own wall time less the last's
         exchange time), as SPY's sides are, and handed to the core relative to the read's
-        reference time. ONE read per reference time (one decision, one cycle): a second request
-        with the same reference time is answered from it (``reused``). The window is
-        ``INDEX_STREAM_SECONDS`` (an index has no bid or ask, so a read always waits it out)."""
+        reference time. ONE read per reference time (the runtime sets one at the start of each
+        cycle and one for each post's decision): a second request with the same reference time
+        (that cycle's reconciliation after a decision) is answered from it (``reused``). The
+        window is ``INDEX_STREAM_SECONDS`` (an index has no bid or ask, so a read always waits
+        it out)."""
         self._guard(acting=False)
         if not self._is_index(contract):
             raise BrokerError("reference quotes are available for the session's index only")
@@ -354,14 +385,18 @@ class IndexExitPaperBroker(IbkrPaperBroker):
             if sent is not None and sent.conditions and self._recorded.get(oid) != sent:
                 self._recorded[oid] = sent
                 changed = True
-        if changed and self._record_path is not None:
+        # a record left unwritten is written again (``watch`` asks every ENTRY_RETRY_SECONDS)
+        if (changed or self.record_unwritten) and self._record_path is not None:
             try:  # durably: the file and its folder fsync'd before the frame's outcome is used
                 _write_durably(self._record_path, json.dumps(
                     {str(k): _record(v) for k, v in self._recorded.items()}, indent=1,
                     sort_keys=True))
+                self.record_unwritten = None
             except OSError as exc:
                 self.record_problems.append(f"the record of what was sent was not written: "
                                             f"{type(exc).__name__}: {exc}")
+                self.record_unwritten = self.record_problems[-1]
+                self._record_retry_at = time.monotonic() + ENTRY_RETRY_SECONDS
 
     def _sent(self, order_id: int) -> ProposedOrder | None:
         """What was sent for ``order_id``: this session's own record, else the durable record of
@@ -433,9 +468,13 @@ class IndexExitPaperBroker(IbkrPaperBroker):
                 self._halt_text = f"HALT (its marker is unreadable: {type(exc).__name__})"
         return self._halt_text
 
-    def _engage_halt(self, text: str) -> PaperHalt:
-        """Halt from now on (in memory at once; the marker written for every later process)."""
+    def _engage_halt(self, text: str, *, retry: dict | None = None) -> PaperHalt:
+        """Halt from now on (in memory at once; the marker written for every later process).
+        ``retry``: the one order the narrow retry may cancel while halted (the sibling of a sold
+        exit), named durably BEFORE the marker is written (no record: nothing is retried)."""
         if self._halt_text is None:
+            if retry is not None:
+                self._name_for_retry(retry, text)
             self._halt_text = text
             if self._halt_path is not None:
                 try:
@@ -460,13 +499,23 @@ class IndexExitPaperBroker(IbkrPaperBroker):
     def watch(self) -> None:
         """Looks at the index exits in memory (the session's callbacks); reads and acts only when
         an exit of a pair has reported a fill and its sibling is not yet confirmed gone
-        (``secure_siblings``). Raises ``PaperHalt`` when halted."""
+        (``secure_siblings``). Raises ``PaperHalt`` when halted; halted, the one thing it still
+        does is the narrow retry of the cancel its HALT named (``_retry_named_cancel``)."""
         if self.halted() is not None:
+            if not self._watching:
+                self._watching = True
+                try:
+                    self._retry_named_cancel()
+                finally:
+                    self._watching = False
             raise PaperHalt(f"PAPER_HALT: {self.halted()}")
         if self._watching:
             return
         self._watching = True
         try:
+            if self.record_unwritten and time.monotonic() >= self._record_retry_at:
+                self._record_retry_at = time.monotonic() + ENTRY_RETRY_SECONDS
+                self._remember()  # the durable record written again (a file, no broker call)
             if any(g not in self._secured and any(self._sold(i) for i in ids)
                    for g, ids in self._pairs().items()):
                 self.secure_siblings()
@@ -524,6 +573,9 @@ class IndexExitPaperBroker(IbkrPaperBroker):
         if len(sold) > 1:
             rec["result"] = "BOTH_SOLD"
             raise self._engage_halt(self._both_sold_text(sold))
+        if len(ids) != 2:  # never secured vacuously: the pair must be the two exits as sent
+            rec["result"] = "NOT_THE_TWO_EXITS"
+            raise self._engage_halt(self._not_two_text(group, ids, sold[0]))
         filled, others = sold[0], [i for i in ids if i != sold[0]]
         rec["siblings"] = others
         first = self._s.exit_state(filled)[2]
@@ -545,7 +597,10 @@ class IndexExitPaperBroker(IbkrPaperBroker):
             raise self._engage_halt(self._both_sold_text(both))
         if not confirmed:
             rec["result"] = "NOT_CONFIRMED"
-            raise self._engage_halt(self._sibling_text(filled, others, as_read))
+            (sibling,) = others  # exactly the two exits (above)
+            raise self._engage_halt(self._sibling_text(filled, others, as_read), retry={
+                "order_id": sibling, "order_ref": _bare(self._sent(sibling).order_ref),
+                "filled_id": filled, "filled_ref": _bare(self._sent(filled).order_ref)})
         rec["result"] = "SECURED"
         self._secured.add(group)
         return rec
@@ -602,13 +657,146 @@ class IndexExitPaperBroker(IbkrPaperBroker):
         return (f"SIBLING EXIT POSSIBLY STILL WORKING: {self._describe(filled)} sold the share, "
                 f"and its sibling {names} could not be confirmed cancelled (as read: {as_read}). "
                 f"CANCEL ORDER {ids} IN THE TWS WINDOW AT ONCE: if it fires it sells a share that "
-                "is no longer held (a short). Nothing more is sent; the runtime stays halted until "
-                "you remove its HALT marker")
+                "is no longer held (a short). Nothing more is sent but that cancel: the runtime "
+                f"retries it, and only it, every {HALT_RETRY_SECONDS:.0f} s while the broker's "
+                "executions confirm the sale and no share is held, and verifies it by a read; "
+                "it stays halted until you remove its HALT marker")
+
+    def _not_two_text(self, group: str, ids: Sequence[int], filled: int) -> str:
+        return (f"PAIR NOT AS SENT: {self._describe(filled)} sold the share, and its "
+                f"one-cancels-all group {group} has {len(ids)} recorded order(s), not the two "
+                "exits, so its sibling cannot be named or confirmed cancelled. CHECK IN THE TWS "
+                "WINDOW AT ONCE that no other order of this experiment works, and cancel any that "
+                "does: if one fires it sells a share that is no longer held (a short). Nothing "
+                "more is sent; the runtime stays halted until you remove its HALT marker")
 
     def _both_sold_text(self, sold: Sequence[int]) -> str:
         return (f"BOTH index exits sold: {' and '.join(self._describe(i) for i in sold)} each "
                 "reported a fill: the account may be SHORT; nothing more is sent. Check the "
                 "position in TWS at once and close any short by hand")
+
+    # ------------------------------------------------------------------ the narrow retry, halted
+    def _name_for_retry(self, retry: dict, text: str) -> None:
+        """The one order the retry may cancel, named durably (beside the marker, before it) with
+        the digest of the marker it belongs to. Not written: nothing will be retried."""
+        rec = {**retry, "marker_sha256": hashlib.sha256((text + "\n").encode()).hexdigest(),
+               "outcome": None, "as_read": None, "attempts": 0}
+        if self._retry_path is not None:
+            try:
+                _write_durably(self._retry_path, json.dumps(rec, indent=1, sort_keys=True))
+            except OSError as exc:
+                self.retry_reports.append({"order_id": retry["order_id"], "error": (
+                    f"the retry's record was not written ({type(exc).__name__}): nothing is "
+                    "retried")})
+                return
+        self._retry = rec
+        self._retry_at = time.monotonic() + HALT_RETRY_SECONDS  # the securing has just tried
+
+    def _load_retry(self) -> dict | None:
+        if self._retry_path is None or not self._retry_path.exists():
+            return None
+        try:
+            raw = json.loads(self._retry_path.read_text(encoding="utf-8"))
+            return {"order_id": int(raw["order_id"]), "order_ref": str(raw["order_ref"]),
+                    "filled_id": int(raw["filled_id"]), "filled_ref": str(raw["filled_ref"]),
+                    "marker_sha256": str(raw["marker_sha256"]), "outcome": raw.get("outcome"),
+                    "as_read": raw.get("as_read"), "attempts": int(raw.get("attempts", 0))}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            self.retry_reports.append({"error": f"the retry's record is unreadable "
+                                                f"({type(exc).__name__}): nothing is retried"})
+            return None
+
+    def halt_retry(self) -> dict | None:
+        """The narrow retry's record while it belongs to the marker that stands (a copy), else
+        None: a HALT of any other kind (both exits sold, a group not the two exits, a marker placed
+        by hand) retries nothing."""
+        r = self._retry
+        return dict(r) if r is not None and self._marker_matches(r) else None
+
+    def _marker_matches(self, r: dict) -> bool:
+        """The retry belongs to the HALT marker that stands now (the same bytes as written)."""
+        if self.halted() is None:
+            return False
+        if self._halt_path is None:  # no state directory: this process's own HALT only
+            data = (self._halt_text + "\n").encode()
+        else:
+            try:
+                data = self._halt_path.read_bytes()
+            except OSError:
+                return False
+        return hashlib.sha256(data).hexdigest() == r["marker_sha256"]
+
+    def _retry_named_cancel(self) -> None:
+        """HALTED: retry the cancel of the ONE order the HALT named, at most every
+        ``HALT_RETRY_SECONDS``, and verify it by a read. Each attempt reads first (the named order
+        listed with its reference, its fills, the broker's executions of the pair's sold exit, the
+        position) and sends the cancel only while the order works as named, the executions
+        confirm the pair's sale and the broker holds no share; then it reads again. It stops for
+        good once a read shows the order Cancelled, or Filled (the account may be short; buying
+        back stays with the owner). A read that fails concludes nothing. The HALT itself stays."""
+        r = self._retry
+        if r is None or r["outcome"] or time.monotonic() < self._retry_at:
+            return
+        self._retry_at = time.monotonic() + HALT_RETRY_SECONDS
+        if not self._marker_matches(r):  # read only when an attempt is due
+            return
+        self._retry["attempts"] += 1
+        rec: dict[str, Any] = {"attempt": self._retry["attempts"], "order_id": r["order_id"],
+                               "order_ref": r["order_ref"], "attempt_at": _now_iso()}
+        self.retry_reports.append(rec)
+        state = rec["read_before"] = self._named_state(r)
+        outcome = _retry_outcome(state)
+        if outcome is None:
+            why = _why_not_cancel(state)
+            if why:
+                rec["not_sent"] = why
+            else:
+                rec["cancel"] = self._cancel_quietly(r["order_id"])
+                state = rec["read_after"] = self._named_state(r)
+                outcome = _retry_outcome(state)
+        if outcome is not None:
+            rec["outcome"] = outcome
+            self._retry.update(outcome=outcome, as_read=state)
+        if self._retry_path is not None:  # the attempts and any outcome, for a restart
+            try:
+                _write_durably(self._retry_path, json.dumps(self._retry, indent=1,
+                                                            sort_keys=True))
+            except OSError as exc:
+                rec["record_error"] = f"{type(exc).__name__}: the attempt is journaled only"
+
+    def _named_state(self, r: dict) -> dict:
+        """READS ONLY: what the broker shows of the named order and of the pair's sale."""
+        try:
+            listed = [s for s in self._s.open_orders() if s.own and s.order_id == r["order_id"]]
+            done = [s for s in self._s.completed_orders()
+                    if s.own and s.order_id == r["order_id"]]
+            execs = self._s.executions()
+            rows = self._s.positions()
+            pinned = self._s.contract.con_id
+        except Exception as exc:  # noqa: BLE001 - any failed read: nothing is concluded
+            return {"read_error": f"{type(exc).__name__}: {exc}"}
+
+        def sold(oid: int, ref: str) -> Decimal:
+            return sum((e.shares for e in execs if e.order_id == oid and e.side == "SELL"
+                        and _bare(e.order_ref) == ref), Decimal(0))
+
+        row = listed[0] if listed else None
+        last = done[-1] if done else None
+        return {"listed": row is not None,
+                "listed_ref": None if row is None else _bare(row.order_ref),
+                "listed_status": None if row is None else row.raw_status,
+                "listed_action": None if row is None else row.action,
+                "completed_status": None if last is None else last.status.value,
+                "completed_ref": None if last is None else _bare(last.order_ref),
+                "named_ref": r["order_ref"],
+                "named_order_sold": str(sold(r["order_id"], r["order_ref"])),
+                "pair_sale_confirmed": sold(r["filled_id"], r["filled_ref"]) > 0,
+                "position": str(sum((p.quantity for p in rows if p.con_id == pinned),
+                                    Decimal(0)))}
+
+    def take_retry_reports(self) -> list[dict]:
+        out, self.retry_reports = self.retry_reports, []
+        return out
 
     def take_sibling_reports(self) -> list[dict]:
         out, self.sibling_reports = self.sibling_reports, []
@@ -640,6 +828,14 @@ class IndexExitPaperBroker(IbkrPaperBroker):
         if self._sending is not None and datetime.now(UTC) > self._sending[0]:
             return (f"{ENTRY_SEND_DEADLINE}: this frame of the opening would leave after "
                     f"{self._sending[0].isoformat()} ({self._sending[1]})")
+        if p.action == "BUY" and kind == "MODIFY":  # an amendment of an opening: its own deadline
+            known = self._deadlines.get(p.order_id)
+            if known is None:
+                return (f"{ENTRY_SEND_DEADLINE}: an amendment of the opening {p.order_id}, whose "
+                        "send deadline is not known")
+            if datetime.now(UTC) > datetime.fromisoformat(known["deadline"]):
+                return (f"{ENTRY_SEND_DEADLINE}: this amendment of the opening {p.order_id} would "
+                        f"leave after {known['deadline']} ({known['why']})")
         return None
 
     def _opening(self) -> str | None:
@@ -953,6 +1149,44 @@ class IndexExitPaperBroker(IbkrPaperBroker):
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+def _bare(ref: str | None) -> str:
+    """An order reference without the experiment's prefix (the session's own form)."""
+    return (ref or "").removeprefix(PAPER_RUNTIME_1.ref_prefix)
+
+
+def _retry_outcome(state: dict) -> str | None:
+    """What a read of the named order concludes for the narrow retry: FILLED (the order shows
+    a fill: the account may be short), CANCELLED (gone from the open orders and Cancelled in the
+    completed orders, under its own reference), else None. A failed read concludes nothing."""
+    if "read_error" in state:
+        return None
+    if Decimal(state["named_order_sold"]) > 0 or (
+            state["completed_status"] == OrderStatus.FILLED.value
+            and state["completed_ref"] == state["named_ref"]):
+        return "FILLED"
+    if (not state["listed"] and state["completed_ref"] == state["named_ref"]
+            and state["completed_status"] in {s.value for s in CANCELLED}):
+        return "CANCELLED"
+    return None
+
+
+def _why_not_cancel(state: dict) -> str | None:
+    """Why the narrow retry sends no cancel on this read (None: it may)."""
+    if "read_error" in state:
+        return f"the read failed ({state['read_error']}): nothing is assumed"
+    if not state["pair_sale_confirmed"]:
+        return "the broker's executions do not confirm the sale of the pair's other exit"
+    if Decimal(state["position"]) > 0:
+        return (f"the broker holds {state['position']} share(s): the order may be that share's "
+                "protection; the ledger disagrees with the broker")
+    if not state["listed"]:
+        return "the named order is not listed working"
+    if state["listed_ref"] != state["named_ref"] or state["listed_action"] != "SELL":
+        return (f"the order listed under that id is not the one named ({state['listed_ref']}, "
+                f"{state['listed_action']})")
+    return None
 
 
 def _older_side(snap, evidence, q: BrokerQuote) -> datetime | None:

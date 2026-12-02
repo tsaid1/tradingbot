@@ -1022,6 +1022,12 @@ whether TWS cancels the sibling itself and reports it by an orderStatus; whether
 dialog stops a market order on paper; whether an amendment of a condition's level is answered
 with an open-order echo before the order is released.
 
+For the runtime's experiment `paper-runtime-1` (docs/RUNTIME.md, its runbook's first list) the
+session must also show: whether the completed orders list the day's earlier Cancelled sibling
+after a reconnect; what TWS does to the children when a cancel of the parent races its fill; and
+how long each read takes, so that the order of a runtime decision's reads and the slack between
+an opening's send deadline and its last frame can be measured.
+
 ## `paper-runtime-1` (DECIDED 72): the runtime's own experiment, defined in code, NOT authorized
 
 **Nothing here may run.** `paper-runtime-1` is the experiment the RUNTIME places orders for, in
@@ -1051,12 +1057,18 @@ shadow process never loads the package (`test_runtime_execution_core_and_read_on
 **Its binding, `IndexExitPaperBroker`** (`runtime_binding.py`, SDK-free), a subclass of
 `IbkrPaperBroker` for this experiment only (its constructor refuses any other caps). It declares
 `BrokerEnvironment.PAPER` and supports price conditions; `IbkrPaperBroker` itself is unchanged and
-still does neither. Every order, amendment and cancel goes through `PaperOrderSession.place`,
-`modify_condition` and `cancel`: the guard, its re-check before the frame, the journal and the
-wire permit. It maps the core's index condition to `IndexTrigger` on the session's resolved index
+still does neither. Every placement goes through `PaperOrderSession.place` and every amendment
+through `modify_condition` (or `modify`): the guard, then at each frame the guard's re-check, the
+binding's `pre_send_check`, the journal (counted) and a one-shot permit for that frame. Every
+cancel goes through `PaperOrderSession.cancel`, which is another path: a READY session and an own,
+non-final order of this client, then its own one-shot cancel permit; a cancel is never judged by
+the guard, never asked of `pre_send_check`, never journaled and never counted (so the cap never
+refuses it). It maps the core's index condition to `IndexTrigger` on the session's resolved index
 only; hands the core an exit's condition only from the broker's own echo (both exits of the pair
 PreSubmitted or Submitted, listed and echoed exactly as sent); secures a sold exit's sibling or
-HALTS; cancels a pair's target before its stop; enforces the send-time deadline of an opening and
+HALTS (halted, it retries only the cancel of the sibling its HALT named, verified by a read: the
+owner's decision of 2 December 2026); cancels a pair's target before its stop; enforces the
+send-time deadline of an opening and
 cancels an unfilled entry at it; and refuses a second opening.
 
 **The session's additive lines for it** (none is a pinned seam signature; every other use of the
@@ -1071,8 +1083,9 @@ session is exactly as before):
 - `journal_entries()`: reads only; the submission journal's lines;
 - `pre_send_check` (an attribute, `None` by default) and `SendRefused`: set by the binding only,
   asked after the guard allowed a frame and before it is counted or sent; it can only refuse (a
-  HALT, a second opening, an opening past its deadline, an opening while a working order is
-  flagged by the reconciliation rule).
+  HALT, a second opening, an opening past its deadline, an amendment of an opening past that
+  deadline or with none known, an opening while a working order is flagged by the reconciliation
+  rule).
 
 ## Emergency stop
 
