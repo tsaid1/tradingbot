@@ -87,6 +87,9 @@ PAPER_SENT_RECORD_NOT_WRITTEN = "PAPER_SENT_RECORD_NOT_WRITTEN"
 # Cancelled, or read FILLED (the account may be short: buying back stays with the owner).
 PAPER_HALT_SIBLING_CANCELLED = "PAPER_HALT_SIBLING_CANCELLED"
 PAPER_HALT_SIBLING_FILLED = "PAPER_HALT_SIBLING_FILLED"
+# Paper mode: a replay line whose provenance is not LIVE_API_USER_CONTEXT was refused before
+# anything acted on it (the provenance lock; identifiers and its provenance only).
+PAPER_REPLAY_LINE_NOT_LIVE = "PAPER_REPLAY_LINE_NOT_LIVE"
 
 
 @runtime_checkable

@@ -274,6 +274,30 @@ class _StampingReplay(BrokerEventReplay):
         return out
 
 
+# THE CLOSE FIX (paper mode; the owner's decision of 2 December 2026, DECIDED 82): the actions that
+# are not openings. Each reaches the core only after the gateway approved it; an opening (OPEN, and
+# ADD, which also adds exposure) keeps the decision's reference time, its clamp and its deadline.
+_NOT_OPENINGS = frozenset({Action.CLOSE, Action.REDUCE, Action.MODIFY})
+
+
+class _PaperCoordinator(ExecutionCoordinator):
+    """The execution core, unchanged, as paper mode runs it, with THE CLOSE FIX (the review of
+    e797369, section 4): every read in a decision is stamped no later than the decision's
+    reference time, while the core judges an exit's quote against the clock after its read, so
+    a quote fresh at its observation looked older by the decision's elapsed time and every
+    publisher close was refused with the session's production stream timings. ``execute`` is
+    called only for an action the gateway approved (``BrokerEventReplay._execute_group``); for an
+    action that is not an opening, the binding's reference time is refreshed immediately before
+    the core executes it and at every read of that execution
+    (``IndexExitPaperBroker.refreshed_reference_time``), then set back. No limit is changed."""
+
+    def execute(self, source, action, gate, *, now=None):
+        if action.action not in _NOT_OPENINGS:
+            return super().execute(source, action, gate, now=now)
+        with self.broker.refreshed_reference_time():
+            return super().execute(source, action, gate, now=now)
+
+
 def _row_outcome(intent, filled: int) -> tuple[str, list[str], dict] | None:
     """The journal status and reasons a WORKING row takes from its intent's terminal state (None
     while it is not terminal), and any detail for the event."""
@@ -442,7 +466,9 @@ class RuntimeService:
         )
         if self.review_log is not None:
             self._warn_synced_private_paths()
-        self.coordinator = ExecutionCoordinator(
+        # Paper mode: the same core, with the close fix before a non-opening action executes
+        core = _PaperCoordinator if config.mode == P.PAPER_MODE else ExecutionCoordinator
+        self.coordinator = core(
             broker, config.execution_db, config.policy, execution_config(config), clock=self.clock
         )
         self._wire_risk(broker)
@@ -1085,6 +1111,11 @@ class RuntimeService:
 
     def _handle(self, post: SourcePost) -> tuple[int, bool]:
         """One post through the whole pipeline. Returns (held action count, duplicate)."""
+        if self.paper:  # THE PROVENANCE LOCK: before anything acts on the line
+            refused = P.line_problem(post)
+            if refused:
+                self._paper_line_refused(post, refused)
+                return 0, False
         if post.is_live and post.published_at < self.first_start_at:
             # Existed before the first run: consumed and journaled by identity, never acted on.
             self.store.event(
@@ -1233,6 +1264,31 @@ class RuntimeService:
         if self.review_log is not None and not result.duplicate:
             self._write_review_log(post, result.outcomes, decision_by_id, decided_at)
         return len(exceptions), result.duplicate
+
+    def _paper_line_refused(self, post: SourcePost, why: str) -> None:
+        """THE PROVENANCE LOCK (paper mode; the owner's decision of 2 December 2026, DECIDED 82):
+        a replay line whose provenance is not ``LIVE_API_USER_CONTEXT`` is consumed and refused
+        before anything acts on it. It is never interpreted, never observed into the publisher's
+        book (the lines that follow are read against the book as the live lines made it), never
+        mapped, gated, decided or executed, and no quote is read for it. Journaled
+        (``PAPER_REPLAY_LINE_NOT_LIVE``) and alerted once, by identifiers and its provenance only
+        (never its text)."""
+        now = self.clock()
+        provenance = getattr(post.provenance, "value", str(post.provenance))
+        self.store.event(now, P.LINE_NOT_LIVE, reason=why, source_id=post.source_id,
+                         post_id=post.post_id, revision=post.revision, provenance=provenance,
+                         published_at=post.published_at.isoformat(),
+                         received_at=post.received_at.isoformat(),
+                         rule="paper mode acts only on a line written live "
+                              "(provenance LIVE_API_USER_CONTEXT); nothing of this one was acted on")
+        self.alerter.event(
+            f"EVENT:PAPER:LINE_NOT_LIVE:{post.source_id}:{post.revision}",
+            N.PAPER_REPLAY_LINE_NOT_LIVE, "Replay line refused: not written live",
+            f"replay line {post.source_id} (post {post.post_id}, revision {post.revision}) has "
+            f"provenance {provenance}, not LIVE_API_USER_CONTEXT: refused before anything acted "
+            "on it (not interpreted, decided or sent; not in the publisher's book). Paper mode "
+            "acts only on a line written live, published_at the moment it is written "
+            "(docs/RUNTIME.md, paper mode)", now)
 
     def _journal_shadow_fills(self) -> None:
         """Records buffered before a journal was attached, and the stream-cap alert."""

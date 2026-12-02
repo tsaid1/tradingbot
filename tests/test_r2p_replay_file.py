@@ -122,10 +122,13 @@ def test_why_every_line_is_written_live_with_the_moment_it_is_written(tmp_path, 
     any session item 4 (b)): the owner writes each line at the moment of the instruction, with
     that moment as ``published_at`` and the provenance ``LIVE_API_USER_CONTEXT``, the one the
     runtime decides at the moment it reads it, so the signal-age rule counts from
-    ``published_at``. With any other provenance a line is replayed as history: decided as of its
-    own publication, every quote read stamped no later than that. The signal-age rule then never
-    refuses it; a close written 120 s before it is read is refused only incidentally (its quote
-    judged stale), with a record that says nothing about the instruction's age."""
+    ``published_at``. With any other provenance a line would be replayed as history (decided as
+    of its own publication, every quote read stamped no later than that, outside the signal-age
+    rule): since the provenance lock (correction round 3, DECIDED 82) paper mode refuses it
+    before anything acts on it (``PAPER_REPLAY_LINE_NOT_LIVE``, journaled and alerted; nothing
+    decided). Before the lock, this close was refused only incidentally (its quote judged
+    stale), with a record that said nothing about the instruction's age
+    (``tests/test_r2p_provenance.py`` has the lock's own tests)."""
     from datetime import timedelta
 
     from r2p_harness import CLOSE_TEXT
@@ -146,11 +149,13 @@ def test_why_every_line_is_written_live_with_the_moment_it_is_written(tmp_path, 
         run.cycle()
         run.cycles(2)
         close = run.decisions()[-1]
-        assert close["action"] == "CLOSE", close
         if provenance == "LIVE_API_USER_CONTEXT":  # the rule holds: retained, not acted on
+            assert close["action"] == "CLOSE", close
             assert close["status"] == "BLOCK" and "SOURCE_STALE_OR_FUTURE" in close["reasons"]
             assert len(run.frames()) == 3 and run.ledger() == [1]
-        else:  # decided as history: the signal-age rule is not what refuses it
-            assert "SOURCE_STALE_OR_FUTURE" not in close["reasons"], run.explain()
-            assert close["status"] == "REFUSED" and "BROKER_QUOTE_STALE" in close["reasons"]
+        else:  # not written live: refused by the provenance lock, nothing of it decided
+            assert close["action"] == "OPEN", run.explain()  # the opening's, still the last
+            (refused,) = [e["detail"] for e in run.service.store.events()
+                          if e["event"] == "PAPER_REPLAY_LINE_NOT_LIVE"]
+            assert (refused["source_id"], refused["provenance"]) == ("7399", provenance)
             assert len(run.frames()) == 3 and run.ledger() == [1]

@@ -42,7 +42,7 @@ mode"). Relative paths resolve against the config file.
 
 * `[paths]`: `state_dir` (runtime, execution, replay and SimBroker SQLite files, `heartbeat.json`,
   `notifications.log`), `halt_file`, `mapping_file`.
-* `[source]`: `kind = "replay"` (`file`, optional `compression`, `lag_seconds`,
+* `[source]`: `kind = "replay"` (`file`, optional `compression` (never in paper mode), `lag_seconds`,
   `expected_author_id` for G0 archive records) or `kind = "x_timeline"` (`author_id`, `token_file`,
   `client_file`; both private files, mode 0600 in a 0700 directory outside cloud storage).
 * `[service]` (all required): `cadence_seconds`, `max_backoff_seconds`, `failure_alert_after`,
@@ -504,8 +504,9 @@ the setup the owner approved for the index, with one share; an explicit entry pr
 **The locks.** The `[paper]` table is accepted only with `mode = "paper"`, and paper mode requires
 it. The private order config can only name the experiment, and paper mode accepts only
 `paper-runtime-1` (checked before the broker SDK is imported, by the binding and by the service).
-Paper mode refuses a what-if mapping, a candidate lexicon, any source but a local replay file, and
-any broker but this binding; every other mode refuses this binding, any order-capable paper
+Paper mode refuses a what-if mapping, a candidate lexicon, any source but a local replay file (and
+in it any line not written live: the provenance lock, below), and any broker but this binding;
+every other mode refuses this binding, any order-capable paper
 binding and any broker that declares PAPER or LIVE. There is no second way to the wire, and the
 order session treats the three kinds of request differently:
 
@@ -540,7 +541,10 @@ file = "<private folder>/session-posts.jsonl"                  # the owner's own
 expected_account = "<the paper account>"
 ```
 
-There is no `[mock]`, `[shadow]` or `[risk]` table. The missing `[risk]` table is a deliberate
+There is no `[mock]`, `[shadow]` or `[risk]` table, and the replay source takes no `compression`
+(refused at start, `PAPER_SOURCE_COMPRESSION_REFUSED`): a compressed replay rebases every line
+onto the service clock from the first one read, so a line written while the service was not
+reading would look just written and pass the signal-age rule. The missing `[risk]` table is a deliberate
 exception to the fail-closed rule (F4), the owner's to accept: the risk gates measure an anchored
 stop from the stated level while the paper mapping measures it from the live index, so until the
 two agree the gates run their fixed cash baseline (the `RISK_GATES` journal line: a long cash ETF
@@ -553,6 +557,15 @@ directory and the replay file outside the checkout: a file inside it makes the b
 user's own regular file, no symlink, not readable by others (0600). It is refused at start before
 any session opens, and at every poll a file that is not private is not read (the source fails and
 backs off; nothing is decided).
+
+**The provenance lock** (the owner's decision of 2 December 2026). Paper mode acts only on a line
+written live: a line whose `provenance` is not `LIVE_API_USER_CONTEXT` is refused before anything
+acts on it (`PAPER_REPLAY_LINE_NOT_LIVE`, journaled and alerted at once, by its identifiers and
+its provenance, never its text). It is consumed and never read again. It is not interpreted,
+mapped, gated, decided or sent, no quote is read for it, and it never enters the publisher's book:
+the lines that follow are read against the book exactly as the live lines made it. Without the
+lock such a line would be decided as history (as of its own publication, every quote read stamped
+no later than that), outside the signal-age rule. Mock and shadow modes have no such lock.
 
 **The build record.** Before any order session is built, `runtime.paper.build_broker` runs the
 adapter's check (`scripts/ibkr_paper_build_record.py`, `check_record`) on this checkout's record in
@@ -624,6 +637,22 @@ binding at its next call or between cycles; the deadline is kept for a restart
 (`paper_entry_deadlines.json`). Without that rule the core cancels a working entry at its first
 cycle after the publication plus its validity; that rule stays as the backstop.
 
+**The close fix** (the owner's decision of 2 December 2026). Every read of a decision is stamped
+no later than the decision's reference time, and the core judges an exit's quote against the
+clock after its read; with the session's production stream timings a quote fresh at its
+observation looked older by the decision's elapsed time (the gateway's read, the index window,
+the core's read: about four seconds), so every publisher close was refused before anything was
+cancelled. Now, for an action that is not an opening (a close, a reduction, a stop change), after
+the gateway's decision and immediately before the core executes it, the binding's reference time
+is refreshed, and refreshed again at every read of that execution: each read is stamped at the
+moment it is made (`IndexExitPaperBroker.refreshed_reference_time`, entered by the runtime's
+`_PaperCoordinator`); afterwards the decision's reference time is set back. At every read, not
+once: the close's re-price after its cancels comes seconds after the action starts, and a
+reference time fixed at its start would judge that read stale after both exits had already been
+cancelled (measured on the fake: the share then left without either exit). An opening keeps the
+decision's reference time, its clamp and its send deadline exactly. No limit is changed: a quote
+older than the limit at its own observation is still refused, and both exits then stay.
+
 **One opening per journal** (the lead's decision, the owner's to reverse). Once the experiment's
 submission journal holds an opening, a second opening is refused (`ONE_OPENING_PER_JOURNAL`),
 whatever the count, by the binding and again at each frame. The cap alone would let a second
@@ -649,7 +678,9 @@ sibling exit, above). The exception resolves when the order is gone.
 exit's group is not the two exits, the binding writes the marker `PAPER_HALT` in the runtime's
 state directory, with the text of what happened. From then on no cycle acts: no post is read,
 nothing is decided; the binding refuses every placement, amendment and cancel the core could ask
-for; the order session refuses every frame. The alert `PAPER_HALT` names the order and says to
+for; the order session refuses every placement and amendment frame (`pre_send_check`). The one
+frame that still leaves is the narrow retry's cancel of the order the HALT named (below), on the
+order session's own cancel path. The alert `PAPER_HALT` names the order and says to
 cancel it in TWS at once; it is notified at once and again on the re-alert schedule. A restart
 stays halted. Only the owner clears it, the service stopped, by removing the marker after the
 account has been put right by hand (the runbook).
@@ -662,8 +693,10 @@ every `HALT_RETRY_SECONDS` (five seconds: time for the broker to answer each can
 a minute at most), verifying each attempt by a read. Each attempt reads first and sends the cancel
 only while the broker's own executions confirm the sale of the pair's other exit, the broker holds
 no share (otherwise the order may be a held share's protection and the ledger disagrees: nothing
-is cancelled) and the order is listed working under the reference named; then it reads again. A
-read that fails concludes nothing. Every attempt and its reads are journaled (`PAPER_HALT_RETRY`).
+is cancelled), the order is listed working under the reference named, and the order named and
+the sold exit are the two recorded exits of one group in the record of what was sent (a retry
+record edited by hand to name another order cancels nothing); then it reads again. A read that
+fails concludes nothing. Every attempt and its reads are journaled (`PAPER_HALT_RETRY`).
 The retry stops for good when a read shows the order Cancelled (alert
 `PAPER_HALT_SIBLING_CANCELLED`) or Filled (alert `PAPER_HALT_SIBLING_FILLED`: the account may be
 short; buying back stays with the owner); the HALT itself stays. A restart keeps the HALT and its
@@ -725,8 +758,16 @@ not run:
   and its last frame. On the fake the order is: the gateway's execution quote, the index (its
   window), the core's last execution-quote read, then the order session's own reads, its quote
   for the exits' value, and the frames. With the session's production stream timings (each quote
-  read waits out a settle of one second) the last frame left about 0.9 s before the deadline; with
-  the tests' shorter timings, about 2.9 s;
+  read waits out a settle of one second) the last frame left about 0.9 s before the deadline, the
+  clock unpinned and the index printing about every second, as it does in a market
+  (`tests/test_r2p_production_timings.py` writes the measured slack to its output); with the
+  tests' shorter timings, about 2.9 s. How often the index prints during its read matters: its
+  own time is a whole second, and on the fake an index that prints only when its read subscribes
+  kept that time up to a second older, which brought the deadline before the last frame at the
+  worst phase of the second (the opening refused before anything was sent);
+- a publisher close with the session's own timings: on the fake each of the close's quote reads
+  is aged by its own read and its sides' ages at observation, about 2.1 s, against the policy's
+  `max_quote_age_seconds` (the room is that limit less this age);
 - the account flat at the end, with no working order of any experiment.
 
 **The day before, after the close.** On the session's clean, pinned checkout: run and record the
@@ -761,8 +802,8 @@ In it the owner also states that he accepts:
 - The replay file is empty or holds only this session's posts, private (mode 0600), the owner's
   own.
 - The alert channel is watched for the whole session: `PAPER_HALT`,
-  `PAPER_WORKING_ORDER_WHILE_FLAT`, `PAPER_SENT_RECORD_NOT_WRITTEN`, `UNPROTECTED_POSITION`, the
-  broker alerts and the watchdog's `HEARTBEAT_STALE`.
+  `PAPER_WORKING_ORDER_WHILE_FLAT`, `PAPER_SENT_RECORD_NOT_WRITTEN`, `PAPER_REPLAY_LINE_NOT_LIVE`,
+  `UNPROTECTED_POSITION`, the broker alerts and the watchdog's `HEARTBEAT_STALE`.
 - Start the service (`scripts/run_service.py --config <paper runtime config>`). Its start message
   prints the session inputs; the approval names exactly those digests. Any `BUILD REFUSED` or
   replay-file refusal: do not start.
@@ -777,10 +818,9 @@ Its `published_at` (and `received_at`) is the moment he writes it, in UTC, and t
 retained and not acted on. Its `provenance` is `LIVE_API_USER_CONTEXT`, with `verified_author` and
 `text_complete` true. That label is the format the runtime decides at the moment it reads a line
 (`RuntimeService._handle`); it is not a claim about where the text came from. A line with any
-other provenance is replayed as history: decided as of its own publication time, every quote read
-stamped no later than that, so the signal-age rule never refuses it, and a late line is stopped
-only incidentally (its quotes judged stale, the opening's send deadline) under a record that says
-nothing about its age. A line published before the runtime's first start is never acted on.
+other provenance is refused by the provenance lock (above) before anything acts on it, and alerted
+(`PAPER_REPLAY_LINE_NOT_LIVE`); if its instruction still stands, write it again as a live line at
+the moment it is given. A line published before the runtime's first start is never acted on.
 Append one line at a time at the end of the file; it stays private (mode 0600).
 
 **Liveness, for the whole session.** There is no background thread: the exits are watched (a sold
@@ -844,8 +884,9 @@ process dies or hangs, nothing watches the exits and the service cannot say so. 
 
 **The three unchanged behaviours, by hand in TWS (exits first).**
 
-- An unfilled close (the share reported unprotected, both exits already gone): place a stop or
-  sell the share in TWS.
+- An unfilled close (the share reported unprotected, both exits already gone), or a close refused
+  after its cancels (`EXIT_WITHOUT_QUOTE` with `AFTER_NETTING`: no usable quote for its re-price,
+  both exits already gone): place a stop or sell the share in TWS.
 - A stop change after a restart (refused; the earlier level stands): accept the earlier level, or
   cancel both exits and close in TWS.
 - A late publisher close (blocked; the idea recorded closed): cancel both exits in TWS, confirm
@@ -857,7 +898,10 @@ Cancelled, or `PAPER_HALT_SIBLING_FILLED`: then the account may be short); check
 negative one is a short: buy it back) and that no order of the experiment works. Then stop the
 service, keep the state directories for the record, and only then remove `PAPER_HALT` (and
 `PAPER_HALT.retry.json` beside it) from the runtime's state directory. With one opening per journal
-the session is over; another needs a new approval.
+the session is over; another needs a new approval. During a HALT a `HEARTBEAT_STALE` may mean
+only that a retry attempt is waiting on a broker that does not answer: its reads and its cancel
+each wait up to the order session's request timeout (ten seconds), so one attempt can hold the
+service for minutes and starve the heartbeat. The instruction is the same: act in TWS.
 
 **An identity lockout** (the alert `BROKER_IDENTITY_MISMATCH`). It cannot be cleared on this path:
 there is no operator tool in paper mode. It ends the session. The binding keeps securing the exits

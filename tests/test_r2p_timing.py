@@ -332,3 +332,110 @@ def test_the_deadline_record_is_the_order_and_its_time_only(tmp_path):
         assert list(raw) == [str(entry)]
         assert set(raw[str(entry)]) == {"order_ref", "deadline", "why"}
         assert datetime.fromisoformat(raw[str(entry)]["deadline"]).tzinfo == UTC
+
+
+# ================================================================== the close fix (correction round 3)
+
+
+def test_only_an_action_that_is_not_an_opening_refreshes_the_reference_time():
+    """THE CLOSE FIX (the owner's decision of 2 December 2026, DECIDED 82): a close, a reduction
+    and a stop change refresh the binding's reference time before the core executes them; an
+    opening and an addition keep the decision's (their clamp and their send deadline)."""
+    from tradingbot.models import Action
+    from tradingbot.runtime.service import _NOT_OPENINGS
+    assert _NOT_OPENINGS == {Action.CLOSE, Action.REDUCE, Action.MODIFY}
+    assert Action.OPEN not in _NOT_OPENINGS and Action.ADD not in _NOT_OPENINGS
+
+
+def test_paper_mode_runs_the_core_itself_with_only_execute_wrapped(tmp_path):
+    """``_PaperCoordinator`` adds one method to the execution core (``execute``) and nothing
+    else; every other mode runs the core itself."""
+    from test_r2p_locks import OWNER_MAPPING, _raw
+
+    from tradingbot.execution.coordinator import ExecutionCoordinator
+    from tradingbot.runtime.app import build_service
+    from tradingbot.runtime.config import parse_config
+    from tradingbot.runtime.service import _PaperCoordinator
+    assert _PaperCoordinator.__bases__ == (ExecutionCoordinator,)
+    assert [k for k, v in vars(_PaperCoordinator).items() if callable(v)] == ["execute"]
+    mock = build_service(parse_config(_raw(tmp_path, mapping=OWNER_MAPPING), base=tmp_path))
+    try:
+        assert type(mock.coordinator) is ExecutionCoordinator
+    finally:
+        mock.close()
+    with PaperRun(tmp_path / "paper") as run:
+        assert type(run.service.coordinator) is _PaperCoordinator
+
+
+def spy_reads(run: PaperRun) -> int:
+    return sum(1 for n, r in run.tws.requests
+               if n == "REQ_MKT_DATA" and r.contract.symbol == "SPY")
+
+
+def test_the_refreshed_reference_time_is_set_back_exactly(tmp_path):
+    """Inside ``refreshed_reference_time`` every read is stamped at its own time (no reference
+    time) and the index is read afresh; on leaving, the decision's reference time, its
+    execution-quote observation and its index read are back exactly, so the opening's send
+    deadline is what it was and the decision's index read is reused again."""
+    with PaperRun(tmp_path) as run:
+        b = run.broker
+        spy = b._contract_for(run.session.contract.con_id, "SPY", "STK", "USD")
+        index = b.index_contract
+        decided = run.clock()
+        b.set_reference_time(decided)
+        b.set_decision(decided - timedelta(seconds=1))
+        b.quote(spy)
+        b.reference_quote(index)
+        before = (b._reference, b._spy_seen, b._index_read, b._published_at, b.entry_deadline())
+        assert before[-1][0] is not None
+        _clock.set_now(decided + timedelta(seconds=3))
+        reads = spy_reads(run)
+        with b.refreshed_reference_time():
+            q = b.quote(spy)
+            assert b._reference is None and q.received_at > decided  # its own time
+            b.reference_quote(index)
+            assert "reused" not in b.reference_reports[-1]  # read afresh
+        assert spy_reads(run) == reads + 1
+        assert (b._reference, b._spy_seen, b._index_read, b._published_at,
+                b.entry_deadline()) == before
+        b.reference_quote(index)
+        assert b.reference_reports[-1]["reused"] is True  # the decision's read again
+
+
+@pytest.mark.parametrize(("ask", "status"), [(690.00, "REFUSED"), (680.00, "EXECUTED")])
+def test_the_core_checks_the_gateways_limit_against_its_own_fresh_quote(tmp_path, ask, status):
+    """The review of e797369, (d), confirmed: the opening's limit is the gateway's (the ask of
+    the gateway's read, ``plan.entry_limit``), and the core's last check before the frames
+    (``ExecutionCoordinator._entry_checks``) validates that limit against its OWN fresh quote: it
+    reads the quote again, holds it to the anchored per-side rule, and refuses the opening when
+    its ask lies outside the policy's collar around the limit (``BROKER_QUOTE_OUTSIDE_COLLAR``;
+    for an anchored plan the collar's centre, ``execution_reference``, IS the entry limit). Here
+    the market moves between the gateway's read and the core's: beyond the collar (one per cent
+    here) nothing is sent; within it the gateway's limit is sent as it is."""
+    import json
+    from decimal import Decimal
+    with PaperRun(tmp_path) as run:
+        run.cycle()
+        run.advance(1)
+        run.post(ENTRY_TEXT)
+        quote, reads = run.broker.quote, []
+
+        def then_move(contract):
+            out = quote(contract)
+            reads.append(out)
+            if len(reads) == 1:  # the gateway's read: then the market moves
+                run.tws.bid, run.tws.ask = round(ask - 0.02, 2), ask
+            return out
+
+        run.broker.quote = then_move
+        run.cycle()
+        (d,) = run.decisions()
+        plan = next(i for i in run.service.coordinator.store.intents() if i.plan)
+        assert json.loads(plan.plan)["entry_limit"] == "680.12" == str(reads[0].ask)
+        assert reads[1].ask == Decimal(str(ask))  # the core's own fresh read
+        assert d["status"] == status, run.explain()
+        if status == "REFUSED":
+            assert d["reasons"][-1] == "BROKER_QUOTE_OUTSIDE_COLLAR"
+            assert run.frames() == [] and run.submissions() == 0
+        else:
+            assert run.frames()[0]["limit"] == 680.12  # the gateway's limit, as it is
