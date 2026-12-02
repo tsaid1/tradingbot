@@ -35,6 +35,7 @@ from pathlib import Path
 from tradingbot.execution.broker import BrokerEnvironment, TimeInForce, broker_environment
 from tradingbot.runtime.mapping import PAPER_MODE, MappingPolicy
 from tradingbot.runtime.sources import PrivateFileError, ReplayFileSource, read_private_file
+from tradingbot.source_events import Provenance
 
 EXPERIMENT_NAME = "paper-runtime-1"
 REPO = Path(__file__).resolve().parents[3]
@@ -166,6 +167,23 @@ def replay_file_sha256(path: str | Path) -> str:
                                 f"{type(exc).__name__}") from None
 
 
+# THE PROVENANCE LOCK (the owner's decision of 2 December 2026, DECIDED 82; the review of e797369,
+# section 5): every line of the replay file is the owner's instruction, written live. A line with
+# any other provenance than LIVE_API_USER_CONTEXT would be decided as history (as of its own
+# publication, every quote read stamped no later than that), outside the signal-age rule: paper
+# mode refuses it, before anything acts on it, with this reason, journaled and alerted.
+LINE_NOT_LIVE = "PAPER_REPLAY_LINE_NOT_LIVE"
+
+
+def line_problem(post) -> str | None:
+    """Why paper mode refuses this replay line before acting on it (``LINE_NOT_LIVE`` and the
+    line's provenance), or None: only a line whose provenance is ``LIVE_API_USER_CONTEXT`` is
+    acted on (``RuntimeService._handle``)."""
+    if post.provenance == Provenance.LIVE_API_USER_CONTEXT:
+        return None
+    return f"{LINE_NOT_LIVE}: provenance {getattr(post.provenance, 'value', post.provenance)}"
+
+
 def session_inputs(config, *, lexicon_sha256: str | None, replay_sha256: str) -> dict:
     """What the session's approval names (the review's section 1): the SHA-256 of the runtime
     config as it was read and parsed (None: not read from a file), of the lexicon as parsed (None:
@@ -272,7 +290,8 @@ def build_broker(order_config: Path, *, state_dir: Path, session_factory=None):
 
 
 __all__ = ["BUILD_RECORD_SCRIPT", "EXECUTION_OVERRIDES", "EXIT_VALIDITY_SECONDS", "EXPERIMENT_NAME",
-           "MAPPING_FILE", "MAPPING_SHA256", "PAPER_HALT_FILE", "PAPER_MODE",
+           "LINE_NOT_LIVE", "MAPPING_FILE", "MAPPING_SHA256", "PAPER_HALT_FILE", "PAPER_MODE",
            "WORKING_WHILE_FLAT", "PaperStartRefused", "anchor_limits", "build_broker",
-           "build_problem", "build_record_path", "load_mapping", "order_capable_problem",
-           "replay_file_sha256", "service_problem", "session_inputs", "working_while_flat"]
+           "build_problem", "build_record_path", "line_problem", "load_mapping",
+           "order_capable_problem", "replay_file_sha256", "service_problem", "session_inputs",
+           "working_while_flat"]

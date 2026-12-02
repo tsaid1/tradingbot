@@ -264,6 +264,38 @@ def test_never_an_order_the_halt_did_not_name(tmp_path):
         assert len(cancels(run)) == sent
 
 
+def test_a_hand_edited_record_naming_an_order_outside_the_pair_cancels_nothing(tmp_path):
+    """The review of e797369, (d): the retry's record names its order by id and reference and
+    belongs to the standing marker by the marker's digest; a hand edit of the id and reference
+    alone keeps that digest. At every attempt the named order and the sold exit must be the two
+    recorded exits of ONE group (the binding's record of what it sent): another own SELL order,
+    listed working under the reference written, is never cancelled."""
+    from tradingbot.ibkr_orders.caps import PAPER_RUNTIME_1
+    with PaperRun(tmp_path) as run:
+        _, target = halted(run, refusals=1000)
+        own = run.tws.orders[target]
+        fo = FakeOrder(order_id=90003, client_id=own.client_id, perm_id=990003,
+                       contract=own.contract,
+                       order=OrderProto(action="SELL", totalQuantity="1", orderType="LMT",
+                                        lmtPrice=700.0, tif="DAY",
+                                        orderRef=PAPER_RUNTIME_1.ref_prefix + "TB-OTHER.SELL"),
+                       transmit_present=True, held=False, status="Submitted")
+        run.tws.orders[fo.order_id] = fo
+        path = marker(run).with_name(RB.HALT_RETRY_FILE)
+        record = json.loads(path.read_text())
+        record.update(order_id=fo.order_id, order_ref="TB-OTHER.SELL")  # the digest kept
+        path.write_text(json.dumps(record))
+        run.restart()
+        assert run.broker.halt_retry()["order_id"] == fo.order_id  # the edit is taken as named
+        run.service._paper_wait(1.2, time.sleep)
+        run.cycle()
+        tried = [a for a in attempts(run) if a["order_id"] == fo.order_id]
+        assert tried and all(a["read_before"]["listed_ref"] == "TB-OTHER.SELL" for a in tried)
+        assert all(a["read_before"]["one_group"] is False for a in tried)
+        assert all("not the two recorded exits of one group" in a["not_sent"] for a in tried)
+        assert fo.order_id not in cancels(run) and fo.status == "Submitted"
+
+
 def test_the_cap_and_the_guard_untouched_a_cancel_passes_its_own_permit(tmp_path):
     """At 6 of 6: the retry's cancel is not counted and not guarded; it leaves with its own
     permit (it reaches the broker); every frame stays refused while halted."""

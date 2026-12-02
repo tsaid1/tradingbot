@@ -16,8 +16,9 @@ file. Credentials are never stored here, only the *paths* of the private files t
 A third mode, ``mode = "paper"`` (runtime-to-paper, DECIDED 72; NOT authorized to run, the owner
 approves each session), runs the same service on ONE named paper experiment's order-capable
 binding (``paper-runtime-1``, ``tradingbot.runtime.paper``): ``[paper] order_config`` names the
-private order config (which can only name the experiment), the source is a local replay file, and
-there is no invented market and no simulated account.
+private order config (which can only name the experiment), the source is a local replay file
+read without compression (``PAPER_COMPRESSION_REFUSED``), and there is no invented market and no
+simulated account.
 """
 
 from __future__ import annotations
@@ -35,6 +36,11 @@ from tradingbot.risk.policy import RiskConfigError, RiskPolicy
 
 DEFAULT_CONFIG_PATH = Path("~/.config/tradingbot/runtime.toml")
 ACCEPTED_MODES = ("mock", "shadow", "paper")
+# Paper mode reads every replay line at its own time: a compressed replay would rebase every line
+# onto the service clock from the first one read, so a line written while the service was not
+# reading would look just written and pass the signal-age rule (the lead's addition to correction
+# round 3, finding F1; the owner's to accept). Refused with this code before anything is built.
+PAPER_COMPRESSION_REFUSED = "PAPER_SOURCE_COMPRESSION_REFUSED"
 
 
 class ConfigError(ValueError):
@@ -397,6 +403,11 @@ def _check_paper_tables(raw: dict) -> None:
     if not (isinstance(source, dict) and source.get("kind") == "replay"):
         raise ConfigError("mode = \"paper\" reads its instructions from a local replay file only "
                           "(source.kind = \"replay\")")
+    if "compression" in source:
+        raise ConfigError(f"{PAPER_COMPRESSION_REFUSED}: mode = \"paper\" reads every replay "
+                          "line at its own time: remove source.compression (it would rebase every "
+                          "line onto the service clock, so a line written while the service was "
+                          "not reading would look just written and pass the signal-age rule)")
 
 
 def load_config(path: str | Path | None = None) -> RuntimeConfig:

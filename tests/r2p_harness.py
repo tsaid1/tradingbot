@@ -26,6 +26,13 @@ measured during the reads stay as real as before; the deadline checks after them
 on the machine's load. No product limit is touched. ``PaperRun(pin_decisions=False)`` runs a
 decision unpinned, and ``tests/test_r2p_end_to_end.py`` keeps the rejection with an explicit
 stall.
+
+THE PRODUCT'S TIMINGS (correction round 3; the review of e797369, section 7: the pin hides any
+check that measures wall time inside a deciding cycle). ``PaperRun(product_timings=True)`` builds
+the order session with every timing the product's own (``PRODUCT_TIMINGS``: the session's
+defaults, as ``runtime.paper.build_broker`` builds it) and keeps the binding's own index window;
+with ``pin_decisions=False`` the clock flows through every decision
+(``tests/test_r2p_production_timings.py``).
 """
 from __future__ import annotations
 
@@ -76,6 +83,11 @@ CYCLE = 5.0  # seconds between cycles, as the mock values' cadence
 # The order session's own default request timeout (the product's, never widened here)
 PRODUCT_REQUEST_TIMEOUT = inspect.signature(PaperOrderSession.__init__).parameters[
     "request_timeout"].default
+# EVERY timing of the order session as the product builds it (``runtime.paper.build_broker``
+# passes none: ``PaperOrderSession``'s own defaults): its stream window and settle, its
+# acknowledgement, cancel, request, quote, connect, reconcile and shutdown waits
+PRODUCT_TIMINGS = {name: p.default for name, p in inspect.signature(
+    PaperOrderSession.__init__).parameters.items() if p.default is not inspect.Parameter.empty}
 
 
 def _no_network(*args, **kwargs):
@@ -86,9 +98,13 @@ class PaperRun:
     """One run: its own folder, fake TWS, order journal, state directory and service."""
 
     def __init__(self, root: str | Path, *, start: datetime = START, autofill: bool = True,
-                 tws: FakeSpxTws | None = None, pin_decisions: bool = True) -> None:
+                 tws: FakeSpxTws | None = None, pin_decisions: bool = True,
+                 product_timings: bool = False) -> None:
         self.root = Path(root)
         self.pin_decisions = pin_decisions
+        # correction round 3: every order-session timing the product's own (PRODUCT_TIMINGS) and
+        # the binding's index window the product's own (RB.INDEX_STREAM_SECONDS), not the tests'
+        self.product_timings = product_timings
         self._posted = False  # a post appended since the last cycle: that cycle decides it
         self.root.mkdir(parents=True, exist_ok=True)
         self._undo: list[tuple[object, str, object]] = []
@@ -109,7 +125,8 @@ class PaperRun:
             self.tws.autofill = autofill
             self._set(ibapi.client, "Connection", self.tws.connection_factory)
             # the index read's window as the session's own (FAST); the fake prints at once
-            self._set(RB, "INDEX_STREAM_SECONDS", FAST["stream_seconds"])
+            if not product_timings:
+                self._set(RB, "INDEX_STREAM_SECONDS", FAST["stream_seconds"])
             self.build_checks: list[str] = []  # the build record's check: recorded, passed
             self._set(P, "build_problem", lambda cfg: self.build_checks.append(
                 cfg.experiment.name))
@@ -155,7 +172,8 @@ class PaperRun:
         # the session's reads wait the PRODUCT's own request timeout (PaperOrderSession's default),
         # not the tests' shorter one: a read answered late on a loaded machine refused an opening
         # before any frame (section E); every other test timing stays short (FAST)
-        s = OfflineTestSession(cfg, request_timeout=PRODUCT_REQUEST_TIMEOUT)
+        s = OfflineTestSession(cfg, **(PRODUCT_TIMINGS if self.product_timings
+                                       else {"request_timeout": PRODUCT_REQUEST_TIMEOUT}))
         s.test_clock = self.clock
         self.sessions.append(s)
         return s

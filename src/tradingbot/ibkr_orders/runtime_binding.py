@@ -39,6 +39,10 @@ no environment declared). ``IndexExitPaperBroker`` refuses any session whose cap
 * strict quotes and the touch exit: the bounded exit mode of the paper experiments. SPY's bid and
   ask are each dated by their PRICE (``price_dated``): the read-only adapter moves a side's time on
   a size change too, and a size-only update must not refresh a price's time;
+* THE CLOSE FIX (the owner's decision of 2 December 2026, DECIDED 82): while the core executes an
+  action that is not an opening (a close, a reduction, a stop change), the reference time is
+  refreshed at every read (``refreshed_reference_time``), so an exit's quote is aged by its own
+  read, not by the decision's elapsed time; an opening keeps the decision's reference time;
 * THE SIBLING EXIT (correction round 1, the review's section 4; as ``paper_test_3._secure_sibling``
   does it): every call of this binding, and the runtime between its cycles (``watch``), first looks
   at the index exits. Once either exit of a pair has reported any fill, its sibling must be
@@ -46,9 +50,10 @@ no environment declared). ``IndexExitPaperBroker`` refuses any session whose cap
   binding cancels it; either way a read must then show it gone from the open orders and Cancelled
   in the completed orders. When that cannot be confirmed, or both exits sold, the binding HALTS
   (``PaperHalt``; the marker ``halt_file`` in the runtime's state directory, which only the owner
-  removes): from then on it sends nothing (every placement, amendment and cancel is refused, and
-  so is every frame at the session, ``pre_send_check``), and the text names the order and says to
-  cancel it in TWS at once;
+  removes): from then on it sends nothing but the narrow retry's cancel below (every placement,
+  amendment and cancel the core asks for is refused, and so is every placement and amendment
+  frame at the session, ``pre_send_check``; a cancel takes the session's own cancel path), and
+  the text names the order and says to cancel it in TWS at once;
 * THE NARROW RETRY WHILE HALTED (the owner's decision of 2 December 2026, DECIDED 78, point 3):
   when the HALT was written because a sold exit's sibling could not be confirmed cancelled, the
   binding names that one order (id and reference, ``HALT_RETRY_FILE`` beside the marker, written
@@ -58,6 +63,7 @@ no environment declared). ``IndexExitPaperBroker`` refuses any session whose cap
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -764,8 +770,18 @@ class IndexExitPaperBroker(IbkrPaperBroker):
             except OSError as exc:
                 rec["record_error"] = f"{type(exc).__name__}: the attempt is journaled only"
 
+    def _one_group(self, order_id: int, filled_id: int) -> bool:
+        """The named order and the sold exit are exactly the two recorded members of ONE group of
+        the exits this binding sent (its record of what was sent; the review of e797369, (d)): a
+        retry record edited by hand to name any other order, its marker digest kept, is never
+        acted on."""
+        group = getattr(self._sent(order_id), "oca_group", "")
+        return (bool(group) and order_id != filled_id
+                and sorted(self._pairs().get(group, ())) == sorted((order_id, filled_id)))
+
     def _named_state(self, r: dict) -> dict:
-        """READS ONLY: what the broker shows of the named order and of the pair's sale."""
+        """READS ONLY: what the broker shows of the named order and of the pair's sale, and
+        whether the two are the recorded pair (``_one_group``)."""
         try:
             listed = [s for s in self._s.open_orders() if s.own and s.order_id == r["order_id"]]
             done = [s for s in self._s.completed_orders()
@@ -789,6 +805,7 @@ class IndexExitPaperBroker(IbkrPaperBroker):
                 "completed_status": None if last is None else last.status.value,
                 "completed_ref": None if last is None else _bare(last.order_ref),
                 "named_ref": r["order_ref"],
+                "one_group": self._one_group(r["order_id"], r["filled_id"]),
                 "named_order_sold": str(sold(r["order_id"], r["order_ref"])),
                 "pair_sale_confirmed": sold(r["filled_id"], r["filled_ref"]) > 0,
                 "position": str(sum((p.quantity for p in rows if p.con_id == pinned),
@@ -860,6 +877,30 @@ class IndexExitPaperBroker(IbkrPaperBroker):
         """The runtime, at each post's decision (after ``set_reference_time``): when the post was
         published (the anchored entry's signal age counts from it)."""
         self._published_at = published_at
+
+    @contextlib.contextmanager
+    def refreshed_reference_time(self):
+        """THE CLOSE FIX (the owner's decision of 2 December 2026, DECIDED 82; the review of
+        e797369, section 4). The runtime enters this after the gateway's decision, immediately
+        before the execution core executes an action that is NOT an opening (a close, a
+        reduction, a stop change: ``runtime.service._PaperCoordinator``). Inside it the reference
+        time is refreshed at every read: each read is stamped at the moment it is made (the time
+        taken before the read, the strict quote's rule when no reference time is set), never at
+        the decision's earlier time. So the core's exit reads (judged against the clock after
+        each read: ``ExecutionCoordinator._usable_quote(contract, None)``) are aged by their own
+        read and their sides' ages at observation, not by the decision's elapsed time. Refreshed
+        at every read, not once: the close's re-price after its cancels comes seconds after the
+        action starts, and a reference fixed at the start would age it by those seconds again.
+        Nothing is widened: a quote older than the limit at its own observation is still refused.
+        On leaving, the decision's reference time, its execution-quote observation and its index
+        read are set back exactly: an opening decided after it (and the cycle's reconciliation)
+        keeps its clamp and its send deadline as before."""
+        saved = (self._reference, self._spy_seen, self._index_read)
+        self._reference = None
+        try:
+            yield
+        finally:
+            self._reference, self._spy_seen, self._index_read = saved
 
     def entry_deadline(self) -> tuple[datetime | None, str]:
         """The latest moment the opening decided now may leave (and may stay unfilled): the
@@ -1176,6 +1217,9 @@ def _why_not_cancel(state: dict) -> str | None:
     """Why the narrow retry sends no cancel on this read (None: it may)."""
     if "read_error" in state:
         return f"the read failed ({state['read_error']}): nothing is assumed"
+    if not state["one_group"]:
+        return ("the named order and the sold exit are not the two recorded exits of one group "
+                "(the record of what was sent): nothing is cancelled")
     if not state["pair_sale_confirmed"]:
         return "the broker's executions do not confirm the sale of the pair's other exit"
     if Decimal(state["position"]) > 0:
