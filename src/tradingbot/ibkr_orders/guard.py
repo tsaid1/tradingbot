@@ -73,6 +73,8 @@ class RefusalReason(str, Enum):
     OCA_INVALID = "OCA_INVALID"  # a one-cancels-all group that is not the two exits of one entry
     # an amendment of a conditional order that changes anything but the condition's level
     CONDITIONAL_MODIFICATION_INVALID = "CONDITIONAL_MODIFICATION_INVALID"
+    # --- the repeatable TLT session type: no BUY at or after the caps' latest New York time ---
+    BUY_AFTER_LATEST_TIME = "BUY_AFTER_LATEST_TIME"
 
 
 @dataclass(frozen=True)
@@ -214,6 +216,7 @@ def _on_tick(price: Decimal, tick: Decimal) -> bool:
         return False
 
 
+_NEW_YORK = ZoneInfo("America/New_York")
 _SEGMENT = re.compile(r"^(\d{8}):(.*)$")
 _RANGE = re.compile(r"^(?:(\d{8}):)?(\d{4})-(?:(\d{8}):)?(\d{4})$")
 
@@ -568,6 +571,15 @@ def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
     hours = _in_hours(ctx.now, facts)
     if hours is not None:
         return hours
+    # --- the repeatable TLT session type: no BUY at or after its latest New York time (an
+    # experiment's caps define none: nothing is checked) ---
+    latest = caps.latest_buy_new_york
+    if latest is not None and order.action == "BUY":
+        ny = ctx.now.astimezone(_NEW_YORK)
+        if (ny.hour, ny.minute) >= tuple(latest):
+            return _refuse(RefusalReason.BUY_AFTER_LATEST_TIME,
+                           f"{ny:%H:%M:%S} New York is at or after "
+                           f"{latest[0]:02d}:{latest[1]:02d}: no BUY")
     # --- a modification may change price or size only (a conditional order: its level only) ---
     if ctx.original is not None:
         o = ctx.original

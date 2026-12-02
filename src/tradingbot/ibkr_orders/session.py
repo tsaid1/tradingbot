@@ -27,6 +27,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from ibapi.client import EClient
 from ibapi.client_utils import (
@@ -72,7 +73,13 @@ from tradingbot.ibkr.session import (
     _denied,
     _Wrapper,
 )
-from tradingbot.ibkr_orders.caps import EXPERIMENTS, PRICE_CONDITION_TYPE, ExperimentCaps
+from tradingbot.ibkr_orders.caps import (
+    EXPERIMENTS,
+    PRICE_CONDITION_TYPE,
+    SESSION_DAY_ZONE,
+    ExperimentCaps,
+    daily_caps,
+)
 from tradingbot.ibkr_orders.conditions import ConditionEcho, condition_from_trigger
 from tradingbot.ibkr_orders.config import PaperOrderConfig
 from tradingbot.ibkr_orders.counter import CounterCorrupt, SubmissionCounter
@@ -547,20 +554,28 @@ class PaperOrderSession(IbkrSession):
                 or EXPERIMENTS.get(config.experiment.name) is not config.experiment):
             raise SessionStateError("PaperOrderSession needs a PaperOrderConfig loaded from the "
                                     "private file, naming an experiment defined in code")
+        caps = config.experiment
+        # A daily session TYPE (the repeatable TLT session): this session is TODAY's session, its
+        # day the New York date of this session's own clock; its caps, journal and reference
+        # prefix are that day's alone (caps.daily_caps). No parameter can name another day.
+        self.session_day = (self._now().astimezone(ZoneInfo(SESSION_DAY_ZONE)).date()
+                            if caps.daily else None)
+        if self.session_day is not None:
+            caps = daily_caps(caps, self.session_day)
         super().__init__(config.connection, connect_timeout=connect_timeout,
                          request_timeout=request_timeout, quote_timeout=quote_timeout,
                          stream_seconds=stream_seconds,
                          stream_settle_seconds=stream_settle_seconds,
                          shutdown_timeout=shutdown_timeout)  # preflight: always run_preflight
         self._order_cfg = config
-        self._caps = config.experiment
+        self._caps = caps
         self._ack_timeout = ack_timeout
         self._cancel_wait = cancel_wait
         self._reconcile_timeout = reconcile_timeout
         self._wrapper = _OrderWrapper(self)
         self._client = _OrderClient(self._wrapper)  # the read-only client is discarded unused
         self._next_req_id = REQ_ID_BASE
-        self._counter = SubmissionCounter(config.state_dir, config.experiment,
+        self._counter = SubmissionCounter(config.state_dir, caps,
                                           config.connection.masked_account())
         self.count_problem = ""  # why the submission count is unknown, if it is
         self._broker_count: int | None = None  # taken once, before the first submission
@@ -590,6 +605,16 @@ class PaperOrderSession(IbkrSession):
         self.market_values: list[dict] = []
         # paper-test-3: every open-order echo of this client's orders, in arrival order (evidence)
         self.condition_echoes: list[dict] = []
+        # the first config read's precaution and API-log settings, as TWS sent them (None =
+        # absent). Evidence only: the order-mode decision reads readOnlyApi, socketPort and
+        # allowLocalhostOnly, nothing else.
+        self.api_precautions: dict | None = None
+        self.api_settings_read: dict | None = None
+        # the repeatable TLT session's probe P9: every answer (error callback) to a cancel this
+        # session sent for an ENDED order or an UNUSED order id, with its receipt time
+        self._unused_ids: set[int] = set()
+        self._cancel_answer_ids: set[int] = set()
+        self.cancel_answers: list[dict] = []
         self.ignored = {"foreign_open_rows": 0, "status_other_client": 0,
                         "status_before_track": 0, "wire_records_dropped": 0,
                         "completed_same_id_other_order": 0}
@@ -711,6 +736,15 @@ class PaperOrderSession(IbkrSession):
         fields = {"readOnlyApi": get("readOnlyApi"), "socketPort": get("socketPort"),
                   "allowLocalhostOnly": get("allowLocalhostOnly")}
         self.read_only_settings = fields
+        # evidence only (no decision): the precaution box and the API log as TWS sent them
+        prec = (resp.api.precautions if resp.HasField("api") and resp.api.HasField("precautions")
+                else None)
+        self.api_precautions = {"bypassOrderPrecautions": (
+            prec.bypassOrderPrecautions
+            if prec is not None and prec.HasField("bypassOrderPrecautions") else None)}
+        self.api_settings_read = {name: get(name) for name in (
+            "createApiMessageLogFile", "loggingLevel", "maintainAndResubmitOrdersOnReconnect",
+            "downloadOpenOrdersOnConnection")}
         problems = []
         if fields["readOnlyApi"] is not False:
             problems.append(f"readOnlyApi={fields['readOnlyApi']} (order mode needs explicit "
@@ -1018,13 +1052,52 @@ class PaperOrderSession(IbkrSession):
             wanted.update(dict.fromkeys(self._execs))
             return [self._execs[i] for i in wanted if i in self._execs]
 
-    def completed_orders(self, *, timeout: float | None = None) -> list[OrderSnapshot]:
-        """``reqCompletedOrders(apiOnly=True)`` until ``completedOrdersEnd``."""
+    def completed_orders(self, *, timeout: float | None = None,
+                         api_only: bool = True) -> list[OrderSnapshot]:
+        """``reqCompletedOrders(apiOnly=True)`` until ``completedOrdersEnd``. ``api_only=False``
+        (the repeatable TLT session's probe P6 only, reads only): the same request asking for
+        orders placed by hand in TWS too (the SDK's ``apiOnly`` flag)."""
         rows = self._request(
             "completed", lambda rid: self._client.reqCompletedOrdersProtoBuf(
-                CompletedOrdersRequest(apiOnly=True)), None, timeout or self._request_timeout,
-            cancel_always=False, build=lambda p: list(p.rows))
+                CompletedOrdersRequest(apiOnly=api_only is not False)), None,
+            timeout or self._request_timeout, cancel_always=False, build=lambda p: list(p.rows))
         return rows
+
+    def unused_order_id(self) -> int:
+        """The repeatable TLT session's probe P9: ONE order id of this client allocated as for a
+        placement (``reqIds``, above every id this session or the journal has seen) and never
+        used: the control of a cancel of an order that never existed. Sends no order."""
+        with self._order_lock:
+            oid = self._allocate_ids(1)[0]
+            with self._cond:
+                self._unused_ids.add(oid)
+            return oid
+
+    def cancel_ended(self, order_id: int) -> None:
+        """The repeatable TLT session's probe P9: send ONE cancel for an order id of this client
+        that has ENDED (this session's own order in a final state, or an order of the journal
+        that this session tracks as no working order of its own: after a reconnect) or for an id
+        from ``unused_order_id``; every answer to it (the error callback for that id, as the SDK
+        delivers it) is recorded with its receipt time in ``cancel_answers``. A cancel is never a
+        submission: it passes no guard (it places nothing), writes no journal line and leaves
+        the count unchanged; like every cancel it needs a one-shot permit at the wire. Refused,
+        nothing sent, for an order of this client that is working or not known to have ended."""
+        with self._order_lock:
+            self._require_ready()
+            with self._cond:
+                t = self._tracks.get(order_id)
+                journal = {e["order_id"] for e in self._counter.entries}
+                ended = (t is not None and t.own and t.status in FINAL_STATUSES)
+                if not (ended or (t is None and (order_id in self._unused_ids
+                                                 or order_id in journal))):
+                    raise OrderNotWorking(f"order {order_id} is not an ended order or an unused "
+                                          "id of this client: no cancel is sent")
+                self._cancel_answer_ids.add(order_id)
+                req: CancelOrderRequest = createCancelOrderRequestProto(order_id, OrderCancel())
+                _issue_permit(self._client.conn, OUT.CANCEL_ORDER, req.SerializeToString())
+                self._event("SENT_CANCEL", order_id, ended=True)
+                self._client.cancelOrderProtoBuf(req)
+                self.order_frames_sent += 1
 
     # ------------------------------------------------------------------ internals: placing
     def _require_order_mode(self) -> None:
@@ -1821,6 +1894,12 @@ class PaperOrderSession(IbkrSession):
             self._cond.notify_all()
 
     def _on_error(self, req_id: int, code: int, message: str) -> None:
+        if req_id in self._cancel_answer_ids:  # P9 only (empty otherwise): recorded, then routed
+            with self._cond:
+                self.cancel_answers.append({
+                    "at": datetime.now(UTC).isoformat(timespec="microseconds"),
+                    "mono": time.monotonic(), "order_id": int(req_id), "code": int(code),
+                    "message": redact_accounts(str(message))})
         if code not in CONNECTION_CODES:
             with self._cond:
                 t = self._tracks.get(req_id)

@@ -2,12 +2,14 @@
 
 The caps are code constants on purpose: changing any of them is a code change that goes through
 review. The private config can only NAME an experiment (``orders = "paper-test-1"``,
-``"paper-test-2"`` or ``"paper-test-3"``); it cannot
+``"paper-test-2"`` or ``"paper-test-3"``, or the repeatable session type
+``"paper-tlt-session"``); it cannot
 define or widen one. An experiment name that is not a key of ``EXPERIMENTS`` refuses order mode.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import date, datetime
 from decimal import Decimal
 from types import MappingProxyType
 
@@ -61,6 +63,16 @@ class ExperimentCaps:
     # seconds old, read for that submission (else at a fallback, guard.market_sell_value).
     # 0: no market order.
     market_quote_max_age_seconds: int = 0
+    # --- added for the repeatable TLT session type (``PAPER_TLT_SESSION``). At their defaults
+    # (every experiment above) they change nothing and are left out of the caps digest.
+    # True: a SESSION TYPE, not an experiment. The private config can only name it; each New
+    # York trading day it runs as its own experiment, ``daily_caps(type, day)``, named
+    # "<type>-<YYYYMMDD>", with its own journal, evidence and order-reference prefix, derived by
+    # the order session itself from its own clock (``PaperOrderSession``).
+    daily: bool = False
+    # (hour, minute) New York: no BUY (an entry, or an amendment of one) at or after it
+    # (``guard.RefusalReason.BUY_AFTER_LATEST_TIME``). None: no such rule.
+    latest_buy_new_york: tuple[int, int] | None = None
 
     @property
     def ref_prefix(self) -> str:
@@ -129,6 +141,46 @@ PAPER_TEST_3 = ExperimentCaps(
 # ticks. A code constant on purpose; the config can choose 0..this, never more.
 MAX_STAGE3_ENTRY_ALLOWANCE_TICKS = 5
 
+# The repeatable one-share TLT paper session type (DECIDED 71 / 72 / 73 / 75; NOT authorized):
+# the owner's B2 limits as code constants. TLT only, STK, USD, the conId the session resolves;
+# long only; 1 share per order and net; 150 USD per order; LMT and STP only (a BUY always a
+# limit); DAY; regular hours; AT MOST 12 SUBMISSIONS PER SESSION; at most one session per New
+# York trading day (``daily``: its own journal, evidence and reference prefix, named by its
+# date); no BUY at or after 15:00 New York. The fixed probe menu, its counts and the time limits
+# of a session are in ``tlt_plan.py``; the probes in ``tlt_session.py``.
+PAPER_TLT_SESSION = ExperimentCaps(
+    name="paper-tlt-session",
+    symbol="TLT",
+    sec_type="STK",
+    currency="USD",
+    max_order_quantity=1,
+    max_net_position=1,
+    max_order_notional=Decimal(150),
+    max_submissions=12,
+    order_types=frozenset({"LMT", "STP"}),
+    tifs=frozenset({"DAY"}),
+    long_only=True,
+    outside_rth_allowed=False,
+    primary_exchange="NASDAQ",
+    daily=True,
+    latest_buy_new_york=(15, 0),
+)
+# The day a daily session belongs to is its date in this zone (the session's own clock).
+SESSION_DAY_ZONE = "America/New_York"
+
+
+def daily_caps(caps: ExperimentCaps, day: date) -> ExperimentCaps:
+    """One day's session of a daily session type: the same caps, named "<type>-<YYYYMMDD>" (so
+    its journal, its evidence and its orders' reference prefix are that day's alone), no longer
+    a type itself. Refuses anything but a daily type of the registry."""
+    if not caps.daily or EXPERIMENTS.get(caps.name) is not caps:
+        raise ValueError(f"{caps.name!r} is not a daily session type of the registry")
+    if not isinstance(day, date) or isinstance(day, datetime):
+        raise TypeError(f"a session day is a date, not {day!r}")
+    return replace(caps, name=f"{caps.name}-{day:%Y%m%d}", daily=False)
+
+
 # Read-only mapping: the registry cannot be extended at run time through this name.
 EXPERIMENTS = MappingProxyType({PAPER_TEST_1.name: PAPER_TEST_1, PAPER_TEST_2.name: PAPER_TEST_2,
-                                PAPER_TEST_3.name: PAPER_TEST_3})
+                                PAPER_TEST_3.name: PAPER_TEST_3,
+                                PAPER_TLT_SESSION.name: PAPER_TLT_SESSION})

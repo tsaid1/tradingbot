@@ -43,6 +43,19 @@ This script never writes Python bytecode (a cache file under src would make the 
 
 A stage name that is not a stage of the configured experiment is refused before connecting. There is no flag to skip
 or repeat a stage. Exit 0 only when the stage passed.
+
+The repeatable TLT session type (``orders = "paper-tlt-session"``; NOT authorized): one session per
+New York trading day, its plan sealed into its journal by scripts/ibkr_paper_init_journal.py;
+every command names the same plan and runs ONE step:
+
+    python scripts/ibkr_paper_experiment.py session-refusal --session-date D --probes P1,P3,P5,P4
+    python scripts/ibkr_paper_experiment.py session-lookups --session-date D --probes ...
+    python scripts/ibkr_paper_experiment.py P1 --session-date D --probes ...   # the next probe
+    python scripts/ibkr_paper_experiment.py abort                              # today's session
+
+Every probe (P1 to P9, and P4's second read) is REFUSED here, before connecting, unless the build
+this script runs from passes the check against the record
+<state_dir>/ibkr_paper_orders/paper-tlt-session-<YYYYMMDD>.evidence/build-<commit>.json.
 """
 from __future__ import annotations
 
@@ -54,6 +67,8 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True  # the checkout stays clean for the build check (no cache files)
 
+from tradingbot.ibkr_orders import tlt_plan as TP
+from tradingbot.ibkr_orders import tlt_session as TS
 from tradingbot.ibkr_orders.config import (
     DEFAULT_ORDER_CONFIG_PATH,
     load_order_config,
@@ -106,6 +121,77 @@ def build_check(config_path) -> tuple[str | None, str]:
     return None, (f"build: OK {record['commit']} (record {path}); suite completed "
                   f"{record['suite_completed_at_new_york']}: {record['suite_last_line']}")
 
+
+# the repeatable TLT session: its steps; every probe needs a passing check of the build (B3)
+SESSION_STEPS = TP.STEPS
+
+
+def session_build_check(config_path) -> tuple[str | None, str]:
+    """The repeatable TLT session, before EVERY probe: the record of THIS checkout's commit in
+    TODAY's session evidence directory, checked as for paper-test-3's order stages (this
+    checkout, this process). Reads git and one file; no socket."""
+    cfg = load_order_config(config_path)
+    now = datetime.now(UTC)
+    try:
+        commit = BUILD.current_build(BUILD.REPO)["commit"]
+        path = TS.evidence_dir(cfg, TP.new_york_date(now)) / f"build-{commit}.json"
+        record = BUILD.read_record(path)
+    except BUILD.BuildRefused as exc:
+        return f"{exc} (record the build first: the runbook)", ""
+    problems = BUILD.check_record(record, BUILD.REPO, now, BUILD.runtime_facts())
+    if problems:
+        return "; ".join(problems), ""
+    return None, (f"build: OK {record['commit']} (record {path}); suite completed "
+                  f"{record['suite_completed_at_new_york']}: {record['suite_last_line']}")
+
+
+def _is_session_type(config_path) -> bool:
+    """True only when the config loads and names the repeatable session type (a config that does
+    not load is left to the experiments' own path, which reports it as before)."""
+    try:
+        return bool(load_order_config(config_path).experiment.daily)
+    except Exception:  # noqa: BLE001 - reported by the experiments' path
+        return False
+
+
+def _session_main(args) -> int:
+    name = load_order_config(args.config).experiment
+    if not name.daily:
+        print(f"refused (nothing was sent): {args.stage} is a step of the repeatable TLT session; "
+              f"this config names the experiment {name.name}", file=sys.stderr)
+        return 2
+    if args.stage != ABORT and (args.session_date is None or args.probes is None):
+        print(f"refused (nothing was sent): {args.stage} needs --session-date YYYY-MM-DD and "
+              "--probes P1,... (the plan sealed into the session's journal)", file=sys.stderr)
+        return 2
+    if args.stage in TP.PROBES:
+        refusal, ok = session_build_check(args.config)
+        if refusal is not None:
+            print(f"refused (nothing was sent): BUILD REFUSED: {refusal}", file=sys.stderr)
+            return 2
+        print(ok)
+    try:
+        if args.stage == ABORT:
+            evidence, path = TS.run_abort(args.config)
+        else:
+            evidence, path = TS.run_step(args.stage, args.config,
+                                         session_date=args.session_date, probes=args.probes)
+    except StageRefused as exc:
+        print(f"refused (nothing was sent): {exc}", file=sys.stderr)
+        return 2
+    verdict = ("PASSED" if evidence.get("passed") else
+               "HALTED (the session is ENDED)" if evidence.get("halt") else "FAILED")
+    print(f"{evidence.get('step')}: {verdict} [{evidence.get('result')}]"
+          + (f" - {evidence['why_failed']}" if evidence.get("why_failed") else "")
+          + (f" - {evidence['error']}" if evidence.get("error") else ""))
+    print(f"submissions: {evidence.get('submissions_before')} -> "
+          f"{evidence.get('submissions_after')}")
+    for row in evidence.get("probe_table") or ():
+        print(f"  {row['probe']}: {row['verdict']} ({row.get('result')})"
+              + "".join(f"\n      {k}: {v}" for k, v in (row.get("lines") or {}).items()))
+    print(f"evidence: {path}")
+    return 0 if evidence.get("passed") else 1
+
 # Text only. CI has no ibapi, so the order-path tests are skipped there.
 SUITE_REMINDER = (
     "REQUIRED before stage 2 and again before stage 3: run the full test suite locally WITH the "
@@ -124,10 +210,20 @@ SUITE_REMINDER_3 = (
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("stage", choices=[*ALL_STAGES, ABORT])
+    parser.add_argument("stage", choices=[*ALL_STAGES, *SESSION_STEPS, ABORT])
     parser.add_argument("--config", default=str(DEFAULT_ORDER_CONFIG_PATH),
                         help=f"private order config (default {DEFAULT_ORDER_CONFIG_PATH})")
+    parser.add_argument("--session-date", default=None,
+                        help="the repeatable TLT session only: its New York date, YYYY-MM-DD")
+    parser.add_argument("--probes", default=None,
+                        help="the repeatable TLT session only: its plan, e.g. P1,P3,P5,P4")
     args = parser.parse_args(argv)
+    if args.stage in SESSION_STEPS or (args.stage == ABORT and _is_session_type(args.config)):
+        return _session_main(args)
+    if args.session_date is not None or args.probes is not None:
+        print("refused (nothing was sent): --session-date and --probes belong to the steps of "
+              "the repeatable TLT session", file=sys.stderr)
+        return 2
     if args.stage in P3_ORDER_STAGES:
         refusal, ok = build_check(args.config)
         if refusal is not None:

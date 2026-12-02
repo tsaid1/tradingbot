@@ -68,7 +68,8 @@ def test_paper_test_1_caps_are_the_specified_constants():
     assert c.order_types == {"LMT", "STP"} and c.tifs == {"DAY"}
     assert c.long_only and not c.outside_rth_allowed
     # paper-test-2: YOUR CALL 17; paper-test-3: DECIDED 71/72
-    assert list(C.EXPERIMENTS) == ["paper-test-1", "paper-test-2", "paper-test-3"]
+    assert list(C.EXPERIMENTS) == ["paper-test-1", "paper-test-2", "paper-test-3",
+                                   "paper-tlt-session"]  # the repeatable TLT session type
     with pytest.raises(TypeError):
         C.EXPERIMENTS["other"] = c  # type: ignore[index]
 
