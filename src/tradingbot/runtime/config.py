@@ -29,13 +29,14 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, PrivateAttr, ValidationError
+from pydantic import Field, PrivateAttr, ValidationError, model_validator
 
 from tradingbot.models import MockPolicy, StrictModel
 from tradingbot.risk.policy import RiskConfigError, RiskPolicy
 
 DEFAULT_CONFIG_PATH = Path("~/.config/tradingbot/runtime.toml")
 ACCEPTED_MODES = ("mock", "shadow", "paper")
+DELIVERY_FORMAT = "sp500_delivery"  # the collector's delivery file as the source (paper mode only)
 # Paper mode reads every replay line at its own time: a compressed replay would rebase every line
 # onto the service clock from the first one read, so a line written while the service was not
 # reading would look just written and pass the signal-age rule (the lead's addition to correction
@@ -66,6 +67,16 @@ class ReplaySourceConfig(StrictModel):
     lag_seconds: float = Field(default=5.0, ge=0)
     # Needed only when the file holds G0 archive records rather than SourcePost objects.
     expected_author_id: str | None = None
+    # "posts": SourcePost objects or G0 archive records. "sp500_delivery" (DECIDED 76; paper mode
+    # only, DECIDED 78): the S&P 500 collector's delivery file, followed live
+    # (runtime.sources.DeliveryFileSource; always read as a private file; no compression).
+    format: Literal["posts", "sp500_delivery"] = "posts"
+
+    @model_validator(mode="after")
+    def _delivery_is_live(self):
+        if self.format == DELIVERY_FORMAT and self.compression is not None:
+            raise ValueError("the sp500_delivery file is followed live: no compression")
+        return self
 
 
 class XTimelineSourceConfig(StrictModel):
@@ -356,6 +367,11 @@ def _check_mode_tables(raw: dict) -> None:
     mode has a [paper] table."""
     if raw["mode"] != "paper" and "paper" in raw:
         raise ConfigError("[paper] is only accepted with mode = \"paper\"")
+    source = raw.get("source")
+    if raw["mode"] != "paper" and isinstance(source, dict) \
+            and source.get("format") == DELIVERY_FORMAT:  # the owner's decision (DECIDED 78)
+        raise ConfigError(f"[source] format = \"{DELIVERY_FORMAT}\" (the S&P 500 collector's "
+                          "delivery file) is accepted with mode = \"paper\" only")
     if raw["mode"] == "paper":
         _check_paper_tables(raw)
         return

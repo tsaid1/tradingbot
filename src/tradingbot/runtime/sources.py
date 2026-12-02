@@ -258,6 +258,98 @@ class ReplayFileSource:
         self.store.put_source_state(self.name, state, self.clock())
 
 
+# ============================================================================= the collector's handoff
+
+# The S&P 500 record's collector (``eval_tools/sp500/collect.py`` in the workspace, outside this
+# repository) is the ONE reader of the publisher's timeline: through ``XTimelineSource`` it writes
+# each delivered post version ONCE, with this machine's receipt time, to its private delivery file
+# (JSONL, 0600 in a 0700 folder), the owner's sealed review's input. Its ordinary handoff: a
+# ``POST`` line per version, plus the event lines below. Paper mode may FOLLOW that file
+# (``format = "sp500_delivery"``, DECIDED 76) instead of a second reader of the timeline.
+DELIVERY_EVENT_KINDS = frozenset({"START_POINT", "START", "STOP", "GAP", "GAP_END"})
+# A delivery line carries no author id, only the collector's author check (``author_verified``).
+DELIVERY_AUTHOR_VERIFIED = "VERIFIED_BY_THE_DELIVERY"
+DELIVERY_AUTHOR_NOT_VERIFIED = "NOT_VERIFIED_BY_THE_DELIVERY"
+
+
+def delivery_post(record: dict, *, expected_author_id: str | None) -> SourcePost:
+    """One ``POST`` line of the collector's delivery file as the ``SourcePost`` its source built
+    before writing it: the version's ``post_id``, its root ``source_id``, the ``revision``,
+    ``published_at`` (the ORIGINAL publication, also for an edit), ``revised_at`` and the
+    collector's ``received_at`` travel unchanged. ``verified_author`` is the collector's author
+    check; a verified post carries ``expected_author_id`` (the publisher's), an unverified one a
+    fixed code (the gateway blocks it on ``verified_author``). Raises on a missing or invalid
+    field (the caller stops the source)."""
+    verified = record["author_verified"] is True
+    author = (expected_author_id or DELIVERY_AUTHOR_VERIFIED) if verified \
+        else DELIVERY_AUTHOR_NOT_VERIFIED
+    return SourcePost.model_validate({
+        "source_id": record["source_id"], "post_id": record["post_id"],
+        "revision": record["revision"], "author_id": author, "verified_author": verified,
+        "text": record["text"], "text_complete": record["text_complete"] is True,
+        "is_repost": record["is_repost"] is True, "published_at": record["published_at"],
+        "revised_at": record["revised_at"], "received_at": record["received_at"],
+        "provenance": Provenance.LIVE_API_USER_CONTEXT,
+        "conversation_id": record.get("conversation_id"),
+        "links": record.get("links") or [], "media": record.get("media") or []})
+
+
+class DeliveryFileSource(ReplayFileSource):
+    """The collector's delivery file, followed as it grows (paper mode's handoff, DECIDED 76).
+
+    The replay file's rules, unchanged: read only while it is the user's own regular file, no
+    symlink, not readable by others (``read_private_file``, at every poll; refused otherwise and
+    nothing read), the cursor the number of lines consumed, committed post by post, a malformed
+    line stops the source. In addition: only ``POST`` lines are posts (the collector's event lines
+    are skipped); an unterminated last line is a write in progress and is not read yet; a version
+    whose ``post_id`` is already on an earlier line is skipped (the first line wins, the
+    collector's own rule), so a version delivered twice is passed on once. Posts are live
+    (``LIVE_API_USER_CONTEXT``): the service decides at its own clock, the 90-second rule on the
+    publication time. Reads that one file only."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        store: RuntimeStore,
+        *,
+        clock: Clock | None = None,
+        expected_author_id: str | None = None,
+        name: str = "sp500_delivery",
+    ):
+        super().__init__(path, store, clock=clock, expected_author_id=expected_author_id,
+                         provenance=Provenance.LIVE_API_USER_CONTEXT, name=name, private=True)
+        self.realtime = True
+
+    def _read(self, start: int) -> list[tuple[int, SourcePost]]:
+        try:
+            data = read_private_file(self.path)
+        except PrivateFileError as exc:
+            raise SourceError(f"delivery file refused: {exc}") from None
+        except OSError as exc:
+            raise SourceError(f"delivery file unreadable: {type(exc).__name__}") from None
+        first: dict[str, int] = {}
+        out = []
+        for index, raw in enumerate(data.split(b"\n")[:-1]):  # complete lines only
+            if not raw.strip():
+                continue
+            try:
+                record = json.loads(raw)
+                kind = record.get("kind") if isinstance(record, dict) else None
+                if kind in DELIVERY_EVENT_KINDS:
+                    continue
+                if kind != "POST":
+                    raise ValueError("not a delivery line")
+                post = delivery_post(record, expected_author_id=self.expected_author_id)
+            except (ValidationError, ValueError, KeyError, TypeError) as exc:
+                raise SourceError(f"delivery file line {index + 1} is not a valid delivery line "
+                                  f"({type(exc).__name__})") from None
+            if first.setdefault(post.post_id, index) != index:
+                continue  # this version is on an earlier line: passed on once
+            if index >= start:
+                out.append((index, post))
+        return out
+
+
 # ============================================================================= X user timeline
 
 API = "https://api.x.com/2"

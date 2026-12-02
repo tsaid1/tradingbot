@@ -99,7 +99,7 @@ class PaperRun:
 
     def __init__(self, root: str | Path, *, start: datetime = START, autofill: bool = True,
                  tws: FakeSpxTws | None = None, pin_decisions: bool = True,
-                 product_timings: bool = False) -> None:
+                 product_timings: bool = False, source: dict | None = None) -> None:
         self.root = Path(root)
         self.pin_decisions = pin_decisions
         # correction round 3: every order-session timing the product's own (PRODUCT_TIMINGS) and
@@ -137,7 +137,7 @@ class PaperRun:
                         "paths": {"state_dir": str(self.root / "state"),
                                   "halt_file": str(self.root / "HALT"),
                                   "mapping_file": str(REPO / "config" / "paper_runtime_1_sp500.toml")},
-                        "source": {"kind": "replay", "file": str(self.posts)},
+                        "source": source or {"kind": "replay", "file": str(self.posts)},
                         "service": dict(M.SERVICE), "policy": dict(POLICY),
                         "execution": {**M.EXECUTION, "expected_account": PAPER},
                         "paper": {"order_config": str(self.order_config())}}
@@ -205,6 +205,11 @@ class PaperRun:
             fh.write(post.model_dump_json() + "\n")
         self._posted = True
         return sid
+
+    def delivered(self) -> None:
+        """A post appended to the source by another writer (the collector's handoff, ``source=``)
+        since the last cycle: that cycle decides it, pinned as after ``post``."""
+        self._posted = True
 
     def cycle(self):
         """One cycle; a cycle that decides a post is pinned (see the module doc)."""
