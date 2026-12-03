@@ -483,6 +483,10 @@ class ExecutionConfig(StrictModel):
     # placed again and PROTECTIVE_TARGET_NOT_REPLACED records it). Set only by the runtime's
     # ``runtime.paper.PORTFOLIO_EXECUTION_OVERRIDES``.
     restore_stop_beside_target: bool = False
+    # PF3 (paper-portfolio-1 only, DECIDED 94; additive, False by default = unchanged): the owner's
+    # attribution of a manual exit (settlement.attribute_executions) is admitted in the bounded
+    # mode as well. Set only by ``runtime.paper.PORTFOLIO_EXECUTION_OVERRIDES``.
+    attribution_in_bounded_mode: bool = False
 
     @model_validator(mode="after")
     def _touch_needs_a_bounded_life(self):

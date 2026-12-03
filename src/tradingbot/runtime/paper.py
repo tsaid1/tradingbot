@@ -59,7 +59,9 @@ PORTFOLIO_EXPERIMENT = "paper-portfolio-1"
 PORTFOLIO_MAPPING_FILE = REPO / "config" / "paper_portfolio_1.toml"
 PORTFOLIO_MAPPING_SHA256 = "6d24148292b3fe770d5ea760d84767517718612440ee1f91fb120d772e7b5316"
 PORTFOLIO_EXECUTION_OVERRIDES = {**EXECUTION_OVERRIDES, "protective_tif": TimeInForce.GTC,
-                                 "restore_stop_beside_target": True}
+                                 "restore_stop_beside_target": True,
+                                 # PF3: the owner's attribution of a sale by hand (DECIDED 94)
+                                 "attribution_in_bounded_mode": True}
 # The experiments paper mode can run, each with its committed mapping's digest.
 RUNTIME_EXPERIMENTS = {EXPERIMENT_NAME: MAPPING_SHA256, PORTFOLIO_EXPERIMENT: PORTFOLIO_MAPPING_SHA256}
 # Environments a broker outside paper mode may never declare: an account that trades.
@@ -262,6 +264,74 @@ def hand_limits(service) -> None:
         hand_close_limit(service.broker, service.coordinator)
 
 
+# DECIDED 94 (PF3): the operator CLI's actions a paper session admits, for paper-portfolio-1 only:
+# create the queue once, read it, and queue the owner's attribution of a sale by hand; the paper
+# service applies it. Every other action, and every action for paper-runtime-1, is refused.
+PAPER_OPERATOR_COMMANDS = frozenset({"init", "list", "history", "attribute"})
+PAPER_OPERATOR_REFUSED = ("tb_operator does not run in paper mode: act in TWS and see "
+                          "docs/RUNTIME.md (paper mode)")
+
+
+def operator_cli_problem(config, command: str) -> str | None:
+    """Why ``scripts/tb_operator.py`` refuses ``command`` for this paper config, or None. Reads the
+    private order config (``load_order_config``: 0600, owner) for the experiment it names; any
+    failure to read it refuses."""
+    try:
+        from tradingbot.ibkr_orders.config import load_order_config
+        name = load_order_config(config.paper.order_config).experiment.name
+    except Exception:  # noqa: BLE001 - unreadable: refused, as for any paper config before
+        return PAPER_OPERATOR_REFUSED
+    if name != PORTFOLIO_EXPERIMENT:
+        return PAPER_OPERATOR_REFUSED
+    if command not in PAPER_OPERATOR_COMMANDS:
+        return (f"in paper mode tb_operator admits only {', '.join(sorted(PAPER_OPERATOR_COMMANDS))} "
+                f"for {PORTFOLIO_EXPERIMENT}: {command} is refused (act in TWS; docs/RUNTIME.md, "
+                "paper portfolio mode)")
+    return None
+
+
+PAPER_QUEUE_REFUSED = "PAPER_OPERATOR_QUEUE_REFUSED"
+PAPER_QUEUE_ALERT = "OPERATOR_PAPER:QUEUE_REFUSED"  # outside "PAPER:" and "OPERATOR:QUEUE" sweeps
+
+
+def operator_queue_refused(service, queue) -> bool:
+    """Paper mode, before the service applies its operator queue: True (nothing applied, journaled
+    and alerted) unless the binding is paper-portfolio-1's and every pending request is an
+    attribution (``tb_operator.py`` queues nothing else for it; paper-runtime-1 has no queue)."""
+    from tradingbot.runtime import notify as N
+    from tradingbot.runtime.operator_actions import ATTRIBUTE
+
+    pending = queue.pending()
+    if getattr(service.broker, "portfolio_rules", None) is not None:
+        from tradingbot.runtime.portfolio import attributions_waiting
+        other = sorted({r["action"] for r in pending if r["action"] != ATTRIBUTE})
+        # the review's section 6: never applied while a stop of the bot still works for the
+        # shares sold (the idea's stop and target as the broker lists them, above what it keeps)
+        waiting = [] if other else attributions_waiting(service, pending)
+        if not other and not waiting:
+            service.alerter.sweep(PAPER_QUEUE_ALERT, set(), service.clock())
+            return False
+        why = ("; ".join(waiting) if waiting else
+               f"{', '.join(other)} pending: only the attribution of a sale by hand applies here")
+    else:
+        why = f"{EXPERIMENT_NAME} has no operator tool"
+    if pending:
+        service.store.event(service.clock(), PAPER_QUEUE_REFUSED, detail=why,
+                            pending=len(pending))
+        service.alerter.raise_(PAPER_QUEUE_ALERT, N.OPERATOR_ACTION,
+                               "Operator queue not applied in paper mode",
+                               f"{why}; nothing in the queue was applied", service.clock())
+    return True
+
+
+def operator_requests_applied(service, results: list[dict]) -> None:
+    """Paper mode, after the service applied its operator queue: paper-portfolio-1 records each
+    applied attribution in its campaign journal (``runtime.portfolio``); else nothing."""
+    if getattr(service.broker, "portfolio_rules", None) is not None:
+        from tradingbot.runtime.portfolio import attributions_applied
+        attributions_applied(service, results)
+
+
 def working_while_flat(coordinator, broker) -> list[tuple[str, str]]:
     """THE RECONCILIATION RULE of paper mode: (order reference, text) of every working order of the
     experiment while the ledger or the broker's position holds no share. Not counted: the
@@ -373,12 +443,14 @@ def record_reconciliation(service, rec, now) -> None:
         record(service, rec, now)
 
 
-__all__ = ["BUILD_RECORD_SCRIPT", "EXECUTION_OVERRIDES", "EXIT_VALIDITY_SECONDS", "EXPERIMENT_NAME",
-           "LINE_NOT_LIVE", "MAPPING_FILE", "MAPPING_SHA256", "PAPER_HALT_FILE", "PAPER_MODE",
+__all__ = ["BUILD_RECORD_SCRIPT", "EXECUTION_OVERRIDES", "EXIT_VALIDITY_SECONDS",
+           "EXPERIMENT_NAME", "LINE_NOT_LIVE", "MAPPING_FILE", "MAPPING_SHA256",
+           "PAPER_HALT_FILE", "PAPER_MODE", "PAPER_OPERATOR_COMMANDS", "PAPER_QUEUE_REFUSED",
            "PORTFOLIO_EXECUTION_OVERRIDES", "PORTFOLIO_EXPERIMENT", "PORTFOLIO_MAPPING_FILE",
            "PORTFOLIO_MAPPING_SHA256", "RUNTIME_EXPERIMENTS", "WORKING_WHILE_FLAT",
            "PaperStartRefused", "anchor_limits", "build_broker", "build_problem",
            "build_record_path", "execution_overrides", "hand_limits", "line_problem",
-           "load_mapping",
-           "order_capable_problem", "record_reconciliation", "replay_file_sha256",
-           "service_problem", "session_inputs", "size_openings", "working_while_flat"]
+           "load_mapping", "operator_cli_problem", "operator_queue_refused",
+           "operator_requests_applied", "order_capable_problem",
+           "record_reconciliation", "replay_file_sha256", "service_problem", "session_inputs",
+           "size_openings", "working_while_flat"]

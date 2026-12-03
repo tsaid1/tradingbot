@@ -1041,6 +1041,10 @@ class RuntimeService:
         queue = self._open_queue()
         if queue is None:
             return
+        # paper mode (DECIDED 94): only paper-portfolio-1's queue of attributions is applied, then
+        # recorded in its campaign journal (runtime.paper; every other mode: nothing here)
+        if self.paper and P.operator_queue_refused(self, queue):
+            return
         try:
             results = apply_pending(
                 coordinator=self.coordinator, runtime_store=self.store, queue=queue,
@@ -1052,6 +1056,8 @@ class RuntimeService:
         except (OperatorQueueUnavailable, sqlite3.DatabaseError, OSError):
             self._queue_unavailable("QUEUE_UNREADABLE")
             return
+        if self.paper:
+            P.operator_requests_applied(self, results)
         if self.queue_problem is not None:
             self.store.event(self.clock(), "OPERATOR_QUEUE_RESTORED", was=self.queue_problem)
             self.queue_problem = None

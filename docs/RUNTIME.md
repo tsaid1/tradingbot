@@ -729,7 +729,9 @@ publisher's idea is recorded closed; nothing in the product will close that shar
 when it names the one order the narrow retry may cancel). In the order config's state directory:
 the experiment's submission journal (`scripts/ibkr_paper_init_journal.py`, once) and its evidence
 directory with the build record. `scripts/tb_operator.py` refuses a paper config and any state
-directory a paper session used: there is no operator tool in paper mode, TWS is the tool. The
+directory a paper session used: there is no operator tool in paper mode, TWS is the tool (the one
+exception is `paper-portfolio-1`'s attribution of a sale by hand: the paper portfolio mode, below;
+for `paper-runtime-1` every action stays refused). The
 lifecycle view and the dashboard's coverage views use the ordinary mapping loader, which refuses
 the paper mapping: in paper mode they are empty.
 
@@ -1130,7 +1132,9 @@ third (the commodity futures) are not built; the hand-back lists what each needs
 **What stays exactly as in paper mode** (the section above): every lock (the paper account the
 order config names, the paper environment, Read-Only refused, the committed mapping by its SHA-256,
 mode "paper" running nothing else, the build record, now in `paper-portfolio-1.evidence`, no
-operator tool, the private replay file, the session's input digests); one way to the wire (every
+operator tool but one (`init`, `list`, `history` and `attribute`, for a sale by hand: the runbook
+below; the service applies the attribution, never the tool), the private replay file, the
+session's input digests); one way to the wire (every
 placement and amendment through the guard, its re-check at the frame, the journal and the wire
 permit; every cancel through its own permit); protection believed only from the broker; the
 sibling of a filled exit secured or the HALT; the send-time deadline of an opening and the cancel
@@ -1285,12 +1289,12 @@ interpreter decision for the owner.
 **The count.** `python scripts/paper_portfolio_count.py --state-dir <runtime state dir>` (reads
 only) prints the completed round trips per family against the target of thirty-six and which of the
 owner's four kinds each included (an overlapping idea, a reduction, an amendment, a reconnect):
-counts only, no level, no account. An idea the ledger still holds while the last reconciliation
-found the broker holding less of its contract (ended outside the bot: a sale by hand, say) is
-never counted and never shown as open: it is reported "held by the ledger, not by the broker: not
-counted". In this build nothing settles the ledger or the campaign journal after a sale by hand:
-the sale ends trading in that contract for the campaign (below, "When trading in a contract has
-ended").
+counts only, no level, no account. An idea ended or reduced by the owner's attribution of a sale by
+hand (the runbook below) is a MANUAL INTERVENTION: reported on its own line, never among the
+thirty-six, also when the publisher closes it later. An idea the ledger still holds while the last
+reconciliation found the broker holding less of its contract (a sale by hand not yet attributed,
+say) is never counted and never shown as open: it is reported "held by the ledger, not by the
+broker: not counted" (every idea held in that contract: the count cannot tell which was sold).
 
 ### Running the paper portfolio campaign (runbook)
 
@@ -1312,36 +1316,133 @@ replay file outside the checkout, as in paper mode.
 refuses); the start message prints the session inputs; keep the watchdog and the alert channel
 watched (`PAPER_HALT`,
 `PAPER_WORKING_ORDER_WHILE_FLAT`, `UNPROTECTED_POSITION`, the broker alerts, the heartbeat). Do not
-stop the service while anything is held or works, except to act on a HALT.
+stop the service while anything is held or works, except to act on a HALT (a sale by hand stops it
+once, to remove its HALT: the runbook below).
 
 **When trading in a contract has ended.** Three events end trading in a contract for the rest of
-the campaign. *A sale by hand, or a fill in a session the service missed* (an execution that aged
-out of the day's executions before its next start): the campaign journal and the broker then
-disagree, so every placement and amendment in that contract is refused (`POSITION_DISAGREEMENT`),
-and nothing in TWS or in the product settles it. Of the cancels, only a stop's is judged (its check
-that the exit it makes room for would pass). A publisher's close attempted in that state still
-cancels the idea's target; then the stop's check refuses its cancel, and the stop stays. The
-sibling of an exit that fills is still cancelled. The stops already at the broker keep working.
-Keep the service running while anything is held: it alerts and keeps its heartbeat, and it places
-and amends nothing in that contract. *A changed contract id* (a corporate action, say): the
-session's start is refused (`ContractChanged`). At a reconnect of a running service the reconnect
-fails the same way, and the service then runs without a broker session: it alerts the broker
-failure and keeps its heartbeat, but it reads, places and cancels nothing. Nothing but the broker's
-own one-cancels-all group then cancels the sibling of an exit that fills. Its alert reads as any
-broker failure; the service's journal names `ContractChanged`. Once the service stops or restarts
-there is no service at all: no alert and no heartbeat, only the heartbeat watchdog's alert. In
-phase 1, with one route, that ends the whole session. Whatever changed the contract id may also
-have changed the orders at the broker: check every order of the experiment in TWS. Close each idea
-by hand when you choose, in this order. (1) In TWS, cancel the bot's orders for that idea (its
-stop, and its target if it has one) and wait until TWS shows each of them Cancelled. If TWS shows
-one of them Filled or partly filled instead, those shares are already sold. (2) At once (the shares
-have no stop from the cancels on), sell no more than TWS's position in that contract less the
-quantities of the bot's sells still working there for the other ideas (each idea's stop, its target
-counted once with it), never the count an alert or the ledger gives. (3) Never place a stop of your
-own beside one of the bot's stops (the two could sell the same shares twice). Once no idea is held
-in that contract and no order of the experiment works there, stop the service; the count's result
-for that contract stays as it was.
+the campaign. *A sale by hand not attributed the same day* (below, "A sale by hand"), *or a fill in
+a session the service missed* (an execution that aged out of the day's executions before its next
+start): the campaign journal and the broker then disagree, so every placement and amendment in that
+contract is refused (`POSITION_DISAGREEMENT`), and nothing in TWS or in the product settles it. Of
+the cancels, only a stop's is judged (its check that the exit it makes room for would pass). A
+publisher's close attempted in that state still cancels the idea's target; then the stop's check
+refuses its cancel, and the stop stays. The sibling of an exit that fills is still cancelled. The
+stops already at the broker keep working. Keep the service running while anything is held: it
+alerts and keeps its heartbeat, and it places and amends nothing in that contract. *A changed
+contract id* (a corporate action, say): the session's start is refused (`ContractChanged`). At a
+reconnect of a running service the reconnect fails the same way, and the service then runs without
+a broker session: it alerts the broker failure and keeps its heartbeat, but it reads, places and
+cancels nothing. Nothing but the broker's own one-cancels-all group then cancels the sibling of an
+exit that fills. Its alert reads as any broker failure; the service's journal names
+`ContractChanged`. Once the service stops or restarts there is no service at all: no alert and no
+heartbeat, only the heartbeat watchdog's alert. In phase 1, with one route, that ends the whole
+session. Whatever changed the contract id may also have changed the orders at the broker: check
+every order of the experiment in TWS. Close each idea by hand when you choose, in this order. (1)
+In TWS, cancel the bot's orders for that idea (its stop, and its target if it has one) and wait
+until TWS shows each of them Cancelled. If TWS shows one of them Filled or partly filled instead,
+those shares are already sold. (2) At once (the shares have no stop from the cancels on), sell no
+more than TWS's position in that contract less the quantities of the bot's sells still working
+there for the other ideas (each idea's stop, its target counted once with it), never the count an
+alert or the ledger gives. (3) Never place a stop of your own beside one of the bot's stops (the
+two could sell the same shares twice). Once no idea is held in that contract and no order of the
+experiment works there, stop the service; the count's result for that contract stays as it was, and
+only a new campaign, started on a later day with fresh state directories, trades it again.
 
 **After the campaign.** Every idea flat, no working order of the experiment, the reconciliation
 clean; keep the journal, the evidence and the state directory; the count gives the campaign's
 result.
+
+### A sale by hand (runbook; DECIDED 94)
+
+Use it when you sell shares of the session's contract yourself in TWS: to complete a close the bot
+could not complete (the alert `PORTFOLIO:TARGET_MISSING` after a refused close, say), or because
+you choose to. The bot sends nothing for your sale. You tell it which idea the shares came from
+(the ATTRIBUTION), the same day; it then records the sale in its ledger and in the campaign
+journal, and the count reports that idea as a manual intervention, never among the thirty-six.
+
+**First, find the idea.** `PYTHONPATH=src python scripts/paper_portfolio_count.py --state-dir
+<runtime state dir> --held` (reads only) lists each idea held: its id, what it holds, and the
+references its stop and target carry (the order reference TWS shows ends with them). Once per
+campaign, create the operator queue: `PYTHONPATH=src python scripts/tb_operator.py --config <paper
+runtime config> init`.
+
+**The five steps, a partial sale** (you sell part of what one idea holds):
+
+1. *Set the HALT.* `echo "sale by hand" > <runtime state dir>/PAPER_HALT`. Wait for the alert
+   `PAPER_HALT` (the next cycle): from then on the service reads nothing and sends nothing.
+2. *Reduce that idea's stop AND its target in TWS* by the shares you will sell. Both: one cancels
+   the other, but each alone could still sell the old quantity. Touch no other idea's orders.
+3. *Sell the shares by hand in TWS* (your own order). Note the execution id TWS reports for the
+   fill (a sale filled in parts has one per part).
+4. *Queue the attribution, the same day.* `PYTHONPATH=src python scripts/tb_operator.py --config
+   <paper runtime config> attribute <idea> <execution id>=<shares> --note "sold by hand in TWS
+   under the paper HALT" --confirm "ATTRIBUTE <idea> <execution id>=<shares>"` (a sale filled in
+   parts: `<id1>=<n1>,<id2>=<n2>`, the ids sorted, the same in both). It is queued, not applied:
+   `history` shows it pending. Only `init`, `list`, `history` and `attribute` run in paper mode,
+   and only for this experiment.
+5. *Remove the HALT.* Stop the service, remove `PAPER_HALT`, start the service. In its first cycle,
+   before it reads any post and before it sends anything, it applies the attribution (the ledger,
+   at the broker's price and time), records it in the campaign journal (so the guard's position
+   check agrees with the broker again) and checks that the ledger, the journal, the broker's
+   position and the remaining stops agree (journal `PAPER_PORTFOLIO_SALE_BY_HAND_SETTLED`, the
+   four side by side). New exposure stays halted until they do.
+
+**A full sale** (you sell everything one idea holds): the same five steps, with step 2 cancelling
+that idea's stop and target, and step 3 selling all it holds. The idea is then flat in the ledger.
+
+**If you do not have the execution id under the HALT**, do step 5 without step 4: the first cycle
+sees your sale and alerts "Sale by hand not settled" (`PORTFOLIO:SALE_BY_HAND`) with the exact
+command for each idea it may be, naming each idea's stop and target. Nothing is sent meanwhile
+(the guard refuses every order while the campaign journal implies more than the broker holds) and
+new exposure stays halted. Type the command for the idea you sold; the next cycle applies it.
+
+**What the service says.** "Sale by hand not settled" holds new exposure from the moment the
+service sees a sale that is not the bot's own in its contract until it is attributed and the four
+agree; it says whether the attribution is not queued, queued and not applied, or refused (with the
+reasons), and gives the command. An attribution is applied only once the idea's stop and target,
+as the broker lists them, sell no more than the idea will keep: until then nothing in the queue is
+applied, and "Operator queue not applied in paper mode" says which order to reduce, or cancel, to
+how much. "Working sales exceed the position" (`PORTFOLIO:SELLS_EXCEED_POSITION`), checked every
+cycle the service runs, holds new exposure whenever the session's stops and targets and its exits
+could sell more than the broker holds (an idea's stop and target counted once only when the
+broker lists them in one group of one-cancels-all with block, otherwise each in full): it names
+each order, how much to reduce or which to cancel in TWS, and whether the bot resized one. Under
+the HALT nothing is read, so all three come in the first cycle after it.
+
+**The same day.** The broker reports an execution on its own day only. The next day the attribution
+is refused (`EXECUTION_NOT_AT_BROKER`) and nothing settles it: the ledger keeps those shares, every
+idea held in the contract is shown as not counted, new exposure stays halted, and the guard refuses
+every order of the session (the stops' amendments and the publisher's closes too; the stops at the
+broker still protect). The way out is a new campaign: flatten the contract by hand (cancel the
+session's orders, sell what is held), then on a later day start with a fresh runtime state
+directory and a fresh campaign journal (`scripts/ibkr_paper_init_journal.py`); the old campaign's
+count stays as it was.
+
+**Three wrong orders, and what they cost.**
+
+- *Selling before reducing the stop and the target.* Until you reduce them, they still cover the
+  shares you sold: if one triggers in that window it sells shares the idea no longer holds (out of
+  another idea's shares, or the account goes short). Without the HALT the next cycle alerts
+  "Working sales exceed the position" and holds new exposure; under the HALT nothing is read:
+  reduce them at once. If you attribute the sale without reducing them, the attribution waits:
+  the queue's alert names the stop and the target and the quantity to set, and new exposure stays
+  halted until you reduce them in TWS; the next cycle then applies it.
+- *Reducing the stop and forgetting the target.* The target alone still covers the shares sold: if
+  the price reaches it, it sells them (and cancels its stop). In the first cycle after the HALT
+  the attribution waits, the queue's alert names the target and the quantity to set, and new
+  exposure is held; once you reduce the target in TWS the next cycle applies the attribution.
+- *Reducing both and selling with the service running (no HALT).* If a cycle runs between your
+  reduction and your sale, the bot sizes the stop and target back to its ledger, which still holds
+  the shares; after your sale they cover more than is held, as in the first case, and the alert
+  says "resized by the bot from ... to ...". Set the HALT first, always.
+
+**Not covered.** A PURCHASE by hand in the contract: no idea can be allotted it; new exposure stays
+halted and the guard refuses every order of the session; the way out is the new campaign above. A
+sale by hand in a contract the experiment does not hold: its attribution to an idea is refused and
+the session does not see it (it reads its own contract only); it is outside the campaign. An
+attribution to the WRONG idea waits while that idea's stop or target still sells more than it
+would keep; if you then reduce that idea's orders too, as the alert asks, it passes every check:
+it is applied and cannot be undone (the same execution and idea are refused a second time, and the
+execution's shares are used up). Both ideas' ledgers are then wrong while their sum agrees with the
+broker; the bot sizes each idea's stop and target to its wrong ledger in its next cycle; the count
+reports the idea you named as the manual intervention and the one you sold as if nothing happened.

@@ -176,6 +176,31 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         out, self.size_reports = self.size_reports, []
         return out
 
+    # ------------------------------------------------------------------ a sale by hand (PF3)
+    def confirmed_groups(self) -> dict[str, str]:
+        """{order reference: group} of each own order the broker's listing shows in a group of the
+        pinned one-cancels-all type (``OrderSession.confirmed_groups``). Memory only."""
+        return self._s.confirmed_groups()
+
+    def hand_executions(self) -> list[dict]:
+        """Every execution in the session's contract the session has seen (today's from the broker
+        and every one received live) that is NOT the experiment's own: a sale (or purchase) by
+        hand. Memory only (the session's own reads)."""
+        return self._s.hand_executions()
+
+    def record_allocation(self, **kw) -> str:
+        """The campaign journal's record of an allocation the execution core applied
+        (``OrderSession.record_allocation``): "RECORDED", or "ALREADY" when journaled."""
+        self._guard(acting=False)
+        return self._s.record_allocation(**kw)
+
+    def position_agreement(self, *, read: bool = True) -> dict:
+        """The session's contract, the position the campaign journal implies and, with ``read``,
+        the broker's position read now (``OrderSession.position_agreement``)."""
+        if read:
+            self._guard(acting=False)
+        return self._s.position_agreement(read=read)
+
     # ------------------------------------------------------------------ session control
     def connected(self) -> bool:
         return self._s.connection_problem is None

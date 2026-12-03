@@ -30,8 +30,9 @@ def test_the_false_statements_are_gone():
 def test_the_end_of_trading_in_a_contract_and_the_owner_s_order_of_steps():
     s = _section()
     part = s[s.index("**When trading in a contract has ended.**"):]
-    part = part[:part.index("**After the campaign.**")]
-    for words in ("A sale by hand, or a fill in a session the service missed",
+    part = " ".join(part[:part.index("**After the campaign.**")].split())  # lines unwrapped
+    for words in ("A sale by hand not attributed the same day",
+                  "or a fill in a session the service missed",
                   "A changed contract id", "start is refused (`ContractChanged`)",
                   "every placement and amendment in that contract is refused",
                   "nothing in TWS or in the product settles it",

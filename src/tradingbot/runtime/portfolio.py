@@ -17,6 +17,12 @@ and the execution core are the same; this module adds, for that experiment only:
   while any held idea's protection is not confirmed by the broker's listing, no opening and no
   addition in any idea (the sizer holds them; the binding asks again before every BUY); journaled,
   alerted with what is held and what is missing, lifted by the listing;
+* A SALE BY HAND (DECIDED 94, PF3; ``journal_allocations``, ``hand_sales``,
+  ``settle_hand_sales``): the owner's attribution, applied by the execution core in the first
+  cycle after the paper HALT, is recorded in the campaign journal; new exposure stays halted from
+  the moment the session sees a sale by hand until it is attributed and the ledger, the journal's
+  implied position, the broker's position and the remaining stops agree (journaled, alerted with
+  what the owner types);
 * the anchored entry's limits for the binding's send deadline (``anchor_limits``);
 * the evidence the round-trip count reads (``record_reconciliation``) and the count itself
   (``count_round_trips``; ``scripts/paper_portfolio_count.py`` prints it: counts only, no level, no
@@ -27,6 +33,7 @@ sizing rule) it reads from the binding the assembly built.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from collections import defaultdict
@@ -113,6 +120,108 @@ def idea_flat(coordinator, order_ref: str) -> bool:
         if order_ref in (p.stop_ref, p.target_ref, p.backstop_ref):
             return p.quantity == 0
     return False
+
+
+# ---------------------------------------------------------------------------- a sale by hand (PF3)
+ALLOCATION_JOURNALED = "PAPER_PORTFOLIO_ALLOCATION_JOURNALED"
+ALLOCATION_NOT_JOURNALED = "PAPER_PORTFOLIO_ALLOCATION_NOT_JOURNALED"
+ALLOCATION_KEY = "paper_portfolio_allocation_problems"
+ALLOCATION_ALERT = "PORTFOLIO:ALLOCATION_NOT_JOURNALED"
+
+
+def attributions_applied(service, results: list[dict]) -> None:
+    """After the service applied the operator queue (``runtime.paper.operator_requests_applied``,
+    every cycle that applies it, before the cycle reads a post): every allocation the execution
+    core holds is recorded in the campaign journal (``journal_allocations``)."""
+    journal_allocations(service)
+
+
+def attributions_waiting(service, pending: list[dict]) -> list[str]:
+    """THE REVIEW'S SECTION 6: an allocation must not make the guard agree while a stop of the bot
+    still works for the shares sold. Before the queue is applied: for each pending attribution,
+    the idea's stop and target as the broker lists them now must each sell no more than what the
+    idea will keep (what its ledger holds less the shares attributed); else nothing in the queue
+    is applied and the text says which order to reduce, or cancel, to how much. Left to the
+    execution core (which applies or refuses it on its own rules): an idea the ledger does not
+    know, an execution this session has not seen in its contract, an allocation already applied.
+    The shares counted are at most what each execution has left to allot. Reads the listing once."""
+    from tradingbot.execution import operator_catalog as cat
+    from tradingbot.runtime.operator_actions import ATTRIBUTE
+    attributions = [r for r in pending if r["action"] == ATTRIBUTE]
+    if not attributions:
+        return []
+    listed = {o.order_ref: o for o in service.broker.open_orders()}
+    known = {e["exec_id"]: int(Decimal(e["shares"])) for e in service.broker.hand_executions()
+             if e["side"] == "SELL"}
+    store, out = service.coordinator.store, []
+    for req in attributions:
+        pos = store.position(req["target"])
+        try:
+            execs = cat.parse_executions(req["outcome"] or "")
+        except ValueError:
+            continue  # malformed: the core refuses it
+        if pos is None or any(e not in known or store.allocation(e, req["target"]) is not None
+                              for e in execs):
+            continue
+        shares = sum(min(q, known[e] - int(store.attributed_quantity(e)))
+                     for e, q in execs.items())
+        if shares <= 0:
+            continue
+        keep = max(int(pos.quantity) - shares, 0)
+        over = [(what, ref, n) for what, ref in (("stop", pos.stop_ref),
+                                                 ("target", pos.target_ref))
+                if (n := _sell_left(listed, ref)) > keep]
+        if over:
+            todo = " and ".join(f"its {what} {ref} from {n} to {keep}" if keep else
+                                f"cancel its {what} {ref} (it sells {n})" for what, ref, n in over)
+            out.append(f"the attribution of {shares} to idea {req['target']} (request "
+                       f"{req['id']}) waits: the bot's orders still sell more than the idea will "
+                       f"keep ({keep}); in TWS reduce {todo}" if keep else
+                       f"the attribution of {shares} to idea {req['target']} (request "
+                       f"{req['id']}) waits: the idea will keep nothing; in TWS {todo}")
+    return out
+
+
+def journal_allocations(service) -> list[dict]:
+    """The campaign journal's record of each allocation of a sale by hand, written AFTER the
+    execution core's own (its ``exec_attributions`` row), once per (execution, idea): the position
+    the journal implies then counts it, so the guard's position check agrees with the broker and
+    orders are possible again. One the core wrote before this service started (a crash between
+    the two writes) is a REPAIR: written in the first cycle that applies the queue, ``repaired``.
+    A record that cannot be written (the execution no longer reported by the broker, say) is
+    journaled and alerted; the guard keeps refusing every order while the two positions differ."""
+    now = service.clock()
+    written, problems = [], []
+    for row in service.coordinator.store.attributions():
+        pair = {"exec_id": row["broker_exec_id"], "idea_id": row["idea_id"]}
+        try:
+            status = service.broker.record_allocation(
+                **pair, shares=int(row["quantity"]), request_id=row["request_id"])
+        except Exception as exc:  # noqa: BLE001 - journaled and alerted; the guard holds
+            problems.append(f"{pair['exec_id']} to idea {pair['idea_id']}: "
+                            f"{type(exc).__name__}: {exc}")
+            continue
+        if status == "RECORDED":
+            rec = {**pair, "shares": int(row["quantity"]), "request_id": row["request_id"],
+                   "core_at": row["at"],
+                   "repaired": datetime.fromisoformat(row["at"]) < service.started_at}
+            service.store.event(now, ALLOCATION_JOURNALED, **rec)
+            written.append(rec)
+    if (service.store.get(ALLOCATION_KEY) or []) != problems:
+        service.store.put(ALLOCATION_KEY, problems, now)
+        if problems:
+            service.store.event(now, ALLOCATION_NOT_JOURNALED, problems=problems)
+    keep = set()
+    if problems:
+        keep.add(ALLOCATION_ALERT)
+        service.alerter.raise_(ALLOCATION_ALERT, N.EXECUTION_EXCEPTION,
+                               "Sale by hand attributed but not in the campaign journal",
+                               "; ".join(problems) + ". The ledger has it; the campaign journal "
+                               "does not, so the guard refuses every order of the session while "
+                               "the broker's position differs from what the journal implies.",
+                               now)
+    service.alerter.sweep(ALLOCATION_ALERT, keep, now)
+    return written
 
 
 def _held(action, code: str):
@@ -230,7 +339,7 @@ def record_reconciliation(service, rec, now: datetime) -> None:
 
 
 # ---------------------------------------------------------------------------- the exposure halt
-def protection_gaps(service) -> tuple[list[str], list[str]]:
+def protection_gaps(service, listed: dict | None = None) -> tuple[list[str], list[str]]:
     """THE OWNER'S POINT 4 (DECIDED 89), each held idea as what it holds and what is missing, in two
     lists. STOPS: every held idea whose stop is not confirmed: not WORKING at the broker as the
     broker lists it now (an order the broker did not list is unknown to the core,
@@ -244,7 +353,8 @@ def protection_gaps(service) -> tuple[list[str], list[str]]:
     held = [p for p in store.positions() if p.quantity > 0]
     if not held:
         return [], []
-    listed = {o.order_ref: o for o in service.broker.open_orders()}
+    if listed is None:
+        listed = {o.order_ref: o for o in service.broker.open_orders()}
     open_exc = store.exceptions(open_only=True)
     kept = service.store.get(STOP_KEPT_KEY) or {}  # stops kept for a stale quote, and why
     exits = {r.order_ref: r.idea_id for r in store.orders() if r.role.value == "EXIT"}
@@ -290,15 +400,26 @@ def _listed(listed: dict, ref: str | None, cover: int) -> bool:
             and o.side == OrderSide.SELL and o.remaining >= cover)
 
 
-def exposure_problem(service) -> str | None:
-    """Why no opening and no addition may be sent now in ANY idea of the session (``EXPOSURE_HALT``
-    and what is held and missing: a stop), or None. Fails closed: protection that cannot be read is
-    unconfirmed."""
+def exposure_problem(service, *, read: bool = False) -> str | None:
+    """Why no opening and no addition may be sent now in ANY idea of the session, or None: a held
+    idea's stop not confirmed (``EXPOSURE_HALT`` and what is held and missing); a sale by hand not
+    settled (``HAND_HALT``, ``hand_sales``). Fails closed: protection that cannot be read is
+    unconfirmed. ``read``: the broker's position read now (each cycle); without it (the binding's
+    check before every BUY) the position the campaign journal implies stands for it (the guard
+    refuses every order while the two differ)."""
     try:
-        stops, _ = protection_gaps(service)
+        listed = {o.order_ref: o for o in service.broker.open_orders()}
+        stops, _ = protection_gaps(service, listed)
+        hand = hand_sales(service, listed, read=read)
     except Exception as exc:  # noqa: BLE001 - any failed read: nothing is confirmed
         return f"{EXPOSURE_HALT}: the protection could not be read ({type(exc).__name__})"
-    return f"{EXPOSURE_HALT}: {'; '.join(stops)}" if stops else None
+    parts = [f"{EXPOSURE_HALT}: {'; '.join(stops)}"] if stops else []
+    if hand["problem"]:
+        parts.append(f"{HAND_HALT}: {hand['problem']}")
+    over = excess_sells(service, listed, hand)
+    if over["excess"] > 0:
+        parts.append(f"{SELLS_HALT}: {over['problem']}")
+    return "; ".join(parts) or None
 
 
 def refresh_exposure_halt(service, now: datetime) -> str | None:
@@ -320,7 +441,11 @@ def refresh_exposure_halt(service, now: datetime) -> str | None:
             service.store.event(now, STOP_KEPT, **r)
             kept[r["stop_ref"]] = r["why"]
         service.store.put(STOP_KEPT_KEY, kept, now)
-    problem = exposure_problem(service)
+    with contextlib.suppress(Exception):  # unreadable: the halt below fails closed and says so
+        settle_hand_sales(service, now)
+    with contextlib.suppress(Exception):
+        alert_excess_sells(service, now)
+    problem = exposure_problem(service, read=True)
     broker.exposure_halt = problem
     before = service.store.get(EXPOSURE_KEY)
     if problem != before:
@@ -352,11 +477,302 @@ def refresh_exposure_halt(service, now: datetime) -> str | None:
                                "the interpreter's book: the bot does not act on it again (a later "
                                "close, stop change or target change of it is held), and no "
                                "instruction can set a new target for it. Sell the shares by hand "
-                               "in TWS when you want them sold, then stop the service (no "
-                               "operator tool settles the ledger in paper mode); until then the "
-                               "stop protects them.", now)
+                               "in TWS when you want them sold, by the runbook (docs/RUNTIME.md, "
+                               "paper portfolio mode, a sale by hand: the HALT first, the stop "
+                               "reduced or cancelled, the sale, its attribution the same day); "
+                               "until then the stop protects them.", now)
     service.alerter.sweep(TARGET_ALERT, keep, now)
     return problem
+
+
+# ------------------------------------------------------------------ the halt for a sale by hand
+ATTRIBUTED_PREFIX = "ATTRIBUTED:"  # the execution core's fill id for an attribution
+HAND_KEY = "paper_portfolio_sales_by_hand"
+HAND_SEEN = "PAPER_PORTFOLIO_SALE_BY_HAND_SEEN"
+HAND_SETTLED = "PAPER_PORTFOLIO_SALE_BY_HAND_SETTLED"
+HAND_HALT = "PORTFOLIO_SALE_BY_HAND_NOT_SETTLED"
+HAND_ALERT = "PORTFOLIO:SALE_BY_HAND"
+HAND_NOTE = "sold by hand in TWS under the paper HALT"
+
+
+def attribute_command(idea_id: str, executions: dict[str, int]) -> str:
+    """The exact operator command that queues the attribution (``tb_operator.py attribute``)."""
+    from tradingbot.execution import operator_catalog as cat
+    return (f"PYTHONPATH=src python scripts/tb_operator.py --config <paper runtime config> "
+            f"attribute {idea_id} {cat.executions_text(executions)} --note \"{HAND_NOTE}\" "
+            f"--confirm \"{cat.attribute_phrase(idea_id, executions)}\"")
+
+
+def _queue(service) -> list[dict]:
+    """The operator queue's requests (read only; none when there is no queue or it is unreadable:
+    the halt does not depend on it, only the alert's words do)."""
+    from tradingbot.runtime.operator_actions import ATTRIBUTE, OperatorQueue
+    path = Path(service.config.operator_db)
+    if not path.exists():
+        return []
+    try:
+        return [r for r in OperatorQueue(path).requests() if r["action"] == ATTRIBUTE]
+    except Exception:  # noqa: BLE001 - the words only
+        return []
+
+
+def hand_sales(service, listed: dict, *, read: bool) -> dict:
+    """THE HALT FOR A SALE BY HAND (DECIDED 94). From the moment the session sees an execution in
+    its contract that is not the experiment's own (``hand_executions``: today's and every one
+    received live; one journaled earlier stays known, ``HAND_KEY``) until it is SETTLED: allotted
+    in full to the experiment's ideas by the owner's attribution (the execution core's), AND the
+    four agree: the ledger in the contract, the position the campaign journal implies, the broker's
+    position and the remaining stops (each held idea's stop listed working for what it holds less
+    its exits in flight). While an attribution is queued and not applied, refused, or not queued,
+    the halt holds and ``problem`` says why and what the owner types. A purchase by hand is not
+    covered (no idea can be allotted it): it holds the halt. Returns the state (``problem`` None
+    when nothing is unsettled); reads the operator queue for the words only."""
+    broker, core = service.broker, service.coordinator.store
+    pos = broker.position_agreement(read=read)
+    implied = pos["implied"]
+    at_broker = pos["broker"] if read else implied
+    known = service.store.get(HAND_KEY) or {}
+    seen = {e["exec_id"]: e for e in broker.hand_executions()}
+    execs = {k: {**v, "reported": k in seen} for k, v in known.items()}
+    for k, e in seen.items():
+        execs.setdefault(k, {"side": e["side"], "shares": str(e["shares"]), "time": e["time"],
+                             "settled_at": None, "reported": True})
+    held = [p for p in core.positions() if p.quantity > 0 and p.symbol == pos["symbol"]]
+    ledger = sum(int(p.quantity) for p in held)
+    exits = {r.order_ref: r.idea_id for r in core.orders() if r.role.value == "EXIT"}
+    stops = {}
+    for p in held:
+        cover = int(p.quantity) - sum(int(o.remaining) for ref, o in listed.items()
+                                      if exits.get(ref) == p.idea_id and _listed(listed, ref, 0))
+        s = listed.get(p.stop_ref) if p.stop_ref else None
+        stops[p.idea_id] = {"holds": int(p.quantity), "cover": cover,
+                            "stop": int(s.remaining) if s is not None and _listed(
+                                listed, p.stop_ref, 0) else 0}
+    state = {"symbol": pos["symbol"], "ledger": ledger,
+             "implied": None if implied is None else int(implied),
+             "broker": None if at_broker is None else int(at_broker), "stops": stops,
+             "executions": execs, "unsettled": [], "problem": None}
+    open_ = {k: v for k, v in execs.items() if v.get("settled_at") is None}
+    if not open_:
+        return state
+    queue = _queue(service)
+    words = []
+    for ex_id, e in sorted(open_.items()):
+        shares = int(Decimal(e["shares"]))
+        if e["side"] != "SELL":
+            words.append(f"a PURCHASE by hand of {shares} (execution {ex_id}): not covered (no "
+                         "idea can be allotted a purchase); the session cannot continue with this "
+                         "campaign's state (docs/RUNTIME.md, paper portfolio mode, a sale by hand)")
+            state["unsettled"].append(ex_id)
+            continue
+        left = shares - int(core.attributed_quantity(ex_id))
+        if left <= 0:
+            continue
+        state["unsettled"].append(ex_id)
+        mine = [r for r in queue if ex_id in (r.get("outcome") or "")]
+        last = mine[-1] if mine else None
+        if not e["reported"]:
+            how = ("the broker no longer reports it (an execution is reported on its own day "
+                   "only): it can no longer be attributed (EXECUTION_NOT_AT_BROKER). The ledger "
+                   "keeps those shares, the count counts no idea held in the contract, and the "
+                   "guard refuses every order of the session. Nothing in the product settles it: "
+                   "the way out is a new campaign: flatten the contract by hand in TWS (cancel "
+                   "the session's orders, sell what is held), then on a later day start with a "
+                   "fresh state directory and a fresh campaign journal (docs/RUNTIME.md, paper "
+                   "portfolio mode, a sale by hand)")
+        elif last is not None and last["status"] is None:
+            how = (f"its attribution is queued (request {last['id']}) and is applied in the first "
+                   "cycle the service runs: remove the HALT (the service stopped, then started)")
+        else:
+            cmds = "; ".join(f"for idea {p.idea_id} (its stop {p.stop_ref}, its target "
+                             f"{p.target_ref or 'none'}): "
+                             f"{attribute_command(p.idea_id, {ex_id: n})}"
+                             for p in held if (n := min(left, int(p.quantity))) > 0)
+            refused = (f"its attribution (request {last['id']}) was REFUSED: "
+                       f"{', '.join(last['reasons'])}; " if last is not None
+                       and last["status"] == "REFUSED" else "")
+            how = (f"{refused}set the HALT (if it is not set); reduce or cancel the stop and the "
+                   "target of the idea you sold by the shares sold; attribute it TODAY (the broker "
+                   f"reports an execution on its own day only) with: {cmds}")
+        words.append(f"a sale by hand of {shares} (execution {ex_id}), {left} not attributed: "
+                     f"{how}")
+    agree = (ledger == state["broker"] == state["implied"]
+             and all(v["stop"] == max(v["cover"], 0) for v in stops.values()))
+    if not words and not agree:
+        words.append(
+            f"the sale by hand is attributed; waiting for the ledger ({ledger}), the campaign "
+            f"journal ({state['implied']}), the broker's position ({state['broker']}) and the "
+            "remaining stops (" + ", ".join(f"idea {i}: stop {v['stop']} for {v['cover']}"
+                                            for i, v in stops.items()) + ") to agree")
+    state["agree"] = agree
+    state["problem"] = "; ".join(words) or None
+    return state
+
+
+def settle_hand_sales(service, now: datetime) -> dict:
+    """Each cycle (``refresh_exposure_halt``, the broker's position read now): every new sale by
+    hand journaled when first seen (``HAND_SEEN``) and remembered; once none is unsettled and the
+    four agree, each open one is marked settled and ``HAND_SETTLED`` journals what lifted the halt
+    (the four, side by side)."""
+    listed = {o.order_ref: o for o in service.broker.open_orders()}
+    state = hand_sales(service, listed, read=True)
+    known = dict(service.store.get(HAND_KEY) or {})
+    changed = False
+    for k, e in state["executions"].items():
+        if k not in known:
+            known[k] = {key: e[key] for key in ("side", "shares", "time", "settled_at")}
+            service.store.event(now, HAND_SEEN, exec_id=k, side=e["side"], shares=e["shares"],
+                                time=e["time"])
+            changed = True
+    open_ = sorted(k for k, e in known.items() if e.get("settled_at") is None)
+    if open_ and state["problem"] is None:
+        for k in open_:
+            known[k] = {**known[k], "settled_at": now.isoformat()}
+        service.store.event(now, HAND_SETTLED, executions=open_, ledger=state["ledger"],
+                            journal_implied=state["implied"], broker=state["broker"],
+                            stops={i: v["stop"] for i, v in state["stops"].items()})
+        changed = True
+    if changed:
+        service.store.put(HAND_KEY, known, now)
+    keep = set()
+    if state["problem"] is not None:
+        keep.add(HAND_ALERT)
+        service.alerter.raise_(HAND_ALERT, N.EXECUTION_EXCEPTION,
+                               "Sale by hand not settled: no new exposure",
+                               f"{state['problem']}. No opening and no addition in any idea of "
+                               "the session until it is attributed and the ledger, the campaign "
+                               "journal, the broker's position and the remaining stops agree.",
+                               now)
+    service.alerter.sweep(HAND_ALERT, keep, now)
+    return state
+
+
+# ------------------------------------------------------------------ sales above the position
+SELLS_HALT = "PORTFOLIO_SELLS_EXCEED_POSITION"
+SELLS_ALERT = "PORTFOLIO:SELLS_EXCEED_POSITION"
+SELLS_SEEN = "PAPER_PORTFOLIO_SELLS_EXCEED_POSITION"
+SELLS_KEY = "paper_portfolio_sells_exceed"
+
+
+def _sell_left(listed: dict, ref: str | None) -> int:
+    """What the order ``ref`` may still sell as the broker lists it (0: not a working sale); a
+    child of an entry still working sells at most what that entry has filled."""
+    o = listed.get(ref) if ref else None
+    if o is None or not o.working or o.side != OrderSide.SELL:
+        return 0
+    parent = listed.get(o.parent_ref) if o.parent_ref else None
+    if parent is not None and parent.working:
+        return min(int(o.remaining), int(parent.filled_quantity))
+    return int(o.remaining)
+
+
+def _resized(core, ref: str | None) -> str:
+    """The core's last resize of the protective order ``ref`` (done or refused), in words."""
+    if not ref:
+        return ""
+    for e in reversed(core.journal(ref)):
+        if e.event == "PROTECTIVE_RESIZED":
+            return (f" (resized by the bot from {e.detail.get('before')} to "
+                    f"{e.detail.get('after')} at {e.at.isoformat(timespec='seconds')}: it sizes "
+                    "protection to its ledger, which holds the shares sold by hand until they are "
+                    "attributed)")
+        if e.event == "PROTECTIVE_RESIZED_FAILED":
+            return f" (the bot's resize of it was refused at {e.at.isoformat(timespec='seconds')})"
+    return ""
+
+
+def excess_sells(service, listed: dict, hand: dict) -> dict:
+    """THE WRONG ORDER (DECIDED 94, the lead's item 4): the experiment's working sales in the
+    session's contract (an entry's stop and target counted once: one cancels the other; its exits
+    in flight added) against the broker's position (``hand``: ``hand_sales``' state; the journal's
+    implied position when the broker was not read). Above it, if they all executed the account
+    would be short: ``excess`` and ``problem`` name the orders and what to do in TWS (reduce or
+    cancel which order by how much). Reads nothing itself."""
+    core = service.coordinator.store
+    at_broker = hand["broker"]
+    exits: dict[str, list[str]] = defaultdict(list)
+    for r in core.orders():
+        if r.role.value == "EXIT":
+            exits[r.idea_id].append(r.order_ref)
+    ideas, refs = [], set()
+    # the review's C3: a stop and target count once only as a CONFIRMED pair (the broker's listing
+    # echoed their common group with the pinned type, as the guard nets them); else each in full
+    groups = service.broker.confirmed_groups()
+    for p in core.positions():
+        if p.symbol != hand["symbol"]:
+            continue
+        s, t = _sell_left(listed, p.stop_ref), _sell_left(listed, p.target_ref)
+        x = sum(_sell_left(listed, ref) for ref in exits.get(p.idea_id, ()))
+        refs |= {p.stop_ref, p.target_ref, *exits.get(p.idea_id, ())}
+        pair = bool(groups.get(p.stop_ref)) and groups.get(p.stop_ref) == groups.get(
+            p.target_ref)
+        if s or t or x:
+            ideas.append({"idea": p.idea_id, "holds": int(p.quantity), "stop_ref": p.stop_ref,
+                          "stop": s, "target_ref": p.target_ref, "target": t, "exits": x,
+                          "pair": pair, "sells": (max(s, t) if pair else s + t) + x})
+    others = {ref: n for ref in listed if ref not in refs and (n := _sell_left(listed, ref))}
+    total = sum(i["sells"] for i in ideas) + sum(others.values())
+    excess = 0 if at_broker is None else max(total - at_broker, 0)
+    out = {"total": total, "broker": at_broker, "excess": excess, "ideas": ideas,
+           "others": others, "problem": None}
+    if not excess:
+        return out
+    named = "; ".join(
+        f"idea {i['idea']} (its ledger holds {i['holds']}): stop {i['stop_ref']} for {i['stop']}"
+        f"{_resized(core, i['stop_ref'])}, target {i['target_ref']} for {i['target']}"
+        f"{_resized(core, i['target_ref'])}"
+        + ("" if i["pair"] or not (i["stop"] and i["target"]) else
+           " (not listed as one-cancels-all with block: counted apart)")
+        + (f", exits in flight {i['exits']}"
+                                                  if i["exits"] else "")
+        for i in ideas) + "".join(f"; order {ref} for {n} (not the bot's protection)"
+                                  for ref, n in others.items())
+    unsettled = [k for k in hand["unsettled"] if hand["executions"][k]["side"] == "SELL"]
+    over = [i for i in ideas if i["sells"] > i["holds"]]
+    if unsettled:
+        todo = (f"reduce the stop AND the target of the idea you sold by hand by the shares sold "
+                f"(in all {excess} too many here), or cancel both if you sold all it held; then "
+                "attribute the sale (the alert \"Sale by hand not settled\" gives the command)")
+    elif over:
+        todo = "; ".join(
+            (f"cancel idea {i['idea']}'s stop {i['stop_ref']} and target {i['target_ref']}"
+             if i["holds"] == 0 else
+             f"reduce idea {i['idea']}'s stop {i['stop_ref']} from {i['stop']} to {i['holds']} and "
+             f"its target {i['target_ref']} from {i['target']} to {i['holds']}")
+            for i in over)
+        todo += (" (the bot reduces a target itself in its next cycle, but not a stop larger than "
+                 "the position leaves room for: its check before any change of a stop refuses it; "
+                 "reduce the stop in TWS)")
+    else:
+        todo = (f"the ledger holds more than the broker's {at_broker}: a sale outside the bot not "
+                "seen by this session; see docs/RUNTIME.md (paper portfolio mode, a sale by hand)")
+    out["problem"] = (f"the session's working sales ({total}) exceed the broker's position "
+                      f"({at_broker}) by {excess}: {named}. If they all executed, the account "
+                      f"would be short {excess}. In TWS: {todo}")
+    return out
+
+
+def alert_excess_sells(service, now: datetime) -> dict:
+    """Each cycle (``refresh_exposure_halt``, the broker's position read now): the wrong order
+    alerted while it lasts (``SELLS_ALERT``) and journaled when it starts, changes and ends. It
+    holds new exposure through ``exposure_problem``. Sends nothing."""
+    listed = {o.order_ref: o for o in service.broker.open_orders()}
+    over = excess_sells(service, listed, hand_sales(service, listed, read=True))
+    state = None if not over["excess"] else {"excess": over["excess"], "total": over["total"],
+                                              "broker": over["broker"]}
+    if service.store.get(SELLS_KEY) != state:
+        service.store.put(SELLS_KEY, state, now)
+        service.store.event(now, SELLS_SEEN, **(state or {"excess": 0}),
+                            detail=over["problem"] or "")
+    keep = set()
+    if over["excess"]:
+        keep.add(SELLS_ALERT)
+        service.alerter.raise_(SELLS_ALERT, N.UNPROTECTED_POSITION,
+                               "Working sales exceed the position: act in TWS",
+                               f"{over['problem']}. No opening and no addition in any idea of "
+                               "the session until they agree.", now)
+    service.alerter.sweep(SELLS_ALERT, keep, now)
+    return over
 
 
 # ---------------------------------------------------------------------------- the count
@@ -377,12 +793,15 @@ def count_round_trips(state_dir: str | Path) -> dict:
     the broker agreeing (no blocking discrepancy). For each, which of the owner's four kinds it
     included: an OVERLAPPING idea (another idea held at the same time, any family), a REDUCTION (a
     partial exit filled), an AMENDMENT (a stop or target change applied at the broker), a RECONNECT
-    (a service restart or a broker reconnect while it was held). Counts only: no level, no account,
-    no post."""
+    (a service restart or a broker reconnect while it was held). An idea ENDED OR REDUCED BY THE
+    OWNER'S ATTRIBUTION of a sale by hand (DECIDED 94: a fill ``ATTRIBUTED:<execution>:<idea>``)
+    is a MANUAL INTERVENTION: reported on its own line, never among the completed round trips.
+    Counts only: no level, no account, no post."""
     state = Path(state_dir)
     ex, rt = _ro(state / "execution.sqlite3"), _ro(state / "runtime.sqlite3")
     try:
-        fills = ex.execute("SELECT f.idea_id, f.role, f.side, f.quantity, f.executed_at, "
+        fills = ex.execute("SELECT f.exec_id, f.idea_id, f.role, f.side, f.quantity, "
+                           "f.executed_at, "
                            "i.action FROM exec_fills f LEFT JOIN exec_orders o "
                            "ON o.order_ref = f.order_ref LEFT JOIN exec_intents i "
                            "ON i.order_ref = o.intent_ref ORDER BY f.executed_at").fetchall()
@@ -395,16 +814,19 @@ def count_round_trips(state_dir: str | Path) -> dict:
     life: dict[str, dict] = {}
     for f in fills:
         idea = life.setdefault(f["idea_id"], {"held": 0, "start": None, "end": None,
-                                              "reduction": False, "exit": None})
+                                              "reduction": False, "exit": None, "manual": False})
         signed = f["quantity"] if f["role"] == "ENTRY" else -f["quantity"]
         if idea["start"] is None and f["role"] == "ENTRY":
             idea["start"] = _t(f["executed_at"])
         idea["held"] += signed
+        by_hand = str(f["exec_id"]).startswith(ATTRIBUTED_PREFIX)  # the owner's attribution
+        idea["manual"] |= by_hand
         if f["role"] == "EXIT" and f["action"] == "REDUCE":
             idea["reduction"] = True
         if idea["held"] <= 0 and idea["start"] is not None:
             idea["end"] = _t(f["executed_at"])
-            idea["exit"] = {"EXIT": "publisher", "STOP": "stop", "TARGET": "target"}.get(
+            idea["exit"] = "a sale by hand (attributed)" if by_hand else {
+                "EXIT": "publisher", "STOP": "stop", "TARGET": "target"}.get(
                 f["role"], f["role"].lower())
     amended = {r["idea_id"] for r in intents if r["action"] == "MODIFY" and r["state"] == "APPLIED"}
     restarts = [_t(e["at"]) for e in events if (e["event"] == "SERVICE_START" and json.loads(
@@ -434,13 +856,13 @@ def count_round_trips(state_dir: str | Path) -> dict:
             "amendment": idea_id in amended,
             "reconnect": any(start <= t <= stop for t in restarts),
         }
-        completed = bool(flat and agreed)
+        completed = bool(flat and agreed) and not idea["manual"]
         # held in the ledger while the broker holds less of the contract: ended outside the bot
         # (a sale by hand, say). Never counted, and never shown as simply open.
         disagrees = not flat and pos is not None and pos["symbol"] in above
         out_rows.append({"family": family, "completed": completed,
                          "ended_by": idea["exit"] if flat else None, "disagrees": disagrees,
-                         **{k: bool(v) for k, v in kinds.items()}})
+                         "manual": idea["manual"], **{k: bool(v) for k, v in kinds.items()}})
         if completed:
             per_family[family]["completed"] += 1
             for k in KINDS:
@@ -449,8 +871,33 @@ def count_round_trips(state_dir: str | Path) -> dict:
     return {"target": TARGET_ROUND_TRIPS, "completed": done,
             "remaining": max(TARGET_ROUND_TRIPS - done, 0),
             "disagreeing": sum(r["disagrees"] for r in out_rows),
+            "manual_interventions": sum(r["manual"] for r in out_rows),
             "per_family": {f: dict(v) for f, v in sorted(per_family.items())},
             "ideas": out_rows}
+
+
+def held_ideas(state_dir: str | Path) -> list[dict]:
+    """READS ONLY the runtime state directory's execution journal: each idea the ledger holds, what
+    it holds and the references of its stop and target (the order reference TWS shows ends with
+    them), for the owner's attribution of a sale by hand. No level, no account."""
+    ex = _ro(Path(state_dir) / "execution.sqlite3")
+    try:
+        rows = ex.execute("SELECT idea_id, quantity, stop_ref, target_ref FROM exec_positions "
+                          "WHERE quantity > 0 ORDER BY idea_id").fetchall()
+    finally:
+        ex.close()
+    return [dict(r) for r in rows]
+
+
+def render_held(ideas: list[dict]) -> str:
+    if not ideas:
+        return "no idea is held"
+    lines = []
+    for r in ideas:
+        lines.append(f"idea {r['idea_id']}.")
+        lines.append(f"  holds {r['quantity']}; its stop's reference ends with {r['stop_ref']}; "
+                     f"its target's with {r['target_ref'] or 'none (no target)'}")
+    return "\n".join(lines)
 
 
 def render_count(report: dict) -> str:
@@ -458,10 +905,14 @@ def render_count(report: dict) -> str:
     (the documents' rule: never a market's name beside two or more numbers in one sentence)."""
     lines = [(f"completed round trips: {report['completed']} of {report['target']} "
               f"({report['remaining']} to go)")]
+    if report.get("manual_interventions"):
+        lines.append(f"  MANUAL INTERVENTIONS, never counted: {report['manual_interventions']} "
+                     "idea(s) ended or reduced by a sale by hand the owner attributed")
     if report.get("disagreeing"):
         lines.append(f"  NOT COUNTED: {report['disagreeing']} idea(s) the ledger still holds while "
-                     "the broker does not (ended outside the bot, a sale by hand?); nothing in "
-                     "paper mode settles the ledger: the campaign cannot count them")
+                     "the broker does not (ended outside the bot, a sale by hand?): attributed "
+                     "the same day, each becomes a manual intervention; after that day nothing "
+                     "settles it (docs/RUNTIME.md, paper portfolio mode, a sale by hand)")
     for family, row in report["per_family"].items():
         lines.append(f"  family {family}.")
         lines.append("    " + "; ".join([f"completed: {row['completed']}",
@@ -469,6 +920,9 @@ def render_count(report: dict) -> str:
     for n, r in enumerate(report["ideas"], 1):
         kinds = ", ".join(k for k in KINDS if r[k]) or "none of the four"
         state = (f"completed, ended by {r['ended_by']}" if r["completed"]
+                 else ("a manual intervention, not counted: ended by a sale by hand (attributed)"
+                       if r["ended_by"] else "a manual intervention, not counted: reduced by a "
+                       "sale by hand (attributed)") if r.get("manual")
                  else "flat, not yet reconciled" if r["ended_by"]
                  else "held by the ledger, not by the broker: not counted"
                  if r.get("disagrees") else "open")
@@ -477,11 +931,13 @@ def render_count(report: dict) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["EXPOSURE_HALT", "EXPOSURE_HALTED", "EXPOSURE_LIFTED", "KINDS", "PROTECTION_EXCEPTIONS",
-           "RECONCILED", "SIZED", "SIZE_HELD", "SIZE_ZERO", "STOP_KEPT", "TARGET_ALERT",
-           "TARGET_NOT_REPLACED",
-           "TARGET_ROUND_TRIPS", "anchor_limits",
-           "count_round_trips", "exposure_problem", "hand_close_limit", "idea_flat",
-           "protection_gaps",
-           "record_reconciliation",
-           "refresh_exposure_halt", "render_count", "size_openings"]
+__all__ = ["ALLOCATION_ALERT", "ALLOCATION_JOURNALED", "ALLOCATION_NOT_JOURNALED",
+           "EXPOSURE_HALT", "EXPOSURE_HALTED", "EXPOSURE_LIFTED", "HAND_ALERT", "HAND_HALT",
+           "HAND_SEEN", "HAND_SETTLED", "KINDS", "PROTECTION_EXCEPTIONS", "RECONCILED",
+           "SELLS_ALERT", "SELLS_HALT", "SELLS_SEEN", "SIZED", "SIZE_HELD", "SIZE_ZERO",
+           "STOP_KEPT", "TARGET_ALERT", "TARGET_NOT_REPLACED", "TARGET_ROUND_TRIPS",
+           "alert_excess_sells", "anchor_limits", "attribute_command", "attributions_applied",
+           "attributions_waiting", "count_round_trips", "excess_sells", "exposure_problem",
+           "hand_close_limit", "hand_sales", "held_ideas", "idea_flat", "journal_allocations",
+           "protection_gaps", "record_reconciliation", "refresh_exposure_halt", "render_count",
+           "render_held", "settle_hand_sales", "size_openings"]
