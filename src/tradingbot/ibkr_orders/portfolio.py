@@ -440,10 +440,20 @@ def frame_ceiling_problem(order_type: str, quantity, price, rules: PortfolioRule
 
 
 def runaway_problem(rules: PortfolioRules, submitted_at: Sequence[str],
-                    at: datetime) -> str | None:
+                    at: datetime, *, sent_monotonic: Sequence[float] = (),
+                    monotonic_at: float | None = None) -> str | None:
     """THE RUNAWAY STOP (not a submission cap): one more submission at ``at`` would make more than
-    ``runaway_per_minute`` in the last 60 seconds or ``runaway_per_day`` in the last 24 hours (the
-    journal's own times). A time that cannot be read counts as ``at`` (fail closed)."""
+    ``runaway_per_minute`` in the last 60 seconds or ``runaway_per_day`` in the last 24 hours. A
+    time that cannot be read counts as ``at`` (fail closed).
+
+    THE WINDOW'S CLOCKS (the review's D4): the campaign journal's own wall times count every frame
+    of every process of the campaign, as before; and the frames THIS session sent are counted
+    again on the MONOTONIC clock (``sent_monotonic`` against ``monotonic_at``), which no change
+    of the wall clock moves. The larger count decides: a jump of the wall clock forward cannot let
+    this session's frames out of the window, and a jump back makes the journal's times future
+    ones, which count (a negative age is inside the window). Across a restart or a reconnect only
+    the journal's wall times remain (no monotonic time survives a process, and the broker gives no
+    time per submission)."""
     minute = day = 1  # the one about to be sent
     for sent in submitted_at:
         try:
@@ -455,6 +465,10 @@ def runaway_problem(rules: PortfolioRules, submitted_at: Sequence[str],
             minute += 1
         if age < 86400:
             day += 1
+    if monotonic_at is not None:
+        mono_minute = 1 + sum(1 for t in sent_monotonic if monotonic_at - t < 60)
+        mono_day = 1 + sum(1 for t in sent_monotonic if monotonic_at - t < 86400)
+        minute, day = max(minute, mono_minute), max(day, mono_day)
     if minute > rules.runaway_per_minute:
         return (f"{RUNAWAY}: {minute} submissions in 60 seconds would exceed "
                 f"{rules.runaway_per_minute}")

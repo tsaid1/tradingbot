@@ -116,6 +116,22 @@ def hand_close_limit(broker, coordinator, runtime_store=None) -> None:
     broker.idea_flat = lambda ref: idea_flat(coordinator, broker, ref)
     broker.reduction_pending = lambda ref: reduction_pending(coordinator, ref)
     broker.protection_note = lambda: runaway_note(coordinator, broker)
+    broker.idea_holdings = lambda ref: idea_holdings(coordinator, ref)
+
+
+def idea_holdings(coordinator, order_ref: str) -> tuple[Decimal, Decimal] | None:
+    """THE NARROW RETRY PER IDEA (the review's D5): what the idea of the order ``order_ref`` holds
+    in the core's ledger (its order rows name the idea) and what every OTHER idea of its contract
+    holds; None when the order's idea is not known."""
+    idea = {r.order_ref: r.idea_id for r in coordinator.store.orders()}.get(order_ref)
+    positions = coordinator.store.positions()
+    mine = next((p for p in positions if p.idea_id == idea), None) if idea else None
+    if mine is None:
+        return None
+    con = _con_id(mine)
+    others = sum((Decimal(p.quantity) for p in positions
+                  if p.idea_id != idea and _con_id(p) == con), Decimal(0))
+    return Decimal(mine.quantity), others
 
 
 def runaway_note(coordinator, broker) -> str:
@@ -324,6 +340,7 @@ def size_openings(service, post, mapped: ParsedPost, decisions, quotes, now: dat
         problem = halt
     held_codes: dict[str, str] = {}
     sized: dict[str, list[tuple[str, int, int, dict]]] = defaultdict(list)
+    ideas_of: dict[str, tuple] = {}  # an addition's idea as found (held, average, stop): D1
     positions = open_buys = None
     for a in wanted:
         d = by_id[a.action_id]
@@ -343,12 +360,14 @@ def size_openings(service, post, mapped: ParsedPost, decisions, quotes, now: dat
         stated = _dec(a.entry_reference)
         entry = max(ask, stated) if stated is not None else ask  # the limit is never above this
         idea_held, idea_avg, stop = 0, None, _dec(a.stop_price)
+        idea_facts = None
         if a.action == Action.ADD:
             pos = service.coordinator.store.position(a.idea_reference or "")
             if pos is None or pos.quantity <= 0:  # the review's D2: held outright, never sized
                 held_codes[a.action_id] = ADD_NOT_HELD  # as a fresh opening
                 continue
             idea_held, idea_avg, stop = pos.quantity, _dec(pos.avg_price), _dec(pos.stop_price)
+            idea_facts = (Decimal(idea_held), idea_avg, stop)  # for the guard's own bounds (D1)
         if positions is None:  # one read of each for the post
             positions = broker.positions()
             open_buys = [o for o in broker.open_orders() if o.side.value == "BUY"]
@@ -375,6 +394,8 @@ def size_openings(service, post, mapped: ParsedPost, decisions, quotes, now: dat
         binding = min(bounds, key=lambda k: bounds[k])
         sized[key].append((a.action_id, units, idea_held,
                            {"action": a.action.value, "bounds": bounds, "binding": binding}))
+        if idea_facts is not None:
+            ideas_of[a.action_id] = idea_facts
     actions = []
     for a in mapped.actions:
         code = held_codes.get(a.action_id)
@@ -393,7 +414,7 @@ def size_openings(service, post, mapped: ParsedPost, decisions, quotes, now: dat
         for action_id, _, _, report in rows:
             ref = order_ref_for(post.source_id, post.revision, action_id)
             evidence = {"action_id": action_id, "family": q.terms.family, **report}
-            broker.record_size(ref, units, evidence)
+            broker.record_size(ref, units, evidence, idea=ideas_of.get(action_id))
             service.store.event(now, SIZED, order_ref=ref, units=units, **evidence)
     return ParsedPost(actions=actions, summary=mapped.summary), quotes
 
@@ -546,7 +567,9 @@ def refresh_exposure_halt(service, now: datetime) -> str | None:
     if reports or gone:
         service.store.put(STOP_KEPT_KEY, kept, now)
     alert_protection_refused(service, now)
-    journal_evidence(service, now)
+    # the first session's evidence is NOT journaled here (the review's round 7): the paper cycle's
+    # end and start journal it (``journal_evidence``), so that nothing it does can keep the checks
+    # below from running
     # the review's round 4: the campaign journal's record of every attribution the core holds,
     # idempotent, EVERY cycle (a waiting request no longer blocks the repair of a crash between
     # the core's write and the journal's)
@@ -611,31 +634,63 @@ EVIDENCE_PROBLEM = "PAPER_PORTFOLIO_EVIDENCE_PROBLEM"
 
 def journal_evidence(service, now: datetime) -> None:
     """THE FIRST SESSION'S EVIDENCE (the review's C10; item 10): every passing check the binding
-    kept in memory since the last refresh, journaled now (after the decisions, so it never delays
-    one), one event per kind (``EVIDENCE``), each naming its idea and its contract. No alert."""
-    take = getattr(service.broker, "take_evidence_reports", None)
-    for r in (take() if callable(take) else []):
-        fields = {k: v for k, v in r.items() if k != "kind"}
-        service.store.event(now, EVIDENCE[r["kind"]], idea_id=_evidence_idea(service, r),
-                            **fields)
-    problems = getattr(service.broker, "evidence_problems", None)
-    if problems:  # the delegate's exceptions, swallowed at the core's check (the review's round 6)
-        service.broker.evidence_problems = {}
-        service.store.event(now, EVIDENCE_PROBLEM, counts=dict(problems))
+    kept in memory since the last call, journaled now, at the paper cycle's end and start
+    (``runtime.paper.journal_evidence``; after the decisions, so it never delays one; never in the
+    refresh: the review's round 7), one event per kind (``EVIDENCE``), each naming its idea and its
+    contract. No alert. First the exceptions counted since the last call (``evidence_problems``:
+    the hook's, and this journaling's own, noted by its caller), then the records, each taken once: a record whose journaling raises is PUT BACK
+    on the binding, ahead of any kept since, the others are journaled all the same, and the first
+    exception goes to the caller after them, so that the next call journals what was put back,
+    once (the review's round 7: one raise no longer loses the rest, and a record that can never be
+    journaled holds back no other)."""
+    broker = service.broker
+    problems = dict(getattr(broker, "evidence_problems", None) or {})
+    if problems:  # the exceptions noted since the last call (the review's rounds 6 and 7)
+        service.store.event(now, EVIDENCE_PROBLEM, counts=problems)
+        broker.evidence_problems = {}
+    take = getattr(broker, "take_evidence_reports", None)
+    records = take() if callable(take) else []
+    failed, first = [], None
+    for r in records:
+        try:
+            fields = {k: v for k, v in r.items() if k not in ("kind", "action_idea_reference")}
+            # a close's read: the ledger's idea of the action the core was executing (the review's
+            # rounds 6 and 7), else the order rows
+            idea = (_action_idea(service, r.get("action_idea_reference"))
+                    or _evidence_idea(service, r))
+            service.store.event(now, EVIDENCE[r["kind"]], idea_id=idea, **fields)
+        except Exception as exc:  # noqa: BLE001 - not journaled: put back below, then raised
+            failed.append(r)
+            first = first or exc
+    if failed:
+        broker.put_back_evidence_reports(failed)  # the next call journals them
+        raise first
+
+
+def _action_idea(service, reference: str | None) -> str | None:
+    """The LEDGER's idea of the non-opening the core executed (the review's round 7, shown on the
+    real path). The real action (``event_models.TradeAction``) carries no ``idea_id``: it names the
+    idea under ``idea_reference``, the key by which the core found the position it closed
+    (``ExecutionCoordinator._open_position``) and whose ``idea_id`` the core's intent for that
+    execution records. Read back from the core's ledger; None when the ledger does not hold it."""
+    if not reference:
+        return None
+    pos = service.coordinator.store.position(reference)
+    return pos.idea_id if pos is not None else None
 
 
 def _evidence_idea(service, record: dict) -> str | None:
-    """The idea of an evidence record: the idea whose stop, target or backstop the order is, or
-    whose entry it is, or the core's intent of that reference (an exit); None when none is."""
+    """The idea of an evidence record from the core's ORDER ROWS, which keep every reference's
+    idea (the review's round 6: a stop replaced under a new reference before the refresh still
+    resolves; current positions no longer serve), else the core's intent of that reference (an
+    exit); None when neither knows it."""
     core = service.coordinator.store
-    positions = core.positions()
+    rows = {r.order_ref: r.idea_id for r in core.orders()}
     for ref in (record.get("order_refs") or [record.get("order_ref")]):
         if not ref:
             continue
-        for p in positions:
-            if ref in (p.stop_ref, p.target_ref, p.backstop_ref) or any(
-                    (x or "").startswith(f"{ref}.") for x in (p.stop_ref, p.target_ref)):
-                return p.idea_id
+        if ref in rows:
+            return rows[ref]
         intent = core.intent(ref)
         if intent is not None:
             return intent.idea_id
@@ -1065,7 +1120,13 @@ def alert_excess_sells(service, now: datetime) -> dict:
 
 # ---------------------------------------------------------------------------- the count
 def _ro(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    """READ-ONLY (``mode=ro``: no file is created or written; the review's D6). The runtime's stores
+    keep SQLite's rollback journal (their ``journal_mode`` is ``delete``, not WAL), so a read-only
+    reader needs a shared lock and nothing else; while the service commits it waits up to five
+    seconds (``timeout``) instead of failing at once. A journal a crash left hot cannot be rolled
+    back by a reader: the read is refused (``sqlite3.Error``) until the service's next start
+    recovers the store."""
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -1077,8 +1138,11 @@ def _t(value: str) -> datetime:
 def count_round_trips(state_dir: str | Path) -> dict:
     """READS ONLY the campaign's runtime state directory (its execution journal and its service
     events). A COMPLETED round trip is an idea that was opened (an entry fill), held, and flat again
-    (its ledger at zero after its last fill), followed by a reconciliation that found the ledger and
-    the broker agreeing (no blocking discrepancy). For each, which of the owner's four kinds it
+    (its ledger at zero after its last fill), and the ledger and the broker AGREEING after its end
+    (no blocking discrepancy): the reconciliation in effect right after the end was clean, or the
+    broker's read caught up, the first clean one after the end coming before any later fill of any
+    idea. A later clean one after another trade never counts it (the review's D6: no "any later
+    clean"). For each, which of the owner's four kinds it
     included: an OVERLAPPING idea (another idea held at the same time, any family), a REDUCTION (a
     partial exit filled), an AMENDMENT (a stop or target change applied at the broker), a RECONNECT
     (a service restart or a broker reconnect while it was held). An idea ENDED OR REDUCED BY THE
@@ -1119,8 +1183,23 @@ def count_round_trips(state_dir: str | Path) -> dict:
     amended = {r["idea_id"] for r in intents if r["action"] == "MODIFY" and r["state"] == "APPLIED"}
     restarts = [_t(e["at"]) for e in events if (e["event"] == "SERVICE_START" and json.loads(
         e["detail"]).get("restart")) or e["event"] == "BROKER_RECONNECTED"]
-    clean_at = [_t(e["at"]) for e in events if e["event"] == RECONCILED
-                and json.loads(e["detail"]).get("clean")]
+    # the reconciliations as recorded (a record is written when the result changes). The review's
+    # D6, no "any later clean": the one in effect right after an idea's end (the first recorded at
+    # or after it, else the last before it) decides; when it disagreed, only the broker's read
+    # catching up (its position read lags the fills) can still count the idea: the first clean one
+    # after the end, with no fill of any idea in between (a later trade could make them agree)
+    recs = [(_t(e["at"]), json.loads(e["detail"]).get("clean") is True) for e in events
+            if e["event"] == RECONCILED]
+    fill_times = [_t(f["executed_at"]) for f in fills]
+
+    def clean_after(end: datetime) -> bool:
+        after = [(t, clean) for t, clean in recs if t >= end]
+        before = [clean for t, clean in recs if t < end]
+        if after[0][1] if after else bool(before and before[-1]):
+            return True
+        caught_up = next((t for t, clean in after if clean), None)
+        return caught_up is not None and not any(end < t <= caught_up for t in fill_times)
+
     last = next((json.loads(e["detail"]) for e in reversed(events) if e["event"] == RECONCILED),
                 {})
     above = set(last.get("ledger_above_broker", ()))  # as the LAST reconciliation found it
@@ -1134,7 +1213,7 @@ def count_round_trips(state_dir: str | Path) -> dict:
         if pos is not None and pos["mapping_terms"]:
             family = json.loads(pos["mapping_terms"]).get("family", family)
         flat = end is not None and pos is not None and pos["quantity"] == 0
-        agreed = flat and any(t >= end for t in clean_at)
+        agreed = flat and clean_after(end)
         stop = end or datetime.max.replace(tzinfo=start.tzinfo)
         kinds = {
             "overlapping": any(o_id != idea_id and o["start"] is not None and o["start"] < stop
@@ -1175,6 +1254,75 @@ def held_ideas(state_dir: str | Path) -> list[dict]:
     finally:
         ex.close()
     return [dict(r) for r in rows]
+
+
+# THE FIRST SESSION'S EVIDENCE, read back (the review's round 6, section 5: the owner reads what the
+# package's items rely on with a command; ``scripts/paper_portfolio_count.py --evidence``)
+SESSION_EVIDENCE_EVENTS = (
+    "SERVICE_START", "PAPER_SESSION_INPUTS", "PAPER_HALT", "BROKER_RECONNECT_ATTEMPT",
+    "BROKER_RECONNECTED", "BROKER_IDENTITY_LOCKOUT", "PAPER_SIBLING_SECURED",
+    "PAPER_SIBLING_NOT_SECURED", "PAPER_ENTRY_DEADLINE", "PAPER_ENTRY_CANCELLED_AT_DEADLINE",
+    SIZED, SIZE_HELD, RECONCILED, EXPOSURE_HALTED, EXPOSURE_LIFTED, STOP_KEPT, STOP_KEPT_CLEARED,
+    ALLOCATION_JOURNALED, RUNAWAY_PROTECTION, *EVIDENCE.values(), EVIDENCE_PROBLEM)
+CORE_EVIDENCE_EVENTS = (
+    "INTENT_RECORDED", "SUBMIT", "ACK", "FILL", "SUBMIT_ERROR", "CANCEL_CONFIRMED",
+    "CANCEL_UNCONFIRMED", "CANCEL_FAILED", "PROTECTIVE_CANCELLED", "PROTECTIVE_CANCELLED_FAILED",
+    "PROTECTIVE_RESIZED", "PROTECTIVE_RESIZE_FAILED", "PROTECTIVE_STOP_REPLACE_SUBMIT",
+    "PROTECTIVE_TARGET_NOT_REPLACED", "EXIT_STOP_CANCELLED", "EXIT_PRICED_AFTER_NETTING",
+    "EXIT_UNFILLED_CANCELLED", "EXIT_EXPIRY_CANCEL_REQUESTED")
+_EVIDENCE_KEYS = ("order_ref", "kind", "frame", "age_seconds", "age_seconds_measured_after_the_check",
+                  "limit_seconds", "room_seconds", "slack_ms_measured_after_the_check", "deadline",
+                  "clean", "quantity", "price", "reason", "error", "status", "stop_ref", "code",
+                  "counts", "experiment", "mapping_sha256", "reads", "role", "side", "orders")
+
+
+def evidence_report(state_dir: str | Path) -> dict:
+    """READS ONLY the runtime state directory (its service events and the execution core's
+    journal, opened read-only): the first session's evidence records and the events the package's
+    items rely on, by idea (``session`` for those of no idea), in the order they were written.
+    No level, no account, no post."""
+    state = Path(state_dir)
+    rt, ex = _ro(state / "runtime.sqlite3"), _ro(state / "execution.sqlite3")
+    try:
+        events = rt.execute("SELECT seq, at, event, detail FROM service_events ORDER BY seq"
+                            ).fetchall()
+        journal = ex.execute("SELECT seq, at, order_ref, idea_id, event, detail FROM exec_journal "
+                             "ORDER BY seq").fetchall()
+    finally:
+        rt.close()
+        ex.close()
+    out: dict[str, list[dict]] = defaultdict(list)
+    for e in events:
+        if e["event"] not in SESSION_EVIDENCE_EVENTS:
+            continue
+        detail = json.loads(e["detail"])
+        out[detail.get("idea_id") or "session"].append(
+            {"at": e["at"], "source": "service", "event": e["event"],
+             **{k: detail[k] for k in _EVIDENCE_KEYS if k in detail}})
+    for e in journal:
+        if e["event"] not in CORE_EVIDENCE_EVENTS:
+            continue
+        detail = json.loads(e["detail"])
+        out[e["idea_id"] or "session"].append(
+            {"at": e["at"], "source": "core", "event": e["event"], "order_ref": e["order_ref"],
+             **{k: detail[k] for k in _EVIDENCE_KEYS if k in detail and k != "order_ref"}})
+    return {k: sorted(v, key=lambda r: r["at"]) for k, v in sorted(out.items())}
+
+
+def render_evidence(report: dict) -> str:
+    """The evidence as text: one block per idea (the session's own first), one line per record.
+    A record's fields stand after its event's name; no market's name beside its numbers."""
+    if not report:
+        return "no evidence recorded"
+    lines = []
+    for idea in sorted(report, key=lambda k: (k != "session", k)):
+        lines.append("the session" if idea == "session" else f"idea {idea}")
+        for r in report[idea]:
+            fields = ", ".join(f"{k}={v}" for k, v in r.items()
+                               if k not in ("at", "source", "event"))
+            lines.append(f"  {r['at']}  {r['source']:7}  {r['event']}"
+                         + (f": {fields}" if fields else ""))
+    return "\n".join(lines)
 
 
 def render_held(ideas: list[dict]) -> str:
@@ -1220,15 +1368,16 @@ def render_count(report: dict) -> str:
 
 
 __all__ = ["ADD_NOT_HELD", "ALLOCATION_ALERT", "ALLOCATION_JOURNALED", "ALLOCATION_NOT_JOURNALED",
-           "EVIDENCE", "EVIDENCE_PROBLEM", "EXPOSURE_HALT", "EXPOSURE_HALTED", "EXPOSURE_LIFTED",
-           "HAND_ALERT", "HAND_HALT", "HAND_SEEN", "HAND_SETTLED", "KINDS",
-           "PROTECTION_EXCEPTIONS", "RECONCILED", "RUNAWAY_PROTECTION",
+           "CORE_EVIDENCE_EVENTS", "EVIDENCE", "EVIDENCE_PROBLEM", "EXPOSURE_HALT",
+           "EXPOSURE_HALTED", "EXPOSURE_LIFTED", "HAND_ALERT", "HAND_HALT", "HAND_SEEN",
+           "HAND_SETTLED", "KINDS", "PROTECTION_EXCEPTIONS", "RECONCILED", "RUNAWAY_PROTECTION",
            "RUNAWAY_PROTECTION_ALERT", "SAME_DAY", "SELLS_ALERT", "SELLS_HALT", "SELLS_SEEN",
-           "SIZED", "SIZE_HELD", "SIZE_ZERO", "STOP_KEPT", "STOP_KEPT_CLEARED", "TARGET_ALERT",
-           "TARGET_NOT_REPLACED", "TARGET_ROUND_TRIPS", "alert_excess_sells",
-           "alert_protection_refused", "anchor_limits", "attribute_command",
-           "attributions_applied", "attributions_waiting", "count_round_trips", "excess_sells",
-           "exposure_problem", "hand_close_limit", "hand_sales", "held_ideas", "idea_flat",
-           "journal_allocations", "journal_evidence", "protection_gaps", "record_reconciliation",
-           "reduction_pending", "refresh_exposure_halt", "render_count", "render_held",
+           "SESSION_EVIDENCE_EVENTS", "SIZED", "SIZE_HELD", "SIZE_ZERO", "STOP_KEPT",
+           "STOP_KEPT_CLEARED", "TARGET_ALERT", "TARGET_NOT_REPLACED", "TARGET_ROUND_TRIPS",
+           "alert_excess_sells", "alert_protection_refused", "anchor_limits", "attribute_command",
+           "attributions_applied", "attributions_waiting", "count_round_trips", "evidence_report",
+           "excess_sells", "exposure_problem", "hand_close_limit", "hand_sales", "held_ideas",
+           "idea_flat", "idea_holdings", "journal_allocations", "journal_evidence",
+           "protection_gaps", "record_reconciliation", "reduction_pending",
+           "refresh_exposure_halt", "render_count", "render_evidence", "render_held",
            "runaway_note", "settle_hand_sales", "size_openings", "waiting_attributions"]

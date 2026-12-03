@@ -294,11 +294,20 @@ class _PaperCoordinator(ExecutionCoordinator):
     the core executes it and at every read of that execution
     (``IndexExitPaperBroker.refreshed_reference_time``), then set back. No limit is changed."""
 
+    # The non-opening action the core is executing, kept for the first session's evidence only
+    # (``runtime.paper.close_read_evidence`` names a close's read after this action's idea; the
+    # review's round 6). The core never reads it; None outside such an execution.
+    paper_action = None
+
     def execute(self, source, action, gate, *, now=None):
         if action.action not in _NOT_OPENINGS:
             return super().execute(source, action, gate, now=now)
         with self.broker.refreshed_reference_time():
-            return super().execute(source, action, gate, now=now)
+            self.paper_action = action
+            try:
+                return super().execute(source, action, gate, now=now)
+            finally:
+                self.paper_action = None
 
     def _usable_quote(self, contract, now):
         """The core's own check, unchanged: what it returns is returned as it is, WHATEVER the
@@ -773,6 +782,13 @@ class RuntimeService:
         return True
 
     def _journal_paper_reports(self, now: datetime) -> None:
+        try:  # paper-portfolio-1's first-session evidence (its delegate returns at once for every
+            P.journal_evidence(self, now)  # other binding); whatever it does, nothing reaches
+        except Exception as exc:  # noqa: BLE001 - the cycle: the HALT check runs as before; noted
+            try:  # as the hook's are (counted, journaled at the next call; nothing for any other)
+                P.evidence_problem(self, exc)
+            except Exception:  # noqa: BLE001, S110
+                pass
         for rec in self.broker.take_sibling_reports():
             self.store.event(now, "PAPER_SIBLING_SECURED" if rec.get("result") == "SECURED"
                              else "PAPER_SIBLING_NOT_SECURED", **rec)
