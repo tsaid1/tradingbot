@@ -10,7 +10,7 @@ but no ``SourcePost`` is ever persisted by this package: the replay coordinator 
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Literal
 
@@ -24,7 +24,7 @@ SNOWFLAKE_EPOCH_MS = 1288834974657  # X post IDs encode their creation time: (id
 
 def snowflake_time(post_id: str) -> datetime:
     """Creation time encoded in an X post ID (UTC, millisecond resolution)."""
-    return datetime.fromtimestamp(((int(post_id) >> 22) + SNOWFLAKE_EPOCH_MS) / 1000, tz=timezone.utc)
+    return datetime.fromtimestamp(((int(post_id) >> 22) + SNOWFLAKE_EPOCH_MS) / 1000, tz=UTC)
 
 
 class Provenance(str, Enum):
@@ -32,9 +32,20 @@ class Provenance(str, Enum):
     ARCHIVE_API_USER_CONTEXT = "ARCHIVE_API_USER_CONTEXT"  # backfill; received_at is archive time, not latency
     MANUAL = "MANUAL"                                      # operator-typed text (dashboard)
     SYNTHETIC = "SYNTHETIC"                                # tests and fixtures
+    # Paper mode only (``[paper] instructions = "operator"``; the owner's DECIDED 89 and 91): an
+    # instruction the owner wrote himself, stamped by the one writer (scripts/paper_operator_line.py)
+    # at the moment it was written. Never paid content, never live, never the publisher's words.
+    OPERATOR_AUTHORED = "OPERATOR_AUTHORED"
 
 
 PAID_PROVENANCE = frozenset({Provenance.LIVE_API_USER_CONTEXT, Provenance.ARCHIVE_API_USER_CONTEXT})
+# The author an OPERATOR_AUTHORED line names: the owner, never a publisher. Not a number, so it can
+# never equal an X user id (the source config's ``author_id`` is digits only). ``verified_author``
+# on such a line is asserted by the line itself (the writer writes it true) and protected only by
+# the file's permissions (0600, the owner's user): nothing outside the line verifies it (for an X
+# source the adapter sets it from the session and the pinned endpoint). It never means that X
+# verified a post of the publisher.
+OPERATOR_AUTHOR_ID = "OPERATOR"
 
 
 class MediaRef(StrictModel):
@@ -136,7 +147,9 @@ class SourcePost(StrictModel):
         return SourceEvent(
             source_id=self.source_id,
             source_type="protected_feed" if paid else "manual_demo",
-            provider="x_api_v2_user_timeline" if paid else ("operator" if self.provenance == Provenance.MANUAL else "synthetic_test"),
+            provider="x_api_v2_user_timeline" if paid else (
+                "operator" if self.provenance in (Provenance.MANUAL, Provenance.OPERATOR_AUTHORED)
+                else "synthetic_test"),
             text=self.text, published_at=self.published_at,
         )
 
@@ -217,5 +230,5 @@ def coerce_source_posts(items, *, expected_author_id: str | None = None,
 
 
 def _parse_time(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))  # noqa: FURB162
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)

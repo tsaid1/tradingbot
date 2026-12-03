@@ -73,6 +73,16 @@ class RefusalReason(str, Enum):
     OCA_INVALID = "OCA_INVALID"  # a one-cancels-all group that is not the two exits of one entry
     # an amendment of a conditional order that changes anything but the condition's level
     CONDITIONAL_MODIFICATION_INVALID = "CONDITIONAL_MODIFICATION_INVALID"
+    # --- paper-portfolio-1 (caps.portfolio): what replaces the three removed caps ---
+    # the contract is not one the campaign journal recorded as confirmed at the broker
+    CONTRACT_NOT_CONFIRMED = "CONTRACT_NOT_CONFIRMED"
+    BALANCE_UNKNOWN = "BALANCE_UNKNOWN"  # an opening with no usable balance read for it
+    # the balance read differs from the campaign's (the journal header) beyond the tolerance
+    BALANCE_OUT_OF_TOLERANCE = "BALANCE_OUT_OF_TOLERANCE"
+    FAMILY_NOTIONAL_CAP = "FAMILY_NOTIONAL_CAP"  # the contract's long notional after this BUY
+    GROSS_EXPOSURE_CAP = "GROSS_EXPOSURE_CAP"  # everything held after this BUY, beyond the balance
+    RISK_CAP = "RISK_CAP"  # a bracket's entry-to-stop risk beyond its share of the balance
+    ENTRY_NOT_DAY = "ENTRY_NOT_DAY"  # a BUY that is not a DAY order (protection may be GTC)
 
 
 @dataclass(frozen=True)
@@ -121,7 +131,8 @@ class ProposedOrder:
     conditions: tuple[OrderCondition, ...] = ()  # every condition that will go on the wire
     conditions_cancel_order: bool = False  # Order.conditionsCancelOrder (must stay False)
     conditions_ignore_rth: bool = False  # Order.conditionsIgnoreRth (must stay False)
-    oca_type: int = 0  # Order.ocaType of a paper-test-3 group (earlier experiments: see _proto)
+    oca_type: int = 0  # Order.ocaType of a paper-test-3 or paper-portfolio-1 group (earlier
+    # experiments: see _proto)
 
 
 @dataclass(frozen=True)
@@ -135,7 +146,8 @@ class WorkingOrder:
     parent_id: int = 0
     parent_working: bool = False  # the parent is itself still working (child not yet active)
     # its one-cancels-all group, the later of this session's send and the broker's echo; "" =
-    # none or unknown (an order of another client or of an earlier session's journal)
+    # none or unknown (an order of another client or of an earlier session's journal);
+    # paper-portfolio-1: only a group the broker's listing echoed with the caps' type
     oca_group: str = ""
 
 
@@ -175,6 +187,33 @@ class MarketQuote:
 
 
 @dataclass(frozen=True)
+class PortfolioIdea:
+    """paper-portfolio-1: the idea an ADDITION adds to, as the runtime's sizer found it in the
+    execution core's ledger (the review's D1: the guard's own idea-level bounds, so that they do
+    not rest on the sizer and the gateway alone): what it holds, its average price, its stop."""
+
+    held: Decimal
+    avg_price: Decimal | None
+    stop_price: Decimal | None
+
+
+@dataclass(frozen=True)
+class PortfolioFacts:
+    """paper-portfolio-1: what the session read for this evaluation. ``balance``: the broker's own
+    reported balance (``PortfolioRules.balance_tag`` in its currency) read for this order, None when
+    it could not be read or none was read (a SELL needs none); ``campaign_balance``: the journal
+    header's; ``confirmed_con_ids``: the contracts the campaign journal confirmed at the broker;
+    ``other_notional``: what the account holds in every OTHER contract (quantity x average cost,
+    absolute), None when unknown."""
+
+    balance: Decimal | None
+    campaign_balance: Decimal | None
+    confirmed_con_ids: frozenset[int]
+    other_notional: Decimal | None = None
+    idea: PortfolioIdea | None = None  # an addition's idea (None: an opening, or not an addition)
+
+
+@dataclass(frozen=True)
 class GuardContext:
     caps: ExperimentCaps
     submissions_used: int | None  # from the durable counter; None = unknown
@@ -201,6 +240,8 @@ class GuardContext:
     # the price this experiment's own BUY filled at (its executions)
     parent_limit: Decimal | None = None
     entry_fill_price: Decimal | None = None
+    # --- paper-portfolio-1 (None for every other experiment) ---
+    portfolio: PortfolioFacts | None = None
 
 
 def _refuse(reason: RefusalReason, detail: str = "") -> Refusal:
@@ -280,15 +321,23 @@ def _other_working_sells(ctx: GuardContext, order: ProposedOrder) -> Decimal:
     the same protection). Siblings are children of the same parent; where the caps define a
     one-cancels-all type (``caps.oca_type``: paper-test-3) they must ALSO be in the same
     non-empty group (the independent review: only a confirmed one-cancels-all group justifies
-    netting), else each counts on its own. The earlier experiments' caps define none: the same
-    parent, exactly as before."""
+    netting), else each counts on its own. paper-portfolio-1 pins the type too (its review's B3):
+    the session reports a working order's group only when the broker's listing echoed it with the
+    caps' type, so its stop and target net once only on that confirmed group. The earlier
+    experiments' caps define none: the same parent, exactly as before."""
     grouped = bool(ctx.caps.oca_type)
+    mine = order.oca_group
+    if ctx.caps.portfolio is not None:
+        # paper-portfolio-1 (the review's round 2): this order's own group only as the broker's
+        # listing confirmed it (an amendment's group otherwise comes from its track, unfiltered)
+        own = next((w for w in ctx.working if w.order_id == order.order_id), None)
+        mine = own.oca_group if own is not None else order.oca_group
     groups: dict[object, Decimal] = {}
     for w in ctx.working:
         if w.order_id == order.order_id or w.action != "SELL" or w.con_id != order.con_id:
             continue
         if order.parent_id and w.parent_id == order.parent_id and (
-                not grouped or (order.oca_group and w.oca_group == order.oca_group)):
+                not grouped or (mine and w.oca_group == mine)):
             continue  # an OCA sibling of this order
         if w.parent_id and (not grouped or w.oca_group):
             key = ("p", w.parent_id, w.oca_group if grouped else "")
@@ -471,6 +520,84 @@ def _oca_refusal(order: ProposedOrder, ctx: GuardContext) -> Refusal | None:
     return None
 
 
+def _portfolio_tif_refusal(order: ProposedOrder, caps: ExperimentCaps) -> Refusal | None:
+    """paper-portfolio-1: an entry (every BUY) is a DAY order; GTC only on a protective SELL (a
+    stop, or a child of an entry), so protection can be held at the broker overnight."""
+    rules = caps.portfolio
+    if order.action == "BUY" and order.tif != rules.entry_tif:
+        return _refuse(RefusalReason.ENTRY_NOT_DAY, f"a BUY is {rules.entry_tif}, not {order.tif}")
+    if order.tif not in (rules.entry_tif, rules.protective_tif):
+        return _refuse(RefusalReason.TIF_NOT_ALLOWED, order.tif)
+    if (order.tif == rules.protective_tif and order.tif != rules.entry_tif
+            and not (order.action == "SELL" and (order.order_type == "STP" or order.parent_id))):
+        return _refuse(RefusalReason.TIF_NOT_ALLOWED, f"{order.tif} only on a protective SELL")
+    return None
+
+
+def _portfolio_balance(ctx: GuardContext) -> Decimal | Refusal:
+    """paper-portfolio-1: the balance this opening is judged on (the broker's own read, for this
+    order), within the tolerance of the campaign's balance; else a refusal."""
+    rules, facts = ctx.caps.portfolio, ctx.portfolio
+    balance = None if facts is None else facts.balance
+    if not isinstance(balance, Decimal) or not balance.is_finite() or balance <= 0:
+        return _refuse(RefusalReason.BALANCE_UNKNOWN, f"no {rules.balance_tag} in "
+                       f"{rules.balance_currency} was read for this opening")
+    campaign = facts.campaign_balance
+    if not isinstance(campaign, Decimal) or not campaign.is_finite() or campaign <= 0:
+        return _refuse(RefusalReason.BALANCE_UNKNOWN, "the campaign's balance is not recorded")
+    if abs(balance - campaign) > rules.balance_tolerance * campaign:
+        return _refuse(RefusalReason.BALANCE_OUT_OF_TOLERANCE, "the balance read differs from the "
+                       f"campaign's by more than {rules.balance_tolerance * 100}% of it")
+    return balance
+
+
+def _portfolio_buy_refusal(order: ProposedOrder, ctx: GuardContext,
+                           pos: Decimal) -> Refusal | None:
+    """paper-portfolio-1, every BUY (an opening or an addition), instead of the one-share caps:
+    its notional, the contract's long notional after it (held + working buys + this), everything
+    held after it, and, for a bracket, its entry-to-stop risk, each within its share of the balance
+    read for it (``PortfolioRules``)."""
+    rules = ctx.caps.portfolio
+    balance = _portfolio_balance(ctx)
+    if isinstance(balance, Refusal):
+        return balance
+    qty, price = order.quantity, order.limit_price
+    if qty * price > rules.idea_notional_fraction * balance:
+        return _refuse(RefusalReason.NOTIONAL_CAP, f"{qty} x {price} > "
+                       f"{rules.idea_notional_fraction} of the balance")
+    idea = ctx.portfolio.idea
+    if idea is not None:  # an ADDITION: the idea's own bounds, as the sizer's (the review's D1)
+        avg = idea.avg_price if idea.avg_price is not None else price
+        if idea.held * max(avg, price) + qty * price > rules.idea_notional_fraction * balance:
+            return _refuse(RefusalReason.NOTIONAL_CAP, f"the idea's {idea.held} held at "
+                           f"{max(avg, price)} and {qty} x {price} > "
+                           f"{rules.idea_notional_fraction} of the balance")
+        stop = idea.stop_price
+        if stop is None or stop >= price:
+            return _refuse(RefusalReason.RISK_CAP, "the idea's stop is unknown or not below the "
+                           "addition's price: its risk is undefined")
+        if idea.held * max(avg - stop, 0) + qty * (price - stop) > rules.risk_fraction * balance:
+            return _refuse(RefusalReason.RISK_CAP, f"the idea's risk with this addition at its "
+                           f"stop {stop} > {rules.risk_fraction} of the balance")
+    projected = pos + _working_buys(ctx, order) + qty
+    if projected * price > rules.family_notional_fraction * balance:
+        return _refuse(RefusalReason.FAMILY_NOTIONAL_CAP, f"{projected} held, working and this x "
+                       f"{price} > {rules.family_notional_fraction} of the balance")
+    other = ctx.portfolio.other_notional
+    if not isinstance(other, Decimal) or not other.is_finite() or other < 0:
+        return _refuse(RefusalReason.GROSS_EXPOSURE_CAP, "what is held in other contracts is "
+                       "unknown")
+    if other + projected * price > rules.gross_fraction * balance:
+        return _refuse(RefusalReason.GROSS_EXPOSURE_CAP, f"everything held after this BUY > "
+                       f"{rules.gross_fraction} of the balance")
+    stops = [c.stop_price for c in ctx.bracket if c.parent_id == order.order_id
+             and c.action == "SELL" and c.order_type == "STP" and isinstance(c.stop_price, Decimal)]
+    if stops and qty * (price - min(stops)) > rules.risk_fraction * balance:
+        return _refuse(RefusalReason.RISK_CAP, f"{qty} x ({price} - {min(stops)}) > "
+                       f"{rules.risk_fraction} of the balance")
+    return None
+
+
 def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
     """ALLOW, or the first refusal found. Pure: no I/O, no clock, no globals."""
     caps, facts = ctx.caps, ctx.contract
@@ -485,12 +612,14 @@ def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
         return _refuse(RefusalReason.SUBMISSION_COUNT_MISMATCH,
                        f"the broker shows {broker} orders of this experiment, the journal {used}")
     used = max(used, broker)
-    if used >= caps.max_submissions:
-        return _refuse(RefusalReason.EXPERIMENT_FINISHED,
-                       f"{used} of {caps.max_submissions} submissions used")
-    if used + 1 + max(ctx.still_to_send, 0) > caps.max_submissions:
-        return _refuse(RefusalReason.SUBMISSION_CAP,
-                       f"{used} used + {1 + ctx.still_to_send} needed > {caps.max_submissions}")
+    if caps.portfolio is None:  # paper-portfolio-1 has no count of submissions (DECIDED 80)
+        if used >= caps.max_submissions:
+            return _refuse(RefusalReason.EXPERIMENT_FINISHED,
+                           f"{used} of {caps.max_submissions} submissions used")
+        if used + 1 + max(ctx.still_to_send, 0) > caps.max_submissions:
+            return _refuse(RefusalReason.SUBMISSION_CAP,
+                           f"{used} used + {1 + ctx.still_to_send} needed > "
+                           f"{caps.max_submissions}")
     # --- identity: account and contract ---
     if order.account != ctx.expected_account or not order.account:
         return _refuse(RefusalReason.WRONG_ACCOUNT)
@@ -505,6 +634,10 @@ def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
     if not facts.con_id or order.con_id != facts.con_id:
         return _refuse(RefusalReason.WRONG_CONTRACT_ID,
                        f"{order.con_id} is not the session-resolved {facts.con_id}")
+    if caps.portfolio is not None and (ctx.portfolio is None
+                                       or order.con_id not in ctx.portfolio.confirmed_con_ids):
+        return _refuse(RefusalReason.CONTRACT_NOT_CONFIRMED, f"{order.con_id} is not recorded as "
+                       "confirmed at the broker in the campaign journal")
     # --- order shape ---
     # A market order is refused unless the caps allow "MKT" AND a condition (paper-test-3); even
     # then only as the conditional protective SELL (below).
@@ -516,6 +649,10 @@ def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
         return _refuse(RefusalReason.ORDER_TYPE_NOT_ALLOWED, order.order_type)
     if order.tif not in caps.tifs:
         return _refuse(RefusalReason.TIF_NOT_ALLOWED, order.tif)
+    if caps.portfolio is not None:
+        refusal = _portfolio_tif_refusal(order, caps)
+        if refusal is not None:
+            return refusal
     if order.outside_rth is not False and not caps.outside_rth_allowed:
         return _refuse(RefusalReason.OUTSIDE_RTH_FLAG)
     if order.action not in ("BUY", "SELL"):
@@ -524,7 +661,7 @@ def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
     if (not isinstance(qty, Decimal) or not qty.is_finite() or qty <= 0
             or qty != qty.to_integral_value()):
         return _refuse(RefusalReason.QUANTITY_INVALID, str(qty))
-    if qty > caps.max_order_quantity:
+    if caps.portfolio is None and qty > caps.max_order_quantity:  # none in paper-portfolio-1
         return _refuse(RefusalReason.ORDER_QUANTITY_CAP, f"{qty} > {caps.max_order_quantity}")
     # --- conditions (paper-test-3; an order without one is unaffected) ---
     refusal = _conditions_refusal(order, ctx)
@@ -559,7 +696,9 @@ def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
         if not _on_tick(price, facts.min_tick):
             return _refuse(RefusalReason.OFF_TICK_PRICE, f"{price} is not a multiple of "
                            f"{facts.min_tick}; refused, never rounded")
-        if qty * price > caps.max_order_notional:
+        # paper-portfolio-1: a BUY's notional is judged against the balance (below); a SELL only
+        # reduces what is held and is bounded by it
+        if caps.portfolio is None and qty * price > caps.max_order_notional:
             return _refuse(RefusalReason.NOTIONAL_CAP,
                            f"{qty} x {price} > {caps.max_order_notional}")
     # --- the clock and the broker-reported liquid hours ---
@@ -581,8 +720,9 @@ def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
             if same != o:
                 return _refuse(RefusalReason.MODIFICATION_INVALID,
                                "a modification may change only price or quantity")
-    # --- one-cancels-all (paper-test-3 only: the earlier experiments have no such rule) ---
-    if caps.oca_type:
+    # --- one-cancels-all (paper-test-3 only: the earlier experiments have no such rule;
+    # paper-portfolio-1's pinned type is judged at the wire and in the netting instead) ---
+    if caps.oca_type and caps.portfolio is None:
         refusal = _oca_refusal(order, ctx)
         if refusal is not None:
             return refusal
@@ -605,6 +745,9 @@ def order_guard(order: ProposedOrder, ctx: GuardContext) -> Allow | Refusal:
         if order.order_type != "LMT":
             return _refuse(RefusalReason.BUY_NOT_LIMIT, f"a BUY must be a limit order, not "
                            f"{order.order_type} (a stop becomes a market order when triggered)")
+        if caps.portfolio is not None:  # paper-portfolio-1: the balance, not one share
+            refusal = _portfolio_buy_refusal(order, ctx, pos)  # a Refusal is falsy: test None
+            return ALLOW if refusal is None else refusal
         projected = pos + _working_buys(ctx, order) + qty
         if projected > caps.max_net_position:
             return _refuse(RefusalReason.POSITION_CAP, f"{pos} held + working buys + {qty} > "

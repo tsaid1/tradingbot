@@ -25,6 +25,7 @@ from tradingbot.runtime.config import (
 )
 from tradingbot.runtime.mapping import FamilyMapping, MappingPolicy
 from tradingbot.runtime.notify import ChannelContext, Notifier, build_channels
+from tradingbot.runtime.operator_lines import OperatorLineSource
 from tradingbot.runtime.service import SHADOW_CANDIDATE_REFUSED, RuntimeService
 from tradingbot.runtime.sources import (
     DeliveryFileSource,
@@ -72,6 +73,10 @@ def build_source(
                 raise ConfigError(f"the {DELIVERY_FORMAT} source runs in paper mode only")
             return DeliveryFileSource(src.file, store, clock=clock,
                                       expected_author_id=src.expected_author_id)
+        if config.mode == paper.PAPER_MODE \
+                and paper.instructions(config) == paper.INSTRUCTIONS_OPERATOR:
+            # an operator session: the one writer's chain, read private (runtime.operator_lines)
+            return OperatorLineSource(src.file, store, clock=clock)
         return ReplayFileSource(
             src.file,
             store,
@@ -122,6 +127,9 @@ def shadow_watch_list(config: RuntimeConfig) -> list[Instrument]:
 
 SHADOW_MARKER = "shadow_state_dir"
 PAPER_MARKER = "paper_state_dir"
+# One kind of instruction line per state directory (the interpreter's book, the cursor and the
+# journal of an operator session are never a live session's): set by an operator session.
+OPERATOR_MARKER = "paper_operator_state_dir"
 
 
 def _check_state_dir_mode(config: RuntimeConfig, store: RuntimeStore) -> None:
@@ -141,6 +149,15 @@ def _check_state_dir_mode(config: RuntimeConfig, store: RuntimeStore) -> None:
         raise ConfigError("this state_dir was used in mock mode; give shadow mode its own")
     if config.mode == "mock" and marked:
         raise ConfigError("this state_dir was used in shadow mode; give mock mode its own")
+    if config.mode == paper.PAPER_MODE:
+        operator = paper.instructions(config) == paper.INSTRUCTIONS_OPERATOR
+        operator_marked = store.get(OPERATOR_MARKER) is not None
+        if operator and paper_marked and not operator_marked:
+            raise ConfigError("this state_dir was used by a paper session acting on live lines; "
+                              "give a session of operator-authored lines its own")
+        if not operator and operator_marked:
+            raise ConfigError("this state_dir was used by a paper session acting on "
+                              "operator-authored lines; give a session of live lines its own")
 
 
 def build_service(
@@ -213,4 +230,6 @@ def build_service(
         store.put(SHADOW_MARKER, True, service.clock())
     if config.mode == paper.PAPER_MODE:
         store.put(PAPER_MARKER, True, service.clock())
+        if paper.instructions(config) == paper.INSTRUCTIONS_OPERATOR:
+            store.put(OPERATOR_MARKER, True, service.clock())
     return service

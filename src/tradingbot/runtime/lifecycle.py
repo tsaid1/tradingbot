@@ -15,6 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from tradingbot.execution.broker import ContractRef
+from tradingbot.runtime import paper
 from tradingbot.runtime.config import RuntimeConfig
 from tradingbot.runtime.coverage import OPEN_UNDER_REVOKED_MAPPING, coverage_report
 from tradingbot.runtime.mapping import MappingPolicy
@@ -142,9 +143,12 @@ def load(config: RuntimeConfig) -> dict:
     working = {o["order_ref"]: o for o in snapshot.get("open_orders", [])}
 
     by_seq: dict[int, list[dict]] = {}
+    provenance = {s["seq"]: s["provenance"] for s in signals}
     for a in actions:
         a["reasons"] = json.loads(a["reasons"]) if isinstance(a["reasons"], str) else a["reasons"]
         by_seq.setdefault(a["seq"], []).append(a)
+    # each row's provenance, for the coverage report (an operator line's rows are not counted)
+    counted = [{**a, "provenance": provenance.get(a["seq"])} for a in actions]
 
     lifecycle = []
     for s in signals:
@@ -350,8 +354,12 @@ def load(config: RuntimeConfig) -> dict:
         )
     for e in runtime_exceptions:
         e["reasons"] = json.loads(e["reasons"]) if isinstance(e["reasons"], str) else e["reasons"]
-    coverage = coverage_report(policy, actions, open_families) if policy is not None else []
+    coverage = coverage_report(policy, counted, open_families) if policy is not None else []
+    operator = paper.instructions(config) == paper.INSTRUCTIONS_OPERATOR \
+        if config.mode == paper.PAPER_MODE else False
     return {
+        # an operator paper session: every row is evidence about execution, never the publisher's
+        **({"evidence": paper.OPERATOR_EVIDENCE} if operator else {}),
         "coverage": coverage,
         "coverage_error": coverage_error,
         "heartbeat": heartbeat,

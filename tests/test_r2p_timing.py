@@ -348,8 +348,10 @@ def test_only_an_action_that_is_not_an_opening_refreshes_the_reference_time():
 
 
 def test_paper_mode_runs_the_core_itself_with_only_execute_wrapped(tmp_path):
-    """``_PaperCoordinator`` adds one method to the execution core (``execute``) and nothing
-    else; every other mode runs the core itself."""
+    """``_PaperCoordinator`` adds two methods to the execution core and nothing else: ``execute``
+    (the close fix) and ``_usable_quote`` (paper-portfolio-1's first-session evidence, the lead's
+    item 10: it returns exactly what the core's check returns, and its delegate returns at once
+    for every binding but paper-portfolio-1's); every other mode runs the core itself."""
     from test_r2p_locks import OWNER_MAPPING, _raw
 
     from tradingbot.execution.coordinator import ExecutionCoordinator
@@ -357,7 +359,8 @@ def test_paper_mode_runs_the_core_itself_with_only_execute_wrapped(tmp_path):
     from tradingbot.runtime.config import parse_config
     from tradingbot.runtime.service import _PaperCoordinator
     assert _PaperCoordinator.__bases__ == (ExecutionCoordinator,)
-    assert [k for k, v in vars(_PaperCoordinator).items() if callable(v)] == ["execute"]
+    assert [k for k, v in vars(_PaperCoordinator).items() if callable(v)] == [
+        "execute", "_usable_quote"]
     mock = build_service(parse_config(_raw(tmp_path, mapping=OWNER_MAPPING), base=tmp_path))
     try:
         assert type(mock.coordinator) is ExecutionCoordinator
