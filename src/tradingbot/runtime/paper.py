@@ -261,7 +261,7 @@ def hand_limits(service) -> None:
     service.broker.anchor_limits = anchor_limits(service.mapping)
     if getattr(service.broker, "portfolio_rules", None) is not None:
         from tradingbot.runtime.portfolio import hand_close_limit
-        hand_close_limit(service.broker, service.coordinator)
+        hand_close_limit(service.broker, service.coordinator, service.store)
 
 
 # DECIDED 94 (PF3): the operator CLI's actions a paper session admits, for paper-portfolio-1 only:
@@ -303,11 +303,15 @@ def operator_queue_refused(service, queue) -> bool:
 
     pending = queue.pending()
     if getattr(service.broker, "portfolio_rules", None) is not None:
-        from tradingbot.runtime.portfolio import attributions_waiting
+        from tradingbot.runtime.portfolio import SAME_DAY, attributions_waiting
         other = sorted({r["action"] for r in pending if r["action"] != ATTRIBUTE})
         # the review's section 6: never applied while a stop of the bot still works for the
         # shares sold (the idea's stop and target as the broker lists them, above what it keeps)
-        waiting = [] if other else attributions_waiting(service, pending)
+        try:
+            waiting = [] if other else attributions_waiting(service, pending)
+        except Exception as exc:  # noqa: BLE001 - the review's round 4: a failed read waits
+            waiting = [(f"the attributions wait: the broker's listing could not be read "
+                        f"({type(exc).__name__}); {SAME_DAY}")]
         if not other and not waiting:
             service.alerter.sweep(PAPER_QUEUE_ALERT, set(), service.clock())
             return False
@@ -330,6 +334,53 @@ def operator_requests_applied(service, results: list[dict]) -> None:
     if getattr(service.broker, "portfolio_rules", None) is not None:
         from tradingbot.runtime.portfolio import attributions_applied
         attributions_applied(service, results)
+
+
+def lockout_reason(service, exc) -> str:
+    """The service's lockout reason for a ``BrokerIdentityError`` at a (re)connect: the owner's C12
+    code when paper-portfolio-1's binding reports a changed contract
+    (``portfolio_binding.ContractChangedLockout``); otherwise the one it always was."""
+    if getattr(service.broker, "portfolio_rules", None) is not None:
+        reason = getattr(exc, "lockout_reason", None)
+        if reason:
+            return reason
+    return "IDENTITY_CHECK_FAILED"
+
+
+def _contract_changed(service, reason) -> bool:
+    from tradingbot.ibkr_orders.portfolio_binding import CONTRACT_CHANGED
+    return (getattr(service.broker, "portfolio_rules", None) is not None
+            and reason == CONTRACT_CHANGED)
+
+
+CONTRACT_CHANGED_KEY = "paper_portfolio_contract_changed"  # the C12 lockout's detail, for its alert
+
+
+def lockout_record_text(service, reason: str, detail: str, now) -> str:
+    """The text of the execution core's record of the lockout (``BROKER_RECONNECT_PENDING``). The
+    owner's C12: the lockout's detail (the contract, its old and new ids) is kept for its alert."""
+    if _contract_changed(service, reason):
+        service.store.put(CONTRACT_CHANGED_KEY, {"detail": detail}, now)
+        return (f"{detail}: no broker call and no retry until the session is ended "
+                "(docs/RUNTIME.md, paper portfolio mode, \"When trading in a contract has ended\")")
+    return f"broker identity lockout: {reason}"
+
+
+def lockout_alert(service, session: dict) -> tuple[str, str, str, str] | None:
+    """The owner's C12 alert (key, kind ``PORTFOLIO_CONTRACT_CHANGED``, title, text) for a lockout
+    on a changed contract id, or None (every other lockout alerts as it always did). Names the
+    contract and both ids, as the lockout recorded them (``lockout_record_text``)."""
+    from tradingbot.ibkr_orders.portfolio_binding import CONTRACT_CHANGED
+    if not _contract_changed(service, session.get("reason")):
+        return None
+    detail = (service.store.get(CONTRACT_CHANGED_KEY) or {}).get("detail", CONTRACT_CHANGED)
+    text = (f"{detail}. The service makes no further broker call and no retry: nothing is read, "
+            "placed, amended or cancelled from now on. Inspect that contract's positions and "
+            "working orders in TWS at once. tb_operator refuses clear-lockout in paper mode and a "
+            "restart is refused while the broker resolves the new id: stop the service and follow "
+            "docs/RUNTIME.md (paper portfolio mode, \"When trading in a contract has ended\")")
+    return (f"BROKER:{CONTRACT_CHANGED}", CONTRACT_CHANGED,
+            "PAPER PORTFOLIO LOCKED OUT: the contract changed", text)
 
 
 def working_while_flat(coordinator, broker) -> list[tuple[str, str]]:
@@ -443,14 +494,15 @@ def record_reconciliation(service, rec, now) -> None:
         record(service, rec, now)
 
 
-__all__ = ["BUILD_RECORD_SCRIPT", "EXECUTION_OVERRIDES", "EXIT_VALIDITY_SECONDS",
-           "EXPERIMENT_NAME", "LINE_NOT_LIVE", "MAPPING_FILE", "MAPPING_SHA256",
-           "PAPER_HALT_FILE", "PAPER_MODE", "PAPER_OPERATOR_COMMANDS", "PAPER_QUEUE_REFUSED",
-           "PORTFOLIO_EXECUTION_OVERRIDES", "PORTFOLIO_EXPERIMENT", "PORTFOLIO_MAPPING_FILE",
-           "PORTFOLIO_MAPPING_SHA256", "RUNTIME_EXPERIMENTS", "WORKING_WHILE_FLAT",
-           "PaperStartRefused", "anchor_limits", "build_broker", "build_problem",
-           "build_record_path", "execution_overrides", "hand_limits", "line_problem",
-           "load_mapping", "operator_cli_problem", "operator_queue_refused",
-           "operator_requests_applied", "order_capable_problem",
-           "record_reconciliation", "replay_file_sha256", "service_problem", "session_inputs",
-           "size_openings", "working_while_flat"]
+__all__ = ["BUILD_RECORD_SCRIPT", "CONTRACT_CHANGED_KEY", "EXECUTION_OVERRIDES",
+           "EXIT_VALIDITY_SECONDS", "EXPERIMENT_NAME", "LINE_NOT_LIVE", "MAPPING_FILE",
+           "MAPPING_SHA256", "PAPER_HALT_FILE", "PAPER_MODE", "PAPER_OPERATOR_COMMANDS",
+           "PAPER_QUEUE_REFUSED", "PORTFOLIO_EXECUTION_OVERRIDES", "PORTFOLIO_EXPERIMENT",
+           "PORTFOLIO_MAPPING_FILE", "PORTFOLIO_MAPPING_SHA256", "RUNTIME_EXPERIMENTS",
+           "WORKING_WHILE_FLAT", "PaperStartRefused", "anchor_limits", "build_broker",
+           "build_problem", "build_record_path", "execution_overrides", "hand_limits",
+           "line_problem", "load_mapping", "lockout_alert", "lockout_reason",
+           "lockout_record_text", "operator_cli_problem", "operator_queue_refused",
+           "operator_requests_applied", "order_capable_problem", "record_reconciliation",
+           "replay_file_sha256", "service_problem", "session_inputs", "size_openings",
+           "working_while_flat"]

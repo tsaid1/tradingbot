@@ -134,7 +134,7 @@ def test_a_cancel_for_an_idea_already_flat_is_never_kept_by_the_check(tmp_path, 
             monkeypatch.setattr(store, "positions", lambda *a, **k: [
                 p.model_copy(update={"quantity": 0}) if p.idea_id == pos.idea_id else p
                 for p in real(*a, **k)])
-        assert RP.idea_flat(run.service.coordinator, pos.stop_ref) is flat
+        assert RP.idea_flat(run.service.coordinator, pos.stop_ref, run.service.store) is flat
         _invented_ages(run, [60.0])
         if flat:
             run.broker.cancel(pos.stop_ref)

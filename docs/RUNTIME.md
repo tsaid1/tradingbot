@@ -1172,7 +1172,12 @@ a code constant in `caps.PAPER_PORTFOLIO_1.portfolio`, the owner's to accept or 
 - *The runaway stop* (NOT a submission cap; the owner asked for none and may remove this): one more
   submission that would make more than twenty in any sixty seconds or more than two hundred in any
   twenty-four hours HALTS the session (the HALT marker and alert of paper mode; nothing more is
-  sent). The journal's own times decide; cancels are never counted.
+  sent). The journal's own times decide; cancels are never counted. It is ABSOLUTE (the owner's C7,
+  3 December): it refuses a protective stop too. When the frame it refuses is a stop (the floor's
+  stop placed again, a stop of a bracket, a stop's amendment; an exit or a target is not
+  protection), an alert of its own, in the same cycle (`PORTFOLIO:RUNAWAY_PROTECTION`): the held
+  shares may lack protection; the idea and the contract by name; what the broker last listed for
+  that idea. Verify the position and the working stops in TWS at once; the session stays halted.
 - *Entries are DAY orders; GTC only on protection* (a stop, or a child of an entry):
   `ENTRY_NOT_DAY`, `TIF_NOT_ALLOWED`. Nothing outside regular hours.
 - *The halt of new exposure* (DECIDED 89, point 4). While any held idea's STOP is not confirmed
@@ -1265,8 +1270,13 @@ same as `ExecutionCoordinator._usable_quote`). A quote that goes stale between t
 and the stop's therefore KEEPS the original stop working: no sale, the close refused
 (`PROTECTIVE_CANCEL_UNCONFIRMED`; the binding's `PORTFOLIO_QUOTE_STALE_AT_STOP_CANCEL` in the core's
 journal and `PAPER_PORTFOLIO_STOP_KEPT_QUOTE_STALE` in the service's), the missing target alerted,
-no share without its stop. Only a cancel is judged, never a resize; a limit not handed over fails
-closed (`PORTFOLIO_CLOSE_QUOTE_LIMIT_UNKNOWN`). The cost: this check reads once, so a read slower
+no share without its stop. A stop SHRUNK to make room for a publisher's reduction is judged the
+same way (`PORTFOLIO_QUOTE_STALE_AT_STOP_SHRINK`; the lead's decision, which extends the owner's word
+"cancelling" in DECIDED 94 to this shrink): a stale or unreadable quote refuses the reduction and
+keeps the stop at its whole size; in that cycle the core may still amend the idea's target down,
+and the next cycle sizes it back (two amendment frames, both counted toward the runaway stop). No
+other resize is judged: the core's upkeep, the sibling of a filled exit and a flat idea's cancel
+are not. A limit not handed over fails closed (`PORTFOLIO_CLOSE_QUOTE_LIMIT_UNKNOWN`). The cost: this check reads once, so a read slower
 than the room left at that moment refuses a close that would otherwise execute (the stop kept),
 and the owner completes it by hand. Until the owner decides otherwise every publisher close is to
 be watched.
@@ -1330,23 +1340,26 @@ refuses its cancel, and the stop stays. The sibling of an exit that fills is sti
 stops already at the broker keep working. Keep the service running while anything is held: it
 alerts and keeps its heartbeat, and it places and amends nothing in that contract. *A changed
 contract id* (a corporate action, say): the session's start is refused (`ContractChanged`). At a
-reconnect of a running service the reconnect fails the same way, and the service then runs without
-a broker session: it alerts the broker failure and keeps its heartbeat, but it reads, places and
-cancels nothing. Nothing but the broker's own one-cancels-all group then cancels the sibling of an
-exit that fills. Its alert reads as any broker failure; the service's journal names
-`ContractChanged`. Once the service stops or restarts there is no service at all: no alert and no
-heartbeat, only the heartbeat watchdog's alert. In phase 1, with one route, that ends the whole
-session. Whatever changed the contract id may also have changed the orders at the broker: check
-every order of the experiment in TWS. Close each idea by hand when you choose, in this order. (1)
-In TWS, cancel the bot's orders for that idea (its stop, and its target if it has one) and wait
-until TWS shows each of them Cancelled. If TWS shows one of them Filled or partly filled instead,
-those shares are already sold. (2) At once (the shares have no stop from the cancels on), sell no
-more than TWS's position in that contract less the quantities of the bot's sells still working
-there for the other ideas (each idea's stop, its target counted once with it), never the count an
-alert or the ledger gives. (3) Never place a stop of your own beside one of the bot's stops (the
-two could sell the same shares twice). Once no idea is held in that contract and no order of the
-experiment works there, stop the service; the count's result for that contract stays as it was, and
-only a new campaign, started on a later day with fresh state directories, trades it again.
+reconnect of a running service it LOCKS ITSELF OUT (`PORTFOLIO_CONTRACT_CHANGED`, the owner's C12):
+no further broker call and no retry; it reads, places, amends and cancels nothing, and keeps its
+heartbeat. Nothing but the broker's own one-cancels-all group then cancels the sibling of an exit
+that fills. Its alert, "PAPER PORTFOLIO LOCKED OUT: the contract changed", names the contract and
+its old and new contract ids. Paper mode refuses `clear-lockout`, so the lockout is never cleared:
+inspect that contract's positions and working orders in TWS, then stop the service (a restart is
+refused while the broker resolves the new id) and close each idea by hand as below. Once the
+service stops there is no service at all: no alert and no heartbeat, only the heartbeat watchdog's
+alert. In phase 1, with one route, that ends the whole session. Whatever changed the contract id
+may also have changed the orders at the broker: check every order of the experiment in TWS. Close
+each idea by hand when you choose, in this order. (1) In TWS, cancel the bot's orders for that idea
+(its stop, and its target if it has one) and wait until TWS shows each of them Cancelled. If TWS
+shows one of them Filled or partly filled instead, those shares are already sold. (2) At once (the
+shares have no stop from the cancels on), sell no more than TWS's position in that contract less
+the quantities of the bot's sells still working there for the other ideas (each idea's stop, its
+target counted once with it), never the count an alert or the ledger gives. (3) Never place a stop
+of your own beside one of the bot's stops (the two could sell the same shares twice). Once no idea
+is held in that contract and no order of the experiment works there, stop the service; the count's
+result for that contract stays as it was, and only a new campaign, started on a later day with
+fresh state directories, trades it again.
 
 **After the campaign.** Every idea flat, no working order of the experiment, the reconciliation
 clean; keep the journal, the evidence and the state directory; the count gives the campaign's
@@ -1366,10 +1379,18 @@ references its stop and target carry (the order reference TWS shows ends with th
 campaign, create the operator queue: `PYTHONPATH=src python scripts/tb_operator.py --config <paper
 runtime config> init`.
 
+**Three rules for every hand action** (the review's C9). Set the HALT BEFORE you touch any of the
+bot's orders in TWS. Set it only when no sale of the bot is working (no publisher's close or
+reduction in flight): under the HALT nothing is read and nothing is cancelled, so the rest of a
+close still working is never cancelled at the end of its life; wait for it to end, or for the
+alert of its outcome, first. And while the campaign runs no other API client trades this route in
+the account: its fills would read as sales by hand.
+
 **The five steps, a partial sale** (you sell part of what one idea holds):
 
-1. *Set the HALT.* `echo "sale by hand" > <runtime state dir>/PAPER_HALT`. Wait for the alert
-   `PAPER_HALT` (the next cycle): from then on the service reads nothing and sends nothing.
+1. *Set the HALT.* Before anything else, and only when no sale of the bot is working:
+   `echo "sale by hand" > <runtime state dir>/PAPER_HALT`. Wait for the alert `PAPER_HALT` (the
+   next cycle): from then on the service reads nothing and sends nothing.
 2. *Reduce that idea's stop AND its target in TWS* by the shares you will sell. Both: one cancels
    the other, but each alone could still sell the old quantity. Touch no other idea's orders.
 3. *Sell the shares by hand in TWS* (your own order). Note the execution id TWS reports for the

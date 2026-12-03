@@ -870,25 +870,35 @@ class PaperOrderSession(IbkrSession):
     def record_allocation(self, *, exec_id: str, idea_id: str, shares: int,
                           request_id: str) -> str:
         """paper-portfolio-1 (PF3, DECIDED 94): journal the owner's allocation of a sale by hand,
-        AFTER the execution core applied it. The execution must be one this session has seen (the
-        broker's executions of the account: today's, and every one received live), NOT the
-        experiment's own, in the session's contract, a SELL, and the allocations of it within its
-        shares. "RECORDED", or "ALREADY" when this (execution, idea) is journaled. Sends nothing."""
+        AFTER the execution core applied it. "ALREADY" when this (execution, idea) is journaled.
+        An execution this session has seen (the broker's executions of the account: today's, and
+        every one received live) must be NOT the experiment's own, in the session's contract, a
+        SELL, and the allocations of it within its shares; one it has not seen (a later day) is
+        recorded from the core's own row, which the core wrote after checking it at the broker.
+        "RECORDED" otherwise. Sends nothing."""
         if self._caps.portfolio is None:
             raise OrderModeViolation("an allocation exists in paper-portfolio-1 only")
         with self._cond:
+            # the journal first (the review's round 4, B-2): an allocation already journaled is
+            # ALREADY, also on a later day when the broker no longer reports its execution
+            if any(a["exec_id"] == exec_id and a["idea_id"] == idea_id
+                   for a in self._counter.allocations):
+                return "ALREADY"
             rec = next((r for r in self._execs.values() if r.exec_id == exec_id), None)
-            if rec is None:
-                raise IbkrError(f"execution {exec_id} is not among the broker's executions seen")
-            if self._experiment_exec(rec) or rec.con_id != self.contract.con_id \
-                    or rec.side != "SELL":
-                raise IbkrError(f"execution {exec_id} is not a sale by hand of this contract")
-            done = sum((Decimal(a["shares"]) for a in self._counter.allocations
-                        if a["exec_id"] == exec_id and a["idea_id"] != idea_id), Decimal(0))
-            if done + Decimal(shares) > rec.shares:
-                raise IbkrError(f"execution {exec_id}: allocations beyond its {rec.shares} shares")
+            if rec is not None:  # seen by this session: checked again against the broker's own
+                if self._experiment_exec(rec) or rec.con_id != self.contract.con_id \
+                        or rec.side != "SELL":
+                    raise IbkrError(f"execution {exec_id} is not a sale by hand of this contract")
+                done = sum((Decimal(a["shares"]) for a in self._counter.allocations
+                            if a["exec_id"] == exec_id and a["idea_id"] != idea_id), Decimal(0))
+                if done + Decimal(shares) > rec.shares:
+                    raise IbkrError(f"execution {exec_id}: allocations beyond its {rec.shares} "
+                                    "shares")
+            # not seen (a later day): built from the execution core's own row, which the core
+            # wrote only after it checked the execution at the broker (its day, not the
+            # experiment's own, this contract, a sale): the review's round 4
             written = self._counter.record_allocation(
-                exec_id=exec_id, idea_id=idea_id, con_id=rec.con_id, side=rec.side,
+                exec_id=exec_id, idea_id=idea_id, con_id=self.contract.con_id, side="SELL",
                 shares=Decimal(shares), request_id=request_id)
         return "RECORDED" if written else "ALREADY"
 

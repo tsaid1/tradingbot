@@ -68,6 +68,7 @@ from tradingbot.ibkr_orders.guard import ProposedOrder
 from tradingbot.ibkr_orders.mapping import FINAL_STATUSES
 from tradingbot.ibkr_orders.portfolio import (
     RUNAWAY,
+    ContractChanged,
     balance_problem,
     runaway_problem,
     size_idea,
@@ -82,6 +83,16 @@ SIZE_NOT_DECIDED = "PORTFOLIO_SIZE_NOT_DECIDED"
 # _resize_confirmed), so no BUY amendment leaves this binding: neither a raised quantity (unsized
 # new exposure) nor any change while new exposure is halted.
 BUY_AMENDMENT = "PORTFOLIO_BUY_AMENDMENT_REFUSED"
+# The owner's C12 (3 December): a changed contract id at a reconnect locks the service out.
+CONTRACT_CHANGED = "PORTFOLIO_CONTRACT_CHANGED"
+
+
+class ContractChangedLockout(BrokerIdentityError):
+    """At a reconnect the broker resolves the session's contract to another id than the campaign
+    journal confirmed (``portfolio.ContractChanged``): the runtime locks itself out
+    (``lockout_reason``: ``CONTRACT_CHANGED``); no broker call and no retry follow."""
+
+    lockout_reason = CONTRACT_CHANGED
 # DECIDED 94: a stop is not cancelled when the quote read immediately before its cancel is older than
 # the close's configured limit (or that limit was never handed over: fail closed).
 STALE_AT_CANCEL = "PORTFOLIO_QUOTE_STALE_AT_STOP_CANCEL"
@@ -139,6 +150,8 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         # is flat in the core's ledger (its cancel is housekeeping, not for an exit)
         self.idea_flat: Callable[[str], bool] | None = None
         self.stop_kept_reports: list[dict] = []  # each stop kept for a stale quote (evidence)
+        # the owner's C7 (3 December): each PROTECTIVE frame the runaway stop refused
+        self.protection_refused_reports: list[dict] = []
 
     def _index_contract(self, session: Any) -> ContractRef | None:
         return None  # no index, no condition: the route's protection is a stop at the broker
@@ -227,6 +240,8 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
             new = self._new_session()
         except AccountIdentityError as exc:
             raise BrokerIdentityError(f"identity refused on reconnect: {exc}") from exc
+        except ContractChanged as exc:  # the owner's C12: terminal, never retried
+            raise ContractChangedLockout(f"{CONTRACT_CHANGED}: {exc}") from exc
         except (IbkrError, OSError, ValueError) as exc:
             raise BrokerError(f"reconnect failed: {type(exc).__name__}: {exc}") from exc
         if getattr(new, "caps", None) is not self.EXPERIMENT:
@@ -296,12 +311,25 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
                                   [e.get("at") for e in self._s.journal_entries()],
                                   datetime.now(UTC))
         if runaway:
+            if p.action == "SELL" and p.order_type == "STP":
+                # THE OWNER'S C7: the halt stays absolute (no exemption), but a refused STOP (the
+                # floor's stop placed again, a stop of a bracket, a stop's amendment) is reported
+                # for its own alert: the shares it was to protect may lack protection
+                self.protection_refused_reports.append({
+                    "order_ref": p.order_ref, "kind": kind, "symbol": p.symbol,
+                    "con_id": p.con_id, "quantity": str(p.quantity),
+                    "stop_price": None if p.stop_price is None else str(p.stop_price),
+                    "noted_at": datetime.now(UTC).isoformat()})
             self._engage_halt(f"{runaway}: the paper portfolio session HALTED; nothing more is "
                               "sent. Check every order of the experiment in TWS; the session "
                               "stays halted until you remove its HALT marker with the service "
                               "stopped")
             return f"PAPER_HALT: {runaway}"
         return None
+
+    def take_protection_refused_reports(self) -> list[dict]:
+        out, self.protection_refused_reports = self.protection_refused_reports, []
+        return out
 
     def submit(self, order: OrderIntent, children: Sequence[OrderIntent] = ()) -> list[BrokerOrder]:
         """``IndexExitPaperBroker.submit`` (the exits looked at first, the HALT, the reconciliation
@@ -357,7 +385,8 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
     def cancel(self, order_ref: str) -> BrokerOrder:
         """``IndexExitPaperBroker.cancel`` (the target first, then the stop, each after the stop's
         dry check), with the dry check of a stop ALSO judging the age of the quote it reads
-        (DECIDED 94): only on this path, never when a stop is resized."""
+        (DECIDED 94). A stop shrunk for a reduction is judged in ``modify`` (the lead's decision);
+        no other resize is."""
         self._at_cancel = True
         try:
             return super().cancel(order_ref)
@@ -381,15 +410,16 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
     def _stale_problem(self) -> str | None:
         """Inside a cancel (or a shrink for a reduction): why the quote just read is too old for the
         close (``STALE_AT_CANCEL``, ``STALE_AT_SHRINK``), or why it cannot be judged
-        (``LIMIT_UNKNOWN``: fail closed), or None."""
+        (``LIMIT_UNKNOWN``: fail closed), or None. No quote recorded for the check (a price
+        obtained without a read through ``quote``): refused too (the review's round 4)."""
         policy, clock, q = self.close_policy, self.close_clock, self.last_quote
         if policy is None or clock is None:
             return (f"{LIMIT_UNKNOWN}: the close's quote-age limit was not handed to the binding "
                     "at start")
-        if q is None:
-            return None  # no quote was read: the exit cannot be priced, refused as before
-        why = quote_age_problem(q.received_at, clock(), float(policy.max_quote_age_seconds))
         code = STALE_AT_SHRINK if self._at_shrink and not self._at_cancel else STALE_AT_CANCEL
+        if q is None:
+            return f"{code}: no quote was recorded for this check, so its age is unknown"
+        why = quote_age_problem(q.received_at, clock(), float(policy.max_quote_age_seconds))
         return f"{code}: the quote read immediately before it was {why}" if why else None
 
     def _dry_check_exit(self, snap: OrderSnapshot) -> bool:
@@ -466,7 +496,7 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
                     self.record_problems.append(text)
 
 
-__all__ = ["BUY_AMENDMENT", "ENTRY_SEND_DEADLINE", "FUTURE_TOLERANCE_SECONDS", "LIMIT_UNKNOWN",
-           "NOT_LISTED", "RUNAWAY", "SIZE_NOT_DECIDED", "STALE_AT_CANCEL", "STALE_AT_SHRINK",
-           "PortfolioPaperBroker",
+__all__ = ["BUY_AMENDMENT", "CONTRACT_CHANGED", "ENTRY_SEND_DEADLINE", "FUTURE_TOLERANCE_SECONDS",
+           "LIMIT_UNKNOWN", "NOT_LISTED", "RUNAWAY", "SIZE_NOT_DECIDED", "STALE_AT_CANCEL",
+           "STALE_AT_SHRINK", "ContractChangedLockout", "PortfolioPaperBroker",
            "quote_age_problem"]

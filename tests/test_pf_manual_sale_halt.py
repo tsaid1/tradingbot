@@ -70,8 +70,9 @@ def test_the_first_cycle_after_the_halt_settles_before_any_post_read_and_any_fra
         monkeypatch.setattr(run.service, "_poll_and_process", posts)
         sent = frames(run)
         run.cycle()
-        assert [o[0] for o in order] == ["core attribution", "journal record", "post read"]
-        assert all(n == sent for _, n in order)  # no order frame before any of the three
+        # (the journaling runs again in the cycle's refresh, after the post: idempotent)
+        assert [o[0] for o in order][:3] == ["core attribution", "journal record", "post read"]
+        assert all(n == sent for _, n in order[:3])  # no order frame before any of the three
         assert frames(run) > sent  # the stop's raise read from the post, sent after
         (settled,) = events(run, RP.HAND_SETTLED)
         assert settled["executions"] == [s["exec"]]

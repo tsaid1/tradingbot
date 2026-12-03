@@ -835,8 +835,8 @@ class RuntimeService:
                                  after_failures=self.health["broker"].consecutive_failures)
                 reconnect()  # the adapter's own identity checks run again here
             identity = session_identity(self.broker)
-        except BrokerIdentityError as exc:
-            self._lockout(now, "IDENTITY_CHECK_FAILED", _safe_error(exc))
+        except BrokerIdentityError as exc:  # (the owner's C12: its own reason, portfolio only)
+            self._lockout(now, P.lockout_reason(self, exc), _safe_error(exc))
             return False
         except Exception as exc:  # noqa: BLE001 - any broker fault is a broker failure
             self._failure("broker", exc, now)
@@ -973,7 +973,7 @@ class RuntimeService:
             halt.parent.mkdir(parents=True, exist_ok=True)
             halt.write_text(f"engaged by the service at {now.isoformat()}: {reason}\n")
         self.coordinator.store.raise_exception(
-            now, BROKER_RECONNECT_PENDING, f"broker identity lockout: {reason}"
+            now, BROKER_RECONNECT_PENDING, P.lockout_record_text(self, reason, detail, now)
         )
         self.store.event(now, "BROKER_IDENTITY_LOCKOUT", reason=reason, detail=detail)
         self._check_halt(now)
@@ -1935,7 +1935,11 @@ class RuntimeService:
                 "; ".join(f"{e.kind}: {e.detail[:200]}" for e in state), now,
             )
         session = session_state(self.store)
-        if session["state"] == LOCKED_OUT:
+        changed = P.lockout_alert(self, session) if session["state"] == LOCKED_OUT else None
+        if changed is not None:  # the owner's C12 (paper-portfolio-1): a changed contract id
+            keep.add(changed[0])
+            self.alerter.raise_(*changed, now)
+        elif session["state"] == LOCKED_OUT:
             keep.add("BROKER:IDENTITY")
             self.alerter.raise_(
                 "BROKER:IDENTITY", N.BROKER_IDENTITY_MISMATCH, "Broker identity lockout",

@@ -146,7 +146,7 @@ def test_without_the_record_the_guard_refuses_every_order(tmp_path, monkeypatch)
     # implies stays above the broker's, so the guard refuses (POSITION_DISAGREEMENT) the amendment.
     with H.PortfolioRun(tmp_path / "run") as run:
         s = partial_sale_under_halt(run)
-        monkeypatch.setattr(P, "operator_requests_applied", lambda service, results: None)
+        monkeypatch.setattr(RP, "journal_allocations", lambda service: [])  # at both calls
         K.halt_off_and_start(run)
         run.cycles(2)
         agree = run.broker.position_agreement()

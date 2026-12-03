@@ -36,9 +36,10 @@ def _reduce(run, monkeypatch, read: str):
         real = PB.PortfolioPaperBroker.quote
 
         def quote(self, contract):
-            if self._at_shrink:
-                return BrokerQuote(contract=contract, received_at=datetime.now(UTC),
-                                   quality=QuoteQuality.UNAVAILABLE)
+            if self._at_shrink:  # recorded as the binding's own read records it
+                self.last_quote = BrokerQuote(contract=contract, received_at=datetime.now(UTC),
+                                              quality=QuoteQuality.UNAVAILABLE)
+                return self.last_quote
             return real(self, contract)
 
         monkeypatch.setattr(PB.PortfolioPaperBroker, "quote", quote)

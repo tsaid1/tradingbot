@@ -200,8 +200,8 @@ def test_the_limit_not_handed_over_fails_closed(tmp_path):
 
 
 def test_a_resize_of_a_stop_is_never_judged_for_the_quote_s_age(tmp_path):
-    """Only a cancel is judged (his words: "immediately before cancelling the stop"): a stop shrunk
-    for a reduction is not refused for a stale quote, as before."""
+    """No resize but a reduction's shrink is judged (tests/test_pf_stale_before_shrink.py): a stop
+    resized with no reduction pending (the core's upkeep) is not refused for a stale quote."""
     with _set_up(tmp_path) as (run, ref, _):
         _invented_ages(run, [1000.0])  # every reading far past the limit
         snap = next(s for s in run.session.open_orders() if s.order_type == "STP"
