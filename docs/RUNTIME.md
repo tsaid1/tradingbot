@@ -1165,10 +1165,21 @@ a code constant in `caps.PAPER_PORTFOLIO_1.portfolio`, the owner's to accept or 
   family's terms exactly that size; the binding refuses any BUY whose size the sizer did not decide
   for its reference (`PORTFOLIO_SIZE_NOT_DECIDED`); the guard re-checks the notional, the
   contract's and the gross bound and a bracket's risk on every frame. An addition is sized against
-  the idea's own risk and notional already used.
+  the idea's own risk and notional already used; an addition whose idea the ledger does not hold
+  (unknown, or flat) is held outright (`PORTFOLIO_ADD_IDEA_NOT_HELD`), never sized as an opening.
 - *The balance.* Unreadable (`PORTFOLIO_BALANCE_UNKNOWN`), or more than a tenth away from the
   campaign's balance recorded in the journal's header (`PORTFOLIO_BALANCE_OUT_OF_TOLERANCE`): every
   opening and addition is held; exits, protection and amendments go on.
+- *The frame's ceiling at the wire* (the review's C11): the session's own last check of every
+  frame, after the guard and before the count, refuses a frame whose notional (its quantity at its
+  own price: a limit's limit, a stop's stop) is above the gross limit widened by the balance
+  tolerance, against the campaign's balance in the journal's header: eleven tenths of it
+  (`PORTFOLIO_FRAME_ABOVE_CEILING`; nothing counted, nothing sent; no campaign balance, no frame).
+  It never binds before the rules on a BUY: an opening or an addition is at most a tenth of a
+  balance read within a tenth of the campaign's, a tenth of the ceiling. A SELL is never more than
+  what is held, and what is held was bought within the contract's fifth of such a balance, so a
+  SELL reaches the ceiling only at a price five times its entry; short of that it stops only a
+  frame the code got wrong.
 - *The runaway stop* (NOT a submission cap; the owner asked for none and may remove this): one more
   submission that would make more than twenty in any sixty seconds or more than two hundred in any
   twenty-four hours HALTS the session (the HALT marker and alert of paper mode; nothing more is
@@ -1179,8 +1190,11 @@ a code constant in `caps.PAPER_PORTFOLIO_1.portfolio`, the owner's to accept or 
   amendment; an exit or a target is not protection), and, in the cycle it halts the session, every
   held idea whose stop is not listed working for what it holds (a close's sale refused after its
   cancels: the HALT then refuses the stop placed again). It gives the idea and the contract by
-  name, what is held and what the broker last listed for that idea. Verify the position and the
-  working stops in TWS at once; the session stays halted.
+  name, what is held and what the broker last listed for that idea. The HALT's own text says it too
+  (the review's round 5): when the runaway stop engages, it names every held idea, its contract and
+  its id, what it holds and its stop as the session last saw it, so the `PAPER:HALT` alert delivers
+  it every cycle, also when that cycle's refresh did not run and after a restart. Verify the
+  position and the working stops in TWS at once; the session stays halted.
 - *Entries are DAY orders; GTC only on protection* (a stop, or a child of an entry):
   `ENTRY_NOT_DAY`, `TIF_NOT_ALLOWED`. Nothing outside regular hours.
 - *The halt of new exposure* (DECIDED 89, point 4). While any held idea's STOP is not confirmed
@@ -1271,18 +1285,21 @@ at start (`runtime.paper.hand_limits`), the age being the service clock read aft
 returned less the quote's `received_at` (`ibkr_orders/portfolio_binding.quote_age_problem`, the
 same as `ExecutionCoordinator._usable_quote`). A quote that goes stale between the target's cancel
 and the stop's therefore KEEPS the original stop working: no sale, the close refused
-(`PROTECTIVE_CANCEL_UNCONFIRMED`; the binding's `PORTFOLIO_QUOTE_STALE_AT_STOP_CANCEL` in the core's
-journal and `PAPER_PORTFOLIO_STOP_KEPT_QUOTE_STALE` in the service's), the missing target alerted,
-no share without its stop. A stop SHRUNK to make room for a publisher's reduction is judged the
-same way (`PORTFOLIO_QUOTE_STALE_AT_STOP_SHRINK`; the lead's decision, which extends the owner's word
-"cancelling" in DECIDED 94 to this shrink): a stale or unreadable quote refuses the reduction and
-keeps the stop at its whole size; in that cycle the core may still amend the idea's target down,
-and the next cycle sizes it back (two amendment frames, both counted toward the runaway stop). No
-other resize is judged: the core's upkeep, the sibling of a filled exit and a flat idea's cancel
-are not. A limit not handed over fails closed (`PORTFOLIO_CLOSE_QUOTE_LIMIT_UNKNOWN`). The cost: this check reads once, so a read slower
-than the room left at that moment refuses a close that would otherwise execute (the stop kept),
-and the owner completes it by hand. Until the owner decides otherwise every publisher close is to
-be watched.
+(`PROTECTIVE_CANCEL_UNCONFIRMED`; the binding's `PORTFOLIO_QUOTE_STALE_AT_STOP_CANCEL` in the
+core's journal and `PAPER_PORTFOLIO_STOP_KEPT_QUOTE_STALE` in the service's), the missing target
+alerted, no share without its stop. A stop SHRUNK to make room for a publisher's reduction is
+judged the same way (`PORTFOLIO_QUOTE_STALE_AT_STOP_SHRINK`; the lead's decision, which extends the
+owner's word "cancelling" in DECIDED 94 to this shrink): a stale or unreadable quote refuses the
+reduction and keeps the stop at its whole size; in that cycle the core may still amend the idea's
+target down, and the next cycle sizes it back (two amendment frames, both counted toward the
+runaway stop). No other resize is judged: the core's upkeep, the sibling of a filled exit and a
+flat idea's cancel are not. A flat idea's cancel skips the checks only when, at that moment, the
+ledger's total in the contract, the broker's position read in the same sync and the campaign
+journal's implied position all agree (the review's round 5); otherwise it is judged as any other. A
+limit not handed over fails closed (`PORTFOLIO_CLOSE_QUOTE_LIMIT_UNKNOWN`). The cost: this check
+reads once, so a read slower than the room left at that moment refuses a close that would otherwise
+execute (the stop kept), and the owner completes it by hand. Until the owner decides otherwise
+every publisher close is to be watched.
 
 **Liveness.** The service must run, with the heartbeat watchdog watched, during every regular session
 in which anything is held or works: an execution while it is down that has aged out of the day's
@@ -1331,6 +1348,42 @@ watched (`PAPER_HALT`,
 `PAPER_WORKING_ORDER_WHILE_FLAT`, `UNPROTECTED_POSITION`, the broker alerts, the heartbeat). Do not
 stop the service while anything is held or works, except to act on a HALT (a sale by hand stops it
 once, to remove its HALT: the runbook below).
+
+**While the broker is unavailable** (the review's C9). An open `FAILURE:broker` alert (a lost
+session, a read that fails, TWS restarting or waiting for its login) means nothing is watched: no
+reconciliation, the halt of new exposure not brought up to date, no floor's stop placed again, and
+a sold exit's sibling secured only while the order session itself still answers; otherwise the
+broker's own one-cancels-all group is all that cancels it. Watch the session's orders and
+positions in TWS until the alert clears and the next reconciliation is clean.
+
+**The opening gap.** A stock stop works in regular hours only. A price that opens below a held
+idea's stop was not protected overnight, and the stop then triggers at the open as a market sale,
+filled at whatever the open gives, never at the stop's price. The product does nothing about it.
+
+**The monthly distribution.** The route's fund pays a distribution every month: on its ex-date the
+price opens lower by what is paid (an opening gap, above, that can trigger a stop) and the net
+liquidation moves, so a balance read near that day may sit further from the campaign's. Know the
+ex-dates; the product does not.
+
+**TWS's daily restart and the weekly login.** TWS restarts itself once a day at the time set in
+its configuration, and once a week it asks for a full login. Set the daily restart outside the
+regular session: through it the session is lost and replaced (the reconnect, shown on the fake
+only). Through the weekly login nothing reconnects until you log in, so the service runs with
+`FAILURE:broker` (above) until then: log in before the open on that day.
+
+**What the campaign's approval names** (the review's C9; nothing runs without it):
+- the build record (its commit, in `paper-portfolio-1.evidence`) and the session inputs the start
+  prints (`PAPER_SESSION_INPUTS`: the runtime config's, the lexicon's, the replay file's and the
+  mapping's digests);
+- the portfolio mapping's digest (`PORTFOLIO_MAPPING_SHA256`), and that
+  `config/paper_portfolio_1.toml` carries `approved = true` with the placeholder approver the merge
+  accepted;
+- the campaign's balance recorded in the journal's header;
+- the runtime config's `max_quote_age_seconds` (the close's limit, judged again before each stop's
+  cancel), its cycle cadence (`cadence_seconds`: a part-filled close lacks a stop for the exit's
+  life plus up to one cycle) and its `lookup_horizon_seconds`;
+- the gateway's caps of the family's terms as the sizer sets them (the committed floor terms block
+  anything the sizer did not size), so that they never bind before the rules.
 
 **When trading in a contract has ended.** Three events end trading in a contract for the rest of
 the campaign. *A sale by hand not attributed the same day* (below, "A sale by hand"), *or a fill in

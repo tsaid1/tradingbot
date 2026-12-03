@@ -55,6 +55,8 @@ SIZE_ZERO = "PORTFOLIO_SIZE_ZERO"
 RISK_UNDEFINED = "PORTFOLIO_RISK_UNDEFINED"
 NO_ROUTE = "PORTFOLIO_NO_ROUTE"
 QUOTE_FOR_SIZE = "PORTFOLIO_NO_LIVE_QUOTE_TO_SIZE"
+# the review's D2: an addition whose idea the ledger does not hold is never sized as an opening
+ADD_NOT_HELD = "PORTFOLIO_ADD_IDEA_NOT_HELD"
 # THE HALT OF NEW EXPOSURE (DECIDED 89, point 4): its code, its journal events, its alert, and the
 # core's exceptions that leave an idea's STOP unconfirmed while open. The protection that must be
 # there is the stop; a target that is missing (recorded by the core as not replaced, or not listed)
@@ -73,6 +75,9 @@ TARGET_ALERT = "PORTFOLIO:TARGET_MISSING"
 # DECIDED 94: a stop the binding kept because the quote was stale immediately before its cancel
 STOP_KEPT = "PAPER_PORTFOLIO_STOP_KEPT_QUOTE_STALE"
 STOP_KEPT_KEY = "paper_portfolio_stops_kept"
+# the review's round 5, section 4: a stop kept and since gone (not listed working, or its cancel
+# confirmed in the core's journal) is no longer remembered as kept
+STOP_KEPT_CLEARED = "PAPER_PORTFOLIO_STOP_KEPT_CLEARED"
 # The reconciliation's kinds that say the ledger holds what the broker does not (the count's
 # "disagrees": an idea ended outside the bot, a sale by hand say, which nothing in paper mode settles).
 LEDGER_ABOVE_BROKER = frozenset({"LEDGER_POSITION_MISSING_AT_BROKER", "QUANTITY_MISMATCH"})
@@ -108,8 +113,25 @@ def hand_close_limit(broker, coordinator, runtime_store=None) -> None:
     the two checks always judge against the same value with the same clock."""
     broker.close_policy = coordinator.policy
     broker.close_clock = coordinator.clock
-    broker.idea_flat = lambda ref: idea_flat(coordinator, ref, runtime_store)
+    broker.idea_flat = lambda ref: idea_flat(coordinator, broker, ref)
     broker.reduction_pending = lambda ref: reduction_pending(coordinator, ref)
+    broker.protection_note = lambda: runaway_note(coordinator, broker)
+
+
+def runaway_note(coordinator, broker) -> str:
+    """THE OWNER'S C7, its delivery (the review's round 5): the sentence the runaway HALT carries in
+    its own text, written when it engages: every held idea, its contract and its id, what it
+    holds, its stop and that stop as this session last saw it (the binding's callbacks; no read).
+    The marker survives a restart and the PAPER:HALT alert delivers its text every cycle, so the
+    owner is told even when that cycle's refresh fails. Empty when nothing is held."""
+    held = [p for p in coordinator.store.positions() if p.quantity > 0]
+    if not held:
+        return ""
+    ideas = "; ".join(
+        f"idea {p.idea_id} in {p.symbol} (contract id {_con_id(p)}) holds {p.quantity}, its stop "
+        f"{p.stop_ref} at {p.stop_price}: {broker.last_seen(p.stop_ref)}" for p in held)
+    return (f"THE HELD SHARES MAY LACK PROTECTION: {ideas}. Verify each position and its working "
+            "stop in TWS. ")
 
 
 def reduction_pending(coordinator, order_ref: str) -> bool:
@@ -130,21 +152,34 @@ def reduction_pending(coordinator, order_ref: str) -> bool:
 RECONCILED_KEY = "paper_portfolio_reconciled"  # the last reconciliation's state (record_reconciliation)
 
 
-def idea_flat(coordinator, order_ref: str, runtime_store=None) -> bool:
+def idea_flat(coordinator, broker, order_ref: str) -> bool:
     """Whether the protective order ``order_ref`` belongs to an idea the execution core's ledger
     holds nothing of (its stop, target or backstop): the core cancels such an order as
     housekeeping, never to make room for an exit (the independent review, section 5: no check of
-    the exit applies to it). Only on an AGREED ledger (the review's round 4): the last
-    reconciliation found the ledger and the broker agreeing (clean); otherwise, or with no record
-    of it, False: the cancel is judged as before (a stop kept and alerted is the safer error). An
-    order of no known idea: False."""
-    for p in coordinator.store.positions():
-        if order_ref in (p.stop_ref, p.target_ref, p.backstop_ref):
-            if p.quantity != 0:
-                return False
-            last = runtime_store.get(RECONCILED_KEY) if runtime_store is not None else None
-            return bool(last and last.get("clean") is True)
-    return False
+    the exit applies to it). Only on a FRESH agreement made at the moment of the cancel (the
+    review's round 5, section 2; the record of the last reconciliation describes the state before
+    the fill that made the idea flat): the ledger's total in the idea's contract equals the
+    broker's position the core read in this same set of reads (``positions_read``: read after the
+    executions the ledger was brought up to date with), and the campaign journal's implied
+    position agrees with both. Otherwise, or with no such read, False: the cancel is judged as
+    before (a stop kept and alerted is the safer error). An order of no known idea: False."""
+    positions = coordinator.store.positions()
+    p = next((q for q in positions if order_ref in (q.stop_ref, q.target_ref, q.backstop_ref)),
+             None)
+    if p is None or p.quantity != 0:
+        return False
+    con = _con_id(p)
+    seen = getattr(broker, "positions_read", None)
+    if con is None or seen is None:
+        return False
+    try:
+        agreement = broker.position_agreement(read=False)
+    except Exception:  # noqa: BLE001 - not known: judged as before
+        return False
+    if agreement.get("con_id") != con or agreement.get("implied") is None:
+        return False
+    ledger = sum((Decimal(q.quantity) for q in positions if _con_id(q) == con), Decimal(0))
+    return ledger == Decimal(seen.get(con, 0)) == Decimal(agreement["implied"])
 
 
 # ---------------------------------------------------------------------------- a sale by hand (PF3)
@@ -310,8 +345,10 @@ def size_openings(service, post, mapped: ParsedPost, decisions, quotes, now: dat
         idea_held, idea_avg, stop = 0, None, _dec(a.stop_price)
         if a.action == Action.ADD:
             pos = service.coordinator.store.position(a.idea_reference or "")
-            if pos is not None:
-                idea_held, idea_avg, stop = pos.quantity, _dec(pos.avg_price), _dec(pos.stop_price)
+            if pos is None or pos.quantity <= 0:  # the review's D2: held outright, never sized
+                held_codes[a.action_id] = ADD_NOT_HELD  # as a fresh opening
+                continue
+            idea_held, idea_avg, stop = pos.quantity, _dec(pos.avg_price), _dec(pos.stop_price)
         if positions is None:  # one read of each for the post
             positions = broker.positions()
             open_buys = [o for o in broker.open_orders() if o.side.value == "BUY"]
@@ -439,6 +476,21 @@ def _protection(service, listed: dict | None = None) -> tuple[list[tuple], list[
     return stops, targets
 
 
+def _gone_stops(service, refs) -> list[str]:
+    """Of the stops remembered as kept, those since gone: their cancel confirmed in the core's
+    journal, or not listed working by the broker now (a listing that cannot be read clears only
+    on the journal)."""
+    core = service.coordinator.store
+    try:
+        listed = {o.order_ref: o for o in service.broker.open_orders()}
+    except Exception:  # noqa: BLE001 - unreadable: the journal alone decides
+        listed = None
+    return [ref for ref in refs
+            if any(e.event in ("CANCEL_CONFIRMED", "PROTECTIVE_CANCELLED")
+                   for e in core.journal(ref))
+            or (listed is not None and not _listed(listed, ref, 0))]
+
+
 def _listed(listed: dict, ref: str | None, cover: int) -> bool:
     """The order ``ref`` WORKING as the broker listed it (not pending its cancel), a sale, for at
     least ``cover``."""
@@ -482,13 +534,19 @@ def refresh_exposure_halt(service, now: datetime) -> str | None:
     broker.exposure_check = lambda: exposure_problem(service)
     take = getattr(broker, "take_stop_kept_reports", None)
     reports = take() if callable(take) else []
+    kept = dict(service.store.get(STOP_KEPT_KEY) or {})
     if reports:  # DECIDED 94: each stop kept for a stale quote, journaled and remembered
-        kept = dict(service.store.get(STOP_KEPT_KEY) or {})
         for r in reports:
             service.store.event(now, STOP_KEPT, **r)
             kept[r["stop_ref"]] = r["why"]
+    gone = _gone_stops(service, kept) if kept else []
+    for ref in gone:  # the review's round 5: never "the stop was kept" for a stop that is gone
+        kept.pop(ref)
+        service.store.event(now, STOP_KEPT_CLEARED, stop_ref=ref)
+    if reports or gone:
         service.store.put(STOP_KEPT_KEY, kept, now)
     alert_protection_refused(service, now)
+    journal_evidence(service, now)
     # the review's round 4: the campaign journal's record of every attribution the core holds,
     # idempotent, EVERY cycle (a waiting request no longer blocks the repair of a crash between
     # the core's write and the journal's)
@@ -507,12 +565,18 @@ def refresh_exposure_halt(service, now: datetime) -> str | None:
     keep = set()
     if problem is not None:
         keep.add(EXPOSURE_ALERT)
+        passes = ("exits, protective orders and their amendments still pass"
+                  if broker.halted() is None else
+                  # the review's round 5: while the session is HALTED nothing passes at all
+                  "the session is also HALTED, so nothing is sent at all, not even an exit, a "
+                  "protective order or an amendment, until you remove the HALT marker with the "
+                  "service stopped")
         service.alerter.raise_(EXPOSURE_ALERT, N.UNPROTECTED_POSITION,
                                "New exposure halted: protection not confirmed",
                                f"{problem}. No opening and no addition in any idea of the session "
-                               "until the broker lists that protection again; exits, protective "
-                               "orders and their amendments still pass. Check the session's "
-                               "orders in TWS; protect or exit by hand if the bot cannot.", now)
+                               f"until the broker lists that protection again; {passes}. Check the "
+                               "session's orders in TWS; protect or exit by hand if the bot "
+                               "cannot.", now)
     service.alerter.sweep(EXPOSURE_ALERT, keep, now)
     try:
         _, targets = protection_gaps(service)
@@ -535,6 +599,47 @@ def refresh_exposure_halt(service, now: datetime) -> str | None:
                                "until then the stop protects them.", now)
     service.alerter.sweep(TARGET_ALERT, keep, now)
     return problem
+
+
+# ------------------------------------------------------- the first session's evidence (C10, item 10)
+EVIDENCE = {"CLOSE_READ": "PAPER_PORTFOLIO_EVIDENCE_CLOSE_READ",
+            "STOP_CANCEL_READ": "PAPER_PORTFOLIO_EVIDENCE_STOP_CANCEL_READ",
+            "STOP_SHRINK_READ": "PAPER_PORTFOLIO_EVIDENCE_STOP_SHRINK_READ",
+            "OPENING_SLACK": "PAPER_PORTFOLIO_EVIDENCE_OPENING_SLACK"}
+EVIDENCE_PROBLEM = "PAPER_PORTFOLIO_EVIDENCE_PROBLEM"
+
+
+def journal_evidence(service, now: datetime) -> None:
+    """THE FIRST SESSION'S EVIDENCE (the review's C10; item 10): every passing check the binding
+    kept in memory since the last refresh, journaled now (after the decisions, so it never delays
+    one), one event per kind (``EVIDENCE``), each naming its idea and its contract. No alert."""
+    take = getattr(service.broker, "take_evidence_reports", None)
+    for r in (take() if callable(take) else []):
+        fields = {k: v for k, v in r.items() if k != "kind"}
+        service.store.event(now, EVIDENCE[r["kind"]], idea_id=_evidence_idea(service, r),
+                            **fields)
+    problems = getattr(service.broker, "evidence_problems", None)
+    if problems:  # the delegate's exceptions, swallowed at the core's check (the review's round 6)
+        service.broker.evidence_problems = {}
+        service.store.event(now, EVIDENCE_PROBLEM, counts=dict(problems))
+
+
+def _evidence_idea(service, record: dict) -> str | None:
+    """The idea of an evidence record: the idea whose stop, target or backstop the order is, or
+    whose entry it is, or the core's intent of that reference (an exit); None when none is."""
+    core = service.coordinator.store
+    positions = core.positions()
+    for ref in (record.get("order_refs") or [record.get("order_ref")]):
+        if not ref:
+            continue
+        for p in positions:
+            if ref in (p.stop_ref, p.target_ref, p.backstop_ref) or any(
+                    (x or "").startswith(f"{ref}.") for x in (p.stop_ref, p.target_ref)):
+                return p.idea_id
+        intent = core.intent(ref)
+        if intent is not None:
+            return intent.idea_id
+    return None
 
 
 # ------------------------------------------------------- a protective order the runaway stop refused
@@ -1114,15 +1219,16 @@ def render_count(report: dict) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["ALLOCATION_ALERT", "ALLOCATION_JOURNALED", "ALLOCATION_NOT_JOURNALED",
-           "EXPOSURE_HALT", "EXPOSURE_HALTED", "EXPOSURE_LIFTED", "HAND_ALERT", "HAND_HALT",
-           "HAND_SEEN", "HAND_SETTLED", "KINDS", "PROTECTION_EXCEPTIONS", "RECONCILED",
-           "RUNAWAY_PROTECTION", "RUNAWAY_PROTECTION_ALERT", "SAME_DAY", "SELLS_ALERT",
-           "SELLS_HALT", "SELLS_SEEN", "SIZED", "SIZE_HELD", "SIZE_ZERO", "STOP_KEPT",
-           "TARGET_ALERT", "TARGET_NOT_REPLACED", "TARGET_ROUND_TRIPS", "alert_excess_sells",
+__all__ = ["ADD_NOT_HELD", "ALLOCATION_ALERT", "ALLOCATION_JOURNALED", "ALLOCATION_NOT_JOURNALED",
+           "EVIDENCE", "EVIDENCE_PROBLEM", "EXPOSURE_HALT", "EXPOSURE_HALTED", "EXPOSURE_LIFTED",
+           "HAND_ALERT", "HAND_HALT", "HAND_SEEN", "HAND_SETTLED", "KINDS",
+           "PROTECTION_EXCEPTIONS", "RECONCILED", "RUNAWAY_PROTECTION",
+           "RUNAWAY_PROTECTION_ALERT", "SAME_DAY", "SELLS_ALERT", "SELLS_HALT", "SELLS_SEEN",
+           "SIZED", "SIZE_HELD", "SIZE_ZERO", "STOP_KEPT", "STOP_KEPT_CLEARED", "TARGET_ALERT",
+           "TARGET_NOT_REPLACED", "TARGET_ROUND_TRIPS", "alert_excess_sells",
            "alert_protection_refused", "anchor_limits", "attribute_command",
            "attributions_applied", "attributions_waiting", "count_round_trips", "excess_sells",
            "exposure_problem", "hand_close_limit", "hand_sales", "held_ideas", "idea_flat",
-           "journal_allocations", "protection_gaps", "record_reconciliation", "reduction_pending",
-           "refresh_exposure_halt", "render_count", "render_held", "settle_hand_sales",
-           "size_openings", "waiting_attributions"]
+           "journal_allocations", "journal_evidence", "protection_gaps", "record_reconciliation",
+           "reduction_pending", "refresh_exposure_halt", "render_count", "render_held",
+           "runaway_note", "settle_hand_sales", "size_openings", "waiting_attributions"]

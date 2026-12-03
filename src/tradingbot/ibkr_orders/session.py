@@ -104,7 +104,11 @@ from tradingbot.ibkr_orders.mapping import (
     map_status,
     merge_status,
 )
-from tradingbot.ibkr_orders.portfolio import PortfolioJournal, balance_problem
+from tradingbot.ibkr_orders.portfolio import (
+    PortfolioJournal,
+    balance_problem,
+    frame_ceiling_problem,
+)
 from tradingbot.ibkr_orders.records import (
     AmendRejected,
     CancelFailed,
@@ -1682,8 +1686,16 @@ class PaperOrderSession(IbkrSession):
             if self._caps.portfolio is not None:  # paper-portfolio-1: the wire's own check, run
                 # before the count too, so a frame it refuses is neither counted nor sent
                 policy = _POLICY.get(self._client.conn._token)
+                decoded = PlaceOrderRequest.FromString(body)
                 problems = (["no contract pinned"] if policy is None
-                            else _wire_check(PlaceOrderRequest.FromString(body), policy))
+                            else _wire_check(decoded, policy))
+                o = decoded.order  # the review's C11: the frame's notional against the campaign
+                ceiling = frame_ceiling_problem(  # balance fixed at its start (a hard ceiling)
+                    o.orderType, o.totalQuantity,
+                    o.auxPrice if o.orderType == "STP" else o.lmtPrice, self._caps.portfolio,
+                    self._counter.campaign_balance)
+                if ceiling:
+                    problems.append(ceiling)
                 if problems:
                     raise SendRefused(f"PLACE_ORDER refused at the wire: {problems}")
             self._counter.record(  # fsync'd before the wire

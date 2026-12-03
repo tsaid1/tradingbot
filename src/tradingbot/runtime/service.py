@@ -300,6 +300,23 @@ class _PaperCoordinator(ExecutionCoordinator):
         with self.broker.refreshed_reference_time():
             return super().execute(source, action, gate, now=now)
 
+    def _usable_quote(self, contract, now):
+        """The core's own check, unchanged: what it returns is returned as it is, WHATEVER the
+        evidence does (the review's round 6: any exception of the delegate is swallowed and noted
+        as an evidence problem, never seen by the core). Only then the first session's evidence
+        of a quote that passed (the review's C10): handed to
+        ``runtime.paper.close_read_evidence``, which returns at once for every binding but
+        paper-portfolio-1's."""
+        out = super()._usable_quote(contract, now)
+        try:
+            P.close_read_evidence(self, out, now)
+        except Exception as exc:  # noqa: BLE001 - evidence only: nothing the core can see
+            try:
+                P.evidence_problem(self, exc)
+            except Exception:  # noqa: BLE001, S110 - not even the note may reach the core
+                pass
+        return out
+
 
 def _row_outcome(intent, filled: int) -> tuple[str, list[str], dict] | None:
     """The journal status and reasons a WORKING row takes from its intent's terminal state (None

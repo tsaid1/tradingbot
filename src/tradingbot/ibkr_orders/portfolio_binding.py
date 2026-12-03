@@ -155,6 +155,22 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         # looks at every held idea's stop, whatever frame the HALT refuses after it)
         self.protection_refused_reports: list[dict] = []
         self.runaway_engaged: dict | None = None
+        # the runtime's (``runtime.portfolio.hand_close_limit``; the review's round 5, C7's
+        # delivery): the sentence naming every held idea, its contract and its stop as this
+        # session last saw it, carried in the runaway HALT's own text (it survives a restart and
+        # the PAPER:HALT alert delivers it every cycle, whether or not a refresh runs)
+        self.protection_note: Callable[[], str] | None = None
+        # the broker's position as the core last read it, per contract id, in the current set of
+        # reads (None until a position is read after the latest read of the executions): the flat
+        # idea's skip compares it with the ledger (the review's round 5, section 2)
+        self.positions_read: dict[int, Decimal] | None = None
+        # THE FIRST SESSION'S EVIDENCE (the review's C10; item 10): each check the first session
+        # must measure that PASSED, as the check judged it, kept in memory at the decision (no
+        # I/O, so nothing is delayed) and journaled by the cycle's refresh
+        # (``runtime.portfolio.journal_evidence``): one record per check, never per cycle
+        self.evidence_reports: list[dict] = []
+        self.non_opening = False  # inside the close fix's context: a non-opening's execution
+        self._execution_refs: list[str] = []  # the orders that execution touched (its idea)
 
     def _index_contract(self, session: Any) -> ContractRef | None:
         return None  # no index, no condition: the route's protection is a stop at the broker
@@ -326,12 +342,86 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
             self.runaway_engaged = {"why": runaway, "frame": f"{p.action} {p.order_type} "
                                     f"{p.order_ref} ({kind})",
                                     "noted_at": datetime.now(UTC).isoformat()}
+            try:
+                note = self.protection_note() if self.protection_note is not None else ""
+            except Exception as exc:  # noqa: BLE001 - fail closed: said so in the HALT
+                note = (f"THE HELD SHARES MAY LACK PROTECTION: the held ideas could not be listed "
+                        f"({type(exc).__name__}). Verify every position and its working stop in "
+                        "TWS. ")
+            frame = f"{p.action} {p.order_type} {p.order_ref} for {p.quantity}" + (
+                f" at {p.stop_price}" if p.stop_price is not None else "")
             self._engage_halt(f"{runaway}: the paper portfolio session HALTED; nothing more is "
-                              "sent. Check every order of the experiment in TWS; the session "
-                              "stays halted until you remove its HALT marker with the service "
-                              "stopped")
+                              f"sent (the frame refused: {frame}). {note}Check every order of "
+                              "the experiment in TWS; the session stays halted until you remove "
+                              "its HALT marker with the service stopped")
             return f"PAPER_HALT: {runaway}"
+        if self._sending is not None:  # a frame of the opening passed every check: its slack
+            # (the lead's (c2): read here, after the send-time check read its own clock, so it
+            # is a few microseconds SMALLER than the slack that check judged: conservative)
+            left = (self._sending[0] - datetime.now(UTC)).total_seconds() * 1000
+            self.evidence_reports.append({
+                "kind": "OPENING_SLACK", "order_ref": p.order_ref,
+                "frame": f"{p.action} {p.order_type}", **self._contract_fields(),
+                "slack_ms_measured_after_the_check": round(left, 3),
+                "deadline": self._sending[0].isoformat(), "deadline_why": self._sending[1]})
         return None
+
+    def _contract_fields(self) -> dict:
+        c = self._s.contract
+        return {"symbol": getattr(c, "symbol", None), "con_id": getattr(c, "con_id", None)}
+
+    def take_evidence_reports(self) -> list[dict]:
+        """The first session's evidence kept since the last call (``evidence_reports``)."""
+        out, self.evidence_reports = self.evidence_reports, []
+        return out
+
+    @contextlib.contextmanager
+    def refreshed_reference_time(self):
+        """``IndexExitPaperBroker.refreshed_reference_time`` (the close fix: a non-opening's
+        execution), marking that execution (``non_opening``) and the orders it touches, so that
+        the evidence of the close's own reads names their idea (item 10)."""
+        with super().refreshed_reference_time():
+            self.non_opening, self._execution_refs = True, []
+            try:
+                yield
+            finally:
+                self.non_opening = False
+                for r in self.evidence_reports:
+                    if r.get("kind") == "CLOSE_READ" and r.get("order_refs") is None:
+                        r["order_refs"] = list(self._execution_refs)
+
+    def _touched(self, order_ref: str) -> None:
+        if self.non_opening:
+            self._execution_refs.append(order_ref)
+
+    def executions(self, since: datetime | None = None) -> list:
+        """``IndexExitPaperBroker.executions``. A new set of reads starts: the position must be read
+        again in it before the flat idea's skip may use it (``positions_read``)."""
+        self.positions_read = None
+        return super().executions(since)
+
+    def positions(self) -> list:
+        """``IndexExitPaperBroker.positions``, remembered per contract id (``positions_read``)."""
+        out = super().positions()
+        seen: dict[int, Decimal] = {}
+        for r in out:
+            con = getattr(r.contract, "con_id", None)
+            if con is not None:
+                seen[con] = seen.get(con, Decimal(0)) + Decimal(r.quantity)
+        self.positions_read = seen
+        return out
+
+    def last_seen(self, order_ref: str | None) -> str:
+        """What this session last saw of its own order ``order_ref``, from its callbacks (no read):
+        its status and what remains, or that it has no record of it."""
+        ids = [oid for oid, ref in self._s.order_ids().items() if ref and ref == order_ref]
+        if not ids:
+            return "no record of it in this session"
+        oid = max(ids)
+        status, filled = self._s.exit_state(oid)[:2]
+        sent = self._sent(oid)
+        left = "" if sent is None else f", {Decimal(sent.quantity) - Decimal(filled)} left"
+        return f"{status.value if status is not None else 'no report yet'}{left} (order {oid})"
 
     def take_protection_refused_reports(self) -> list[dict]:
         out, self.protection_refused_reports = self.protection_refused_reports, []
@@ -346,6 +436,7 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         """``IndexExitPaperBroker.submit`` (the exits looked at first, the HALT, the reconciliation
         rule's block, the send deadline, never retried), after one more rule: an opening or an
         addition carries exactly the units the sizer decided for its reference."""
+        self._touched(order.order_ref)
         if order.side == OrderSide.BUY:
             decided = self.sized.get(order.order_ref)
             if decided is None or decided != order.quantity:
@@ -399,6 +490,7 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         (DECIDED 94). A stop shrunk for a reduction is judged in ``modify`` (the lead's decision);
         no other resize is."""
         self._at_cancel = True
+        self._touched(order_ref)
         try:
             return super().cancel(order_ref)
         finally:
@@ -412,13 +504,14 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         core's upkeep among them, is not judged for the quote's age."""
         self._at_shrink = bool(quantity is not None and self.reduction_pending is not None
                                and self.reduction_pending(order_ref))
+        self._touched(order_ref)
         try:
             return super().modify(order_ref, limit_price=limit_price, stop_price=stop_price,
                                   quantity=quantity)
         finally:
             self._at_shrink = False
 
-    def _stale_problem(self) -> str | None:
+    def _stale_problem(self, order_ref: str | None = None) -> str | None:
         """Inside a cancel (or a shrink for a reduction): why the quote just read is too old for the
         close (``STALE_AT_CANCEL``, ``STALE_AT_SHRINK``), or why it cannot be judged
         (``LIMIT_UNKNOWN``: fail closed), or None. No quote recorded for the check (a price
@@ -430,8 +523,17 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         code = STALE_AT_SHRINK if self._at_shrink and not self._at_cancel else STALE_AT_CANCEL
         if q is None:
             return f"{code}: no quote was recorded for this check, so its age is unknown"
-        why = quote_age_problem(q.received_at, clock(), float(policy.max_quote_age_seconds))
-        return f"{code}: the quote read immediately before it was {why}" if why else None
+        at, limit = clock(), float(policy.max_quote_age_seconds)
+        why = quote_age_problem(q.received_at, at, limit)
+        if why:
+            return f"{code}: the quote read immediately before it was {why}"
+        age = (at - q.received_at).total_seconds()  # the check's own inputs (item 10's evidence)
+        self.evidence_reports.append({
+            "kind": "STOP_CANCEL_READ" if code == STALE_AT_CANCEL else "STOP_SHRINK_READ",
+            "order_ref": order_ref, **self._contract_fields(), "age_seconds": age,
+            "limit_seconds": limit, "room_seconds": limit - age,
+            "received_at": q.received_at.isoformat(), "judged_at": at.isoformat()})
+        return None
 
     def _dry_check_exit(self, snap: OrderSnapshot) -> bool:
         """A protective STOP is cancelled or shrunk only when the exit it makes room for would pass
@@ -450,7 +552,8 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         pair = tuple(self._members(group, but=snap.order_id)) if group else ()
         self.last_quote = None
         price = self.exit_limit()  # ONE read of the quote, as before
-        stale = self._stale_problem() if (self._at_cancel or self._at_shrink) else None
+        stale = (self._stale_problem(snap.order_ref) if (self._at_cancel or self._at_shrink)
+                 else None)
         try:
             # a stale quote is judged as no price at all: refused while anything is held (the
             # session's own rule), never when nothing is held (a stop of a flat idea may go)

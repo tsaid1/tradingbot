@@ -388,6 +388,45 @@ def lockout_alert(service, session: dict) -> tuple[str, str, str, str] | None:
             "PAPER PORTFOLIO LOCKED OUT: the contract changed", text)
 
 
+def close_read_evidence(coordinator, out, now) -> None:
+    """THE FIRST SESSION'S EVIDENCE of the close's own quote read (the review's C10; the lead's
+    item 10), from ``service._PaperCoordinator._usable_quote`` after the core's check returned.
+    Every binding but paper-portfolio-1's returns here at once, before anything. A quote that
+    PASSED inside a non-opening's execution is kept in the binding's memory (journaled by the
+    cycle's refresh): its age, the limit and the room. The age is MEASURED IMMEDIATELY AFTER THE
+    CHECK: at the check's own ``now`` when the core was given one, else at the coordinator's clock
+    read once more here, at most microseconds after the check's own read, so it is never smaller
+    than the age the check judged."""
+    broker = coordinator.broker
+    if getattr(broker, "portfolio_rules", None) is None:
+        return
+    q, why = out
+    if q is None or why is not None or not getattr(broker, "non_opening", False):
+        return
+    at = now if now is not None else coordinator.clock()
+    age = (at - q.received_at).total_seconds()
+    limit = float(coordinator.policy.max_quote_age_seconds)
+    broker.evidence_reports.append({
+        "kind": "CLOSE_READ", "symbol": q.contract.symbol, "con_id": q.contract.con_id,
+        "age_seconds_measured_after_the_check": age, "limit_seconds": limit,
+        "room_seconds": limit - age, "received_at": q.received_at.isoformat(),
+        "measured_at": at.isoformat(), "order_refs": None})
+
+
+def evidence_problem(coordinator, exc: BaseException) -> None:
+    """An exception of ``close_read_evidence``, which ``service._PaperCoordinator._usable_quote``
+    swallowed so that the core never sees it (the review's round 6): counted on paper-portfolio-1's
+    binding by its type (journaled by the cycle's refresh, no alert); nothing for any other
+    binding."""
+    broker = coordinator.broker
+    if getattr(broker, "portfolio_rules", None) is None:
+        return
+    problems = dict(getattr(broker, "evidence_problems", None) or {})
+    name = type(exc).__name__
+    problems[name] = problems.get(name, 0) + 1
+    broker.evidence_problems = problems
+
+
 def working_while_flat(coordinator, broker) -> list[tuple[str, str]]:
     """THE RECONCILIATION RULE of paper mode: (order reference, text) of every working order of the
     experiment while the ledger or the broker's position holds no share. Not counted: the
@@ -505,9 +544,9 @@ __all__ = ["BUILD_RECORD_SCRIPT", "CONTRACT_CHANGED_KEY", "EXECUTION_OVERRIDES",
            "PAPER_QUEUE_REFUSED", "PORTFOLIO_EXECUTION_OVERRIDES", "PORTFOLIO_EXPERIMENT",
            "PORTFOLIO_MAPPING_FILE", "PORTFOLIO_MAPPING_SHA256", "RUNTIME_EXPERIMENTS",
            "WORKING_WHILE_FLAT", "PaperStartRefused", "anchor_limits", "build_broker",
-           "build_problem", "build_record_path", "execution_overrides", "hand_limits",
-           "line_problem", "load_mapping", "lockout_alert", "lockout_reason",
-           "lockout_record_text", "operator_cli_problem", "operator_queue_refused",
-           "operator_requests_applied", "order_capable_problem", "record_reconciliation",
-           "replay_file_sha256", "service_problem", "session_inputs", "size_openings",
-           "working_while_flat"]
+           "build_problem", "build_record_path", "close_read_evidence", "evidence_problem",
+           "execution_overrides", "hand_limits", "line_problem", "load_mapping", "lockout_alert",
+           "lockout_reason", "lockout_record_text", "operator_cli_problem",
+           "operator_queue_refused", "operator_requests_applied", "order_capable_problem",
+           "record_reconciliation", "replay_file_sha256", "service_problem", "session_inputs",
+           "size_openings", "working_while_flat"]
