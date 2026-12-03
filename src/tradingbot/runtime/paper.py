@@ -48,6 +48,20 @@ MAPPING_SHA256 = "aa182c3881099de84b16cfa839b579c4a18aaa43806c0ec6822cd1d1e816fa
 EXIT_VALIDITY_SECONDS = 10.0
 EXECUTION_OVERRIDES = {"protective_tif": TimeInForce.DAY, "exit_price_policy": "TOUCH",
                        "exit_validity_seconds": EXIT_VALIDITY_SECONDS}
+# paper-portfolio-1 (DECIDED 80; NOT authorized): the runtime's paper PORTFOLIO session, run in mode
+# "paper" INSTEAD of paper-runtime-1 when the private order config names it (runtime.portfolio).
+# Its own committed mapping, loaded by content, and the same bounded exit mode except that the
+# protective orders are good-till-cancelled (a position is held for days, protected at the broker)
+# and THE FLOOR (DECIDED 89): after an exit that ended without flattening an idea WITH a target, the
+# idea's stop is placed again for what it holds (the target is not; PROTECTIVE_TARGET_NOT_REPLACED
+# records it), as the core's default mode does. paper-runtime-1 keeps EXECUTION_OVERRIDES as is.
+PORTFOLIO_EXPERIMENT = "paper-portfolio-1"
+PORTFOLIO_MAPPING_FILE = REPO / "config" / "paper_portfolio_1.toml"
+PORTFOLIO_MAPPING_SHA256 = "6d24148292b3fe770d5ea760d84767517718612440ee1f91fb120d772e7b5316"
+PORTFOLIO_EXECUTION_OVERRIDES = {**EXECUTION_OVERRIDES, "protective_tif": TimeInForce.GTC,
+                                 "restore_stop_beside_target": True}
+# The experiments paper mode can run, each with its committed mapping's digest.
+RUNTIME_EXPERIMENTS = {EXPERIMENT_NAME: MAPPING_SHA256, PORTFOLIO_EXPERIMENT: PORTFOLIO_MAPPING_SHA256}
 # Environments a broker outside paper mode may never declare: an account that trades.
 _TRADING_ENVIRONMENTS = (BrokerEnvironment.PAPER, BrokerEnvironment.LIVE)
 _BINDING_MODULE = "tradingbot.ibkr_orders.broker"  # where every order-capable binding derives from
@@ -57,10 +71,25 @@ class PaperStartRefused(ValueError):
     """Paper mode cannot start as configured (nothing was sent)."""
 
 
-def load_mapping(path: str | Path) -> MappingPolicy:
-    """The experiment's committed mapping, identified by content (refused otherwise)."""
-    return MappingPolicy.for_paper_experiment(path, experiment=EXPERIMENT_NAME,
-                                              sha256=MAPPING_SHA256)
+def load_mapping(path: str | Path, broker=None) -> MappingPolicy:
+    """The experiment's committed mapping, identified by content (refused otherwise). The
+    experiment is the one the paper binding serves (``broker``; none: paper-runtime-1)."""
+    experiment = EXPERIMENT_NAME if broker is None else _experiment_of(broker)
+    return MappingPolicy.for_paper_experiment(path, experiment=experiment,
+                                              sha256=RUNTIME_EXPERIMENTS[experiment])
+
+
+def _experiment_of(broker) -> str:
+    name = getattr(getattr(broker, "experiment", None), "name", None)
+    if name not in RUNTIME_EXPERIMENTS:
+        raise PaperStartRefused(f"paper mode runs {sorted(RUNTIME_EXPERIMENTS)} only")
+    return name
+
+
+def execution_overrides(broker) -> dict:
+    """The coordinator's settings of the experiment the paper binding serves."""
+    return (PORTFOLIO_EXECUTION_OVERRIDES if _experiment_of(broker) == PORTFOLIO_EXPERIMENT
+            else EXECUTION_OVERRIDES)
 
 
 def order_capable_problem(mode: str, broker) -> str | None:
@@ -89,8 +118,13 @@ def service_problem(*, broker, source, allow_what_if_mapping: bool,
     if not isinstance(source, ReplayFileSource):
         return "paper mode reads its instructions from a local replay file only"
     from tradingbot.ibkr_orders.caps import EXPERIMENTS
+    from tradingbot.ibkr_orders.portfolio_binding import PortfolioPaperBroker
     from tradingbot.ibkr_orders.runtime_binding import IndexExitPaperBroker
-    if (not isinstance(broker, IndexExitPaperBroker)
+    if (isinstance(broker, PortfolioPaperBroker)  # paper-portfolio-1 (DECIDED 80)
+            and broker.experiment is EXPERIMENTS.get(PORTFOLIO_EXPERIMENT)
+            and broker_environment(broker) is BrokerEnvironment.PAPER):
+        return None
+    if (not isinstance(broker, IndexExitPaperBroker) or isinstance(broker, PortfolioPaperBroker)
             or broker.experiment is not EXPERIMENTS.get(EXPERIMENT_NAME)
             or broker_environment(broker) is not BrokerEnvironment.PAPER):
         return f"paper mode runs on the {EXPERIMENT_NAME} paper binding only"
@@ -120,7 +154,9 @@ def build_record_path(cfg, commit: str) -> Path:
     order config's state directory (a record of paper-test-3 lives in that experiment's and never
     serves here)."""
     from tradingbot.ibkr_orders.counter import JOURNAL_DIR
-    return cfg.state_dir / JOURNAL_DIR / f"{EXPERIMENT_NAME}.evidence" / f"build-{commit}.json"
+    name = getattr(getattr(cfg, "experiment", None), "name", None)  # paper-portfolio-1: its own
+    name = name if name in RUNTIME_EXPERIMENTS else EXPERIMENT_NAME
+    return cfg.state_dir / JOURNAL_DIR / f"{name}.evidence" / f"build-{commit}.json"
 
 
 def build_problem(cfg) -> str | None:
@@ -184,14 +220,15 @@ def line_problem(post) -> str | None:
     return f"{LINE_NOT_LIVE}: provenance {getattr(post.provenance, 'value', post.provenance)}"
 
 
-def session_inputs(config, *, lexicon_sha256: str | None, replay_sha256: str) -> dict:
+def session_inputs(config, *, lexicon_sha256: str | None, replay_sha256: str,
+                   experiment: str = EXPERIMENT_NAME) -> dict:
     """What the session's approval names (the review's section 1): the SHA-256 of the runtime
     config as it was read and parsed (None: not read from a file), of the lexicon as parsed (None:
     no lexicon), of the replay file at start, and the committed mapping's."""
-    return {"experiment": EXPERIMENT_NAME,
+    return {"experiment": experiment,
             "runtime_config_sha256": getattr(config, "source_sha256", None),
             "lexicon_sha256": lexicon_sha256, "replay_file_sha256": replay_sha256,
-            "mapping_sha256": MAPPING_SHA256}
+            "mapping_sha256": RUNTIME_EXPERIMENTS[experiment]}
 
 
 def anchor_limits(mapping: MappingPolicy) -> dict[str, float]:
@@ -200,6 +237,9 @@ def anchor_limits(mapping: MappingPolicy) -> dict[str, float]:
     opening is the earliest of each observation plus its limit."""
     anchors = [e.entry_anchor for e in mapping.entries.values()
                if getattr(e, "entry_anchor", None) is not None]
+    if getattr(mapping, "paper_experiment", None) == PORTFOLIO_EXPERIMENT:
+        from tradingbot.runtime.portfolio import anchor_limits as portfolio_limits
+        return portfolio_limits(mapping, PaperStartRefused)
     if len(anchors) != 1 or anchors[0].max_reference_last_age_seconds is None:
         raise PaperStartRefused("the paper mapping must anchor exactly one family by the index's "
                                 "last")
@@ -269,19 +309,33 @@ def build_broker(order_config: Path, *, state_dir: Path, session_factory=None):
     from tradingbot.ibkr_orders.runtime_binding import IndexExitPaperBroker
 
     cfg = load_order_config(order_config)
-    if cfg.experiment.name != EXPERIMENT_NAME:
+    if cfg.experiment.name not in RUNTIME_EXPERIMENTS:
         raise PaperStartRefused(f"the order config names {cfg.experiment.name!r}; paper mode runs "
-                                f"{EXPERIMENT_NAME!r} only")
+                                f"{EXPERIMENT_NAME!r} or {PORTFOLIO_EXPERIMENT!r} only")
     from tradingbot.ibkr_orders.session import PaperOrderSession  # the broker SDK, from here on
 
     problem = build_problem(cfg)  # before any session: this experiment's own build record
     if problem:
         raise PaperStartRefused(f"BUILD REFUSED: {problem}")
-    session = (session_factory or PaperOrderSession)(cfg)
-    if not isinstance(session, PaperOrderSession):
-        raise PaperStartRefused("paper mode runs on a PaperOrderSession only")
+
+    def connected():
+        session = (session_factory or PaperOrderSession)(cfg)
+        if not isinstance(session, PaperOrderSession):
+            raise PaperStartRefused("paper mode runs on a PaperOrderSession only")
+        try:
+            session.connect()
+        except BaseException:
+            session.disconnect()
+            raise
+        return session
+
+    session = connected()
     try:
-        session.connect()
+        if cfg.experiment.name == PORTFOLIO_EXPERIMENT:  # DECIDED 80: the portfolio's binding
+            from tradingbot.ibkr_orders.portfolio_binding import PortfolioPaperBroker
+            return PortfolioPaperBroker(session, sent_record=Path(state_dir) / SENT_RECORD,
+                                        halt_file=Path(state_dir) / PAPER_HALT_FILE,
+                                        reconnect_session=connected)
         return IndexExitPaperBroker(session, sent_record=Path(state_dir) / SENT_RECORD,
                                     halt_file=Path(state_dir) / PAPER_HALT_FILE)
     except BaseException:
@@ -289,9 +343,28 @@ def build_broker(order_config: Path, *, state_dir: Path, session_factory=None):
         raise
 
 
+def size_openings(service, post, mapped, decisions, quotes, now):
+    """paper-portfolio-1 only: every opening and addition sized from the broker's own balance
+    before the gateway decides (``runtime.portfolio.size_openings``). Any other binding: the
+    post's actions and quotes exactly as they are."""
+    if getattr(service.broker, "portfolio_rules", None) is None:
+        return mapped, quotes
+    from tradingbot.runtime.portfolio import size_openings as size
+    return size(service, post, mapped, decisions, quotes, now)
+
+
+def record_reconciliation(service, rec, now) -> None:
+    """paper-portfolio-1 only: the reconciliation's result, for the round-trip count."""
+    if getattr(service.broker, "portfolio_rules", None) is not None:
+        from tradingbot.runtime.portfolio import record_reconciliation as record
+        record(service, rec, now)
+
+
 __all__ = ["BUILD_RECORD_SCRIPT", "EXECUTION_OVERRIDES", "EXIT_VALIDITY_SECONDS", "EXPERIMENT_NAME",
            "LINE_NOT_LIVE", "MAPPING_FILE", "MAPPING_SHA256", "PAPER_HALT_FILE", "PAPER_MODE",
-           "WORKING_WHILE_FLAT", "PaperStartRefused", "anchor_limits", "build_broker",
-           "build_problem", "build_record_path", "line_problem", "load_mapping",
-           "order_capable_problem", "replay_file_sha256", "service_problem", "session_inputs",
-           "working_while_flat"]
+           "PORTFOLIO_EXECUTION_OVERRIDES", "PORTFOLIO_EXPERIMENT", "PORTFOLIO_MAPPING_FILE",
+           "PORTFOLIO_MAPPING_SHA256", "RUNTIME_EXPERIMENTS", "WORKING_WHILE_FLAT",
+           "PaperStartRefused", "anchor_limits", "build_broker", "build_problem",
+           "build_record_path", "execution_overrides", "line_problem", "load_mapping",
+           "order_capable_problem", "record_reconciliation", "replay_file_sha256",
+           "service_problem", "session_inputs", "size_openings", "working_while_flat"]
