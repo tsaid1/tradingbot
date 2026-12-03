@@ -138,6 +138,45 @@ def test_the_provenance_lock_never_refuses_a_delivered_post(tmp_path):
         assert len(run.frames()) == 3 and run.submissions() == 3 and run.ledger() == [1]
 
 
+# ================================================================== a delivered repost (C1)
+
+
+def test_a_delivered_repost_is_never_an_order(tmp_path):
+    """The review of 1a02580, F1 and C1: a repost the collector marks as such is never the
+    publisher's instruction. An opening's text delivered as a repost while flat sends nothing; the
+    same text delivered as his own post opens the one share; a close's text delivered as a repost
+    sends nothing and the share stays held and protected."""
+    handoff, run = delivery_run(tmp_path)
+    with run:
+        run.cycle()
+        run.advance(1)
+        reposted_entry = deliver(run, handoff, ENTRY_TEXT, n=1, repost=True)
+        run.cycle()
+        run.cycles(2)
+        (sig,) = signals(run, reposted_entry["post_id"])
+        assert sig["duplicate"] == 0
+        rows = decided(run, reposted_entry["post_id"])
+        assert rows and all(r["status"] == "NO_TRADE" for r in rows), rows
+        assert all("REPOST_NOT_AUTHOR_INSTRUCTION" in r["reasons"] for r in rows), rows
+        assert run.frames() == [] and run.submissions() == 0 and run.ledger() == []
+        own = deliver(run, handoff, ENTRY_TEXT, n=2)
+        run.cycle()
+        run.cycles(2)
+        assert [(d["action"], d["status"]) for d in decided(run, own["post_id"])] == [
+            ("OPEN", "EXECUTED")], run.explain()
+        frames = run.frames()
+        assert len(frames) == 3 and run.protection() == ["CONFIRMED"]
+        run.advance(5)
+        reposted_close = deliver(run, handoff, CLOSE_TEXT, n=3, repost=True)
+        run.cycle()
+        run.cycles(2)
+        rows = decided(run, reposted_close["post_id"])
+        assert rows and all(r["status"] == "NO_TRADE" for r in rows), rows
+        assert run.frames() == frames and run.submissions() == 3
+        assert run.ledger() == [1] and run.broker_position() == 1
+        assert run.protection() == ["CONFIRMED"]
+
+
 # ================================================================== a version delivered twice
 
 
@@ -157,6 +196,72 @@ def test_a_version_delivered_twice_makes_no_second_signal_and_no_order(tmp_path,
         assert len(signals(run, line["post_id"])) == 1  # not even a duplicate row
         assert run.frames() == frames and list(run.session._counter.entries) == journal
         assert run.ledger() == [1] and run.protection() == ["CONFIRMED"]
+
+
+# ================================================================== a close crashed and redelivered (C7)
+
+
+class RuntimeCrash(BaseException):
+    """The runtime process dying (nothing catches it)."""
+
+
+@pytest.mark.parametrize("collector_writes_it_again", [False, True])
+def test_a_delivered_close_crashed_and_redelivered_sends_no_additional_sell(
+        tmp_path, collector_writes_it_again):
+    """C7 (the review of 1a02580, section 2: the crash tested was the opening's, never the
+    close's): a publisher close is delivered, decided and executed (one SELL, both exits
+    cancelled, flat); the runtime dies after its journal and before its cursor moves past the
+    close; restarted, it is handed the close again (and the collector may write it again). The
+    redelivery is a duplicate row with no gateway pass: zero additional SELL orders, frames or
+    submissions, still flat and reconciled."""
+    handoff, run = delivery_run(tmp_path)
+    handoff.append(event_line("START", at="2026-12-16T14:59:00Z", test=False))
+    with run:
+        opened(run, handoff)
+        run.advance(5)
+        now = run.clock()
+        close = post_line(snowflake(now - timedelta(seconds=1), 3), now - timedelta(seconds=1),
+                          now, text=CLOSE_TEXT)
+        handoff.append(close)
+        source = run.service.source
+        commit = source.commit
+
+        def crash_at_commit(post):
+            if post.post_id == close["post_id"]:
+                raise RuntimeCrash
+            return commit(post)
+
+        source.commit = crash_at_commit
+        run.delivered()
+        with pytest.raises(RuntimeCrash):
+            run.cycle()
+        (first,) = signals(run, close["post_id"])
+        assert first["duplicate"] == 0
+        assert [(d["action"], d["status"]) for d in decided(run, close["post_id"])] == [
+            ("CLOSE", "EXECUTED")], run.explain()
+        sells = [f for f in run.frames() if f["action"] == "SELL"]
+        frames, submissions = run.frames(), run.submissions()
+        journal = list(run.session._counter.entries)
+        assert len(sells) == 3  # the two index exits and the close's own SELL
+        if collector_writes_it_again:
+            handoff.append(close)
+        run.restart()
+        assert run.service.source.cursor() == "3"  # before the close: handed it again
+        run.delivered()
+        run.cycle()
+        run.cycles(3)
+        rows = signals(run, close["post_id"])
+        assert [s["duplicate"] for s in rows] == [0, 1]
+        dup = run.service.store.signal_actions(rows[1]["seq"])
+        assert [(a["action"], a["gate_decided_at"]) for a in dup if a["action"] == "CLOSE"] == [
+            ("CLOSE", None)]  # recorded, never decided again
+        assert [f for f in run.frames() if f["action"] == "SELL"] == sells  # zero additional
+        assert run.frames() == frames and run.submissions() == submissions
+        assert list(run.session._counter.entries) == journal
+        assert run.ledger() == [0] and run.broker_position() == 0
+        rec = run.service.last_reconciliation
+        assert rec is not None and rec.clean
+        assert run.service.source.cursor() == "4"  # a second copy is never a post: no commit
 
 
 # ================================================================== lateness from publication
@@ -269,6 +374,161 @@ def test_the_delivery_file_opened_to_others_mid_session_is_not_read(tmp_path):
         run.cycle()
         assert [(d["action"], d["status"]) for d in decided(run, line["post_id"])] == [
             ("OPEN", "EXECUTED")], run.explain()
+
+
+# ================================================================== a file replaced mid-session (C2)
+
+
+def test_a_delivery_file_replaced_mid_session_stops_the_source_and_alerts_at_once(tmp_path):
+    """C2 through the paper runtime: the delivery file is replaced by another one (the same path,
+    still private) that holds a close. The cycle that meets it reads nothing, alerts the owner in
+    plain words at once (not after the source's failure threshold) and keeps alerting on the usual
+    schedule only; the share stays held with its exits."""
+    from dlv_handoff import canonical
+
+    from tradingbot.runtime.service import SOURCE_CONDITION_PREFIX
+    from tradingbot.runtime.sources import DELIVERY_SOURCE_STOPPED
+
+    handoff, run = delivery_run(tmp_path)
+    with run:
+        opened(run, handoff)
+        frames = run.frames()
+        run.advance(5)
+        now = run.clock()
+        close = post_line(snowflake(now - timedelta(seconds=1), 9), now - timedelta(seconds=1),
+                          now, text=CLOSE_TEXT)
+        data = b"".join(canonical(x) + b"\n" for x in [
+            event_line("START_POINT", at="x", mode="WINDOW_START", since_id_set=False), close])
+        fd = os.open(handoff.path, os.O_WRONLY | os.O_TRUNC)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        run.delivered()
+        run.cycle()
+        told = [(t, m) for k, t, m in run.notifier.sent if k == DELIVERY_SOURCE_STOPPED]
+        assert len(told) == 1, run.notifier.sent
+        title, message = told[0]
+        assert title == "Delivery file: the runtime stopped reading posts"
+        assert str(handoff.path) in message and "shortened, rotated or replaced" in message
+        assert CLOSE_TEXT not in message and ENTRY_TEXT not in message
+        assert signals(run, close["post_id"]) == []  # nothing of the replacement was read
+        assert run.service.health["source"].consecutive_failures == 1
+        run.cycles(3)
+        assert len([k for k, _, _ in run.notifier.sent if k == DELIVERY_SOURCE_STOPPED]) == 1
+        keys = {a["key"] for a in run.service.store.open_alerts_under(SOURCE_CONDITION_PREFIX)}
+        assert "SOURCE_CONDITION:DELIVERY:STOPPED" in keys
+        assert signals(run, close["post_id"]) == [] and run.frames() == frames
+        assert run.ledger() == [1] and run.broker_position() == 1
+        assert run.protection() == ["CONFIRMED"]
+
+
+# ================================================================== a bad line (C4)
+
+
+def test_a_close_followed_by_a_bad_line_is_acted_on_then_the_source_stops_and_says_so(tmp_path):
+    """C4 through the paper runtime (the review's case: before, a publisher close followed by a
+    bad line was never read until the file was repaired, by then stale): the close is decided and
+    executed, then the source stops at the bad line and the owner is told in plain words in the
+    same cycle; the next cycles read nothing and do not alert again before the usual schedule."""
+    from tradingbot.runtime.sources import DELIVERY_SOURCE_STOPPED
+
+    handoff, run = delivery_run(tmp_path)
+    handoff.append(event_line("START", at="2026-12-16T14:59:00Z", test=False))
+    with run:
+        opened(run, handoff)
+        run.advance(5)
+        now = run.clock()
+        close = post_line(snowflake(now - timedelta(seconds=1), 3), now - timedelta(seconds=1),
+                          now, text=CLOSE_TEXT)
+        later = post_line(snowflake(now, 4), now, now, text=ENTRY_TEXT)
+        handoff.append(close)
+        handoff.append_raw(b'{"kind": "POST",\n')  # line 5
+        handoff.append(later)
+        run.delivered()
+        run.cycle()
+        assert [(d["action"], d["status"]) for d in decided(run, close["post_id"])] == [
+            ("CLOSE", "EXECUTED")], run.explain()
+        told = [m for k, _, m in run.notifier.sent if k == DELIVERY_SOURCE_STOPPED]
+        assert len(told) == 1
+        assert f"Line 5 of the delivery file {handoff.path} is not a valid delivery line " \
+               "(NOT_JSON)" in told[0]
+        assert CLOSE_TEXT not in told[0] and ENTRY_TEXT not in told[0]
+        run.cycles(3)
+        assert run.ledger() == [0] and run.broker_position() == 0
+        assert signals(run, later["post_id"]) == []  # nothing after the bad line
+        assert run.service.health["source"].consecutive_failures >= 1
+        assert len([k for k, _, _ in run.notifier.sent if k == DELIVERY_SOURCE_STOPPED]) == 1
+
+
+# ================================================================== a re-dated post (C6)
+
+
+def test_a_late_post_re_dated_as_fresh_is_never_acted_on(tmp_path):
+    """C6 through the paper runtime (the review's F3): an opening whose post id was created 95 s
+    ago but whose line says it was published a second ago (a collector defect writing its receipt
+    time as the publication) would pass the 90-second rule as fresh. Its times disagree with its
+    id's own: the source stops at it, nothing is decided or sent, the owner is told at once."""
+    import re
+
+    from tradingbot.runtime.sources import DELIVERY_SOURCE_STOPPED
+
+    handoff, run = delivery_run(tmp_path)
+    handoff.append(event_line("START", at="2026-12-16T14:59:00Z", test=False))
+    with run:
+        run.cycle()
+        run.advance(120)  # well past the first start
+        run.cycle()
+        now = run.clock()
+        line = post_line(snowflake(now - timedelta(seconds=95), 1), now - timedelta(seconds=1),
+                         now, text=ENTRY_TEXT)
+        handoff.append(line)
+        run.delivered()
+        run.cycle()
+        run.cycles(2)
+        assert signals(run, line["post_id"]) == [] and run.frames() == []
+        assert run.submissions() == 0 and run.ledger() == []
+        (told,) = [m for k, _, m in run.notifier.sent if k == DELIVERY_SOURCE_STOPPED]
+        assert re.search(r"\(ID_TIME_MISMATCH:post_id:-94\.\d{3}s\)", told), told
+        assert "cannot be trusted for the 90-second rule" in told and ENTRY_TEXT not in told
+
+
+# ================================================================== the collector's own lines (C3)
+
+
+def test_a_stopped_collector_is_alerted_at_once_and_its_lines_journaled(tmp_path):
+    """C3 through the paper runtime: the collector's STOP line is alerted in plain words in the
+    cycle that reads it (a stopped collector is not "no posts"), re-alerted only on the usual
+    schedule, resolved by its next START; every event line is journaled once."""
+    from tradingbot.runtime.service import SOURCE_CONDITION_PREFIX
+    from tradingbot.runtime.sources import DELIVERY_COLLECTOR_EVENT, DELIVERY_COLLECTOR_STOPPED
+
+    handoff, run = delivery_run(tmp_path)
+    handoff.append(event_line("START", at="2026-12-16T14:59:00Z", test=False))
+    with run:
+        opened(run, handoff)
+
+        def told() -> list[str]:
+            return [m for k, _, m in run.notifier.sent if k == DELIVERY_COLLECTOR_STOPPED]
+
+        assert told() == []
+        handoff.append(event_line("STOP", at="2026-12-16T15:00:30Z", code="STOPPED_BY_OWNER"))
+        run.cycle()
+        (message,) = told()
+        assert "stopped delivering at 2026-12-16T15:00:30Z (code STOPPED_BY_OWNER" in message
+        assert str(handoff.path) in message and ENTRY_TEXT not in message
+        run.cycles(3)
+        assert len(told()) == 1
+        (alert,) = run.service.store.open_alerts_under(SOURCE_CONDITION_PREFIX)
+        assert alert["key"] == "SOURCE_CONDITION:DELIVERY:COLLECTOR_STOPPED"
+        assert run.service.health["source"].consecutive_failures == 0  # still read, not failing
+        handoff.append(event_line("START", at="2026-12-16T15:01:00Z", test=False))
+        run.cycle()
+        assert run.service.store.open_alerts_under(SOURCE_CONDITION_PREFIX) == []
+        journaled = [(e["detail"]["line"], e["detail"]["kind"]) for e in run.service.store.events()
+                     if e["event"] == DELIVERY_COLLECTOR_EVENT]
+        assert journaled == [(1, "START_POINT"), (2, "START"), (4, "STOP"), (5, "START")]
+        assert run.ledger() == [1] and run.protection() == ["CONFIRMED"]
 
 
 # ================================================================== independence and one reader

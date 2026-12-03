@@ -585,13 +585,35 @@ file instead of the owner's own replay file:
 - Who writes it: the collector, never the owner and never the runtime. The runtime makes no
   request of any kind; it reads that one file, never the review's record or any other file of the
   collector's private root, and writes nothing there.
-- What the runtime takes: only `POST` lines; the collector's event lines (`START_POINT`, `START`,
-  `STOP`, `GAP`, `GAP_END`) are skipped; an unterminated last line is a write in progress and is
-  read once complete; a version whose post id is already on an earlier line is skipped (the
-  collector's own rule), also across a restart of either side; any other line stops the source.
+- What the runtime takes: only `POST` lines are posts; the collector's event lines
+  (`START_POINT`, `START`, `STOP`, `GAP`, `GAP_END`) are never posts (below); an unterminated last
+  line is a write in progress and is read once complete; a version whose post id is already on an
+  earlier line is skipped (the collector's own rule), also across a restart of either side; any
+  other line stops the source (below).
+- A bad line (not UTF-8, not JSON, nested too deep, not an object, an unknown kind, a missing or
+  invalid field, a check that is not a boolean, a line longer than 256 KiB): the valid posts before
+  it are handed out first, then the source STOPS at that line, with the same plain-words alert and
+  journal as a replaced file (below). The message names the line and its code, never its content;
+  for an unknown kind it says the collector may have been updated (this runtime then needs the
+  same update). Nothing at or after the line is read until it is repaired. Every exception while
+  reading is this source's own error, never the cycle's (`UNEXPECTED:<type>` when it is not a
+  line's). A file larger than 16 MiB is not read at all (`FILE_TOO_LARGE`).
 - What travels unchanged: the version's post id, the root's source id, the revision, the
   publication time (the original one, also for an edit), the edit time and the collector's
   receipt time, which the journal keeps as its own value. The author is the collector's check.
+- The times against the post ids' own. An X post id carries the moment X created that version:
+  a first revision's id is checked against its publication, an edit's root id against its
+  publication and its own id against its edit time. A difference beyond 2 s
+  (`DELIVERY_ID_TIME_TOLERANCE_SECONDS`, proposed; the owner's number) stops the source at that
+  line like any bad line (`ID_TIME_MISMATCH:<which id>:<difference>`, `EDIT_WITHOUT_REVISED_AT`,
+  `ID_NOT_A_SNOWFLAKE:<which id>`): a collector defect writing its receipt or an edit's time as
+  the publication would otherwise make a late post look fresh. X's own `created_at` is the id's
+  time cut to the second, so an honest line differs by under 1 s; a re-dated post can look at most
+  2 s younger than it is.
+- The collector's three checks, `author_verified`, `text_complete` and `is_repost`, must each be
+  JSON `true` or `false`. Anything else (a missing key, `null`, `1`, `"true"`) is not the
+  collector's word and stops the source, as a malformed line does. The gateway then blocks an
+  unverified post, holds a cut-off one and never trades a repost (`REPOST_NOT_AUTHOR_INSTRUCTION`).
 - Every post is LIVE (`LIVE_API_USER_CONTEXT`): decided at the runtime's clock, with the signal-age
   rule and the opening's send deadline counted from the post's publication, never from the
   collector's receipt. A post read too late is retained and refused as stale
@@ -603,6 +625,25 @@ file instead of the owner's own replay file:
   (`SOURCE_EDIT_REQUIRES_REVIEW`), as it holds any edited post.
 - The replay file's rules hold unchanged: the owner-only rule at start and at every poll, its
   digest at start, `kind = "replay"`. Every other mode refuses this format.
+- A file shortened, rotated or replaced. With each committed post the source keeps, in its own
+  state, the bytes consumed so far (their length and SHA-256). At every poll, before anything is
+  read, the file must still begin with exactly those bytes. Otherwise (`FILE_SHRUNK`,
+  `FILE_REWRITTEN`, or a state that records lines read without their bytes,
+  `STATE_WITHOUT_PREFIX`) the source STOPS: nothing more is read, the owner is alerted at once in
+  plain words (`DELIVERY_SOURCE_STOPPED`, open while the stop lasts, then on the usual re-alert
+  schedule) and the stop is journaled once (`DELIVERY_SOURCE_STOPPED`; `DELIVERY_SOURCE_RESUMED`
+  when the original file is put back). Only the content counts: the same bytes under a new inode
+  are the same file.
+- The collector's own lines. Each event line is journaled once (`DELIVERY_COLLECTOR_EVENT`: its
+  line number, kind, codes and times; a value that is not a code is replaced, never copied), and
+  the collector's state they show is alerted in plain words while it lasts: STOPPED
+  (`DELIVERY_COLLECTOR_STOPPED`: a `STOP` after its last `START`, or no `START` at all; a stopped
+  collector is not "no posts"), its READS FAILING (`DELIVERY_COLLECTOR_GAP`: a `GAP` not yet
+  followed by a `GAP_END`; posts then arrive late and are refused as stale), or a run in TEST MODE
+  (`DELIVERY_COLLECTOR_TEST_MODE`: a `START` with `test = true`; its posts are invented, and the
+  session acts on them like any other). The source keeps reading meanwhile. A collector that dies
+  without writing its `STOP` (a crash, a kill, the machine asleep) still looks like a quiet
+  publisher: the file carries no heartbeat of the collector.
 
 **The build record.** Before any order session is built, `runtime.paper.build_broker` runs the
 adapter's check (`scripts/ibkr_paper_build_record.py`, `check_record`) on this checkout's record in
@@ -873,16 +914,33 @@ instead of the owner's own replay file:
   state directory per session, the first start is the session's start.
 - The runtime's state directory and the order config's state directory live outside the S&P 500
   record's private root: the owner's review reads that folder, and the runtime opens nothing there
-  but the delivery file, read only.
+  but the delivery file, read only. When the config is parsed (and again at the assembly), any of
+  the runtime's write paths (`paths.state_dir`, `paths.halt_file`, `notify.log_file`,
+  `notify.alerts_file`, `interpreter.review_log_path`) that lies in the delivery file's folder,
+  however it is spelled (a symlink, `..`, another letter case, the folder itself), is refused
+  (`DELIVERY_WRITE_PATH_INSIDE_COLLECTOR_FOLDER`, naming the keys). The order config's own
+  `state_dir` is refused the same way as soon as that private config is read, before the build
+  record and any session (`runtime.paper.build_broker`). Only that folder is known to the runtime,
+  not the whole private root: keep the rest of the root clear by hand.
 - The latency chain: the collector's poll (its configured cadence), then the runtime's next cycle
   (every five seconds), then the decision. Lateness counts from the post's publication: a post that
   reaches the runtime too late is refused as stale (`SOURCE_STALE_OR_FUTURE`), never sent late. A
-  slow cadence or a low read quota shows as such refusals in the journal.
+  slow cadence or a low read quota shows as such refusals in the journal. `tests/dlv_latency.py`
+  measures the chain offline: a stand-in of the collector's poll loop at its cadence writes each
+  invented post published since its last poll, and the runtime runs its real loop
+  (`RuntimeService.run_forever`) on the fake SDK session; per post it prints the collector's wait,
+  the runtime's wait, the decision's work and the age at the decision against 90 s. The worst case
+  is about the collector's cadence plus the runtime's cadence plus a cycle's work. X's own delay
+  before a new post can be read is not measured offline.
 - A duplicate row in the signal journal (`duplicate = 1`) means the runtime was handed a post it
   had already decided: it stopped after its decision and before its cursor moved past the post,
   and the restarted process read it again. The row carries the recorded outcome, the gateway is
   not asked again (no `gate_decided_at`) and nothing is sent. A post the collector delivered twice
-  is passed on once and leaves no such row.
+  is passed on once and leaves no such row. A publisher close handed again this way sends no
+  second SELL (tested on the fake SDK session). Readers of the journal: the Execution page's
+  lifecycle table labels the row a duplicate and leaves it out of the latency table; its coverage
+  table counts it as one more signal (and execution) of its family. In paper mode that coverage
+  table is empty (the paper mapping is not read there).
 
 **Liveness, for the whole session.** There is no background thread: the exits are watched (a sold
 exit's sibling secured, an entry cancelled at its deadline, the reconciliation rule, the HALT and

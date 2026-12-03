@@ -22,6 +22,7 @@ from tradingbot.runtime.config import (
     ConfigError,
     ReplaySourceConfig,
     RuntimeConfig,
+    delivery_write_path_problem,
 )
 from tradingbot.runtime.mapping import FamilyMapping, MappingPolicy
 from tradingbot.runtime.notify import ChannelContext, Notifier, build_channels
@@ -70,6 +71,9 @@ def build_source(
         if src.format == DELIVERY_FORMAT:  # the collector's handoff (DECIDED 76): always private
             if config.mode != paper.PAPER_MODE:  # paper mode only (DECIDED 78)
                 raise ConfigError(f"the {DELIVERY_FORMAT} source runs in paper mode only")
+            problem = delivery_write_path_problem(config)  # again, for a config built around
+            if problem:  # the parser (C5)
+                raise ConfigError(problem)
             return DeliveryFileSource(src.file, store, clock=clock,
                                       expected_author_id=src.expected_author_id)
         return ReplayFileSource(
@@ -178,10 +182,13 @@ def build_service(
     if config.mode == "mock":
         broker = SimBroker(config.broker_db, account=config.mock.account, clock=clock)
     elif config.mode == paper.PAPER_MODE:
+        delivery = getattr(config.source, "format", None) == DELIVERY_FORMAT  # (C5)
         try:
             broker = paper.build_broker(config.paper.order_config,
                                         state_dir=config.paths.state_dir,
-                                        session_factory=session_factory)
+                                        session_factory=session_factory,
+                                        refuse_inside=config.source.file.parent if delivery
+                                        else None)
         except paper.PaperStartRefused as exc:
             raise ConfigError(f"paper mode: {exc}") from None
     else:

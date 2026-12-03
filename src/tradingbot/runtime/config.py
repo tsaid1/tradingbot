@@ -24,6 +24,7 @@ simulated account.
 from __future__ import annotations
 
 import hashlib
+import os
 import tomllib
 from decimal import Decimal
 from pathlib import Path
@@ -42,10 +43,58 @@ DELIVERY_FORMAT = "sp500_delivery"  # the collector's delivery file as the sourc
 # reading would look just written and pass the signal-age rule (the lead's addition to correction
 # round 3, finding F1; the owner's to accept). Refused with this code before anything is built.
 PAPER_COMPRESSION_REFUSED = "PAPER_SOURCE_COMPRESSION_REFUSED"
+# The collector's delivery file as the source (C5; the review of 1a02580, F6): no path the runtime
+# writes, nor its halt switch, may lie in the delivery file's folder (the collector's private
+# folder, which the owner's sealed review reads). Refused with this code before anything is built.
+DELIVERY_WRITE_PATH_REFUSED = "DELIVERY_WRITE_PATH_INSIDE_COLLECTOR_FOLDER"
 
 
 class ConfigError(ValueError):
     """The configuration is missing, malformed, or asks for something this build refuses."""
+
+
+def path_inside(path: str | os.PathLike, folder: str | os.PathLike) -> bool:
+    """True when ``path`` is ``folder`` or lies under it, whether or not it exists yet: by its
+    resolved path (symlinks, ``..``), and by the identity (device and inode) of each of its
+    existing ancestors, so another spelling of the folder (a case-insensitive volume, a hard or
+    symbolic link) is the folder too."""
+    real, base = os.path.realpath(path), os.path.realpath(folder)
+    if real == base or real.startswith(base.rstrip(os.sep) + os.sep):
+        return True
+    try:
+        target = os.stat(folder)
+    except OSError:
+        return False
+    p = Path(os.path.abspath(path))
+    for ancestor in (p, *p.parents):
+        try:
+            st = os.stat(ancestor)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (target.st_dev, target.st_ino):
+            return True
+    return False
+
+
+def delivery_write_path_problem(config: RuntimeConfig, extra: dict | None = None) -> str | None:
+    """Why this paper config may not follow the collector's delivery file, or None: the config
+    keys whose path lies in the delivery file's folder (``path_inside``). ``extra``: further
+    named paths (the order config's state directory, read where that config is loaded)."""
+    if not (isinstance(config.source, ReplaySourceConfig)
+            and config.source.format == DELIVERY_FORMAT):
+        return None
+    folder = config.source.file.parent
+    named = {"paths.state_dir": config.paths.state_dir, "paths.halt_file": config.paths.halt_file,
+             "notify.log_file": config.notification_log,
+             "notify.alerts_file": config.alerts_file,
+             "interpreter.review_log_path": config.interpreter.review_log_path, **(extra or {})}
+    inside = [key for key, p in named.items() if p is not None and path_inside(p, folder)]
+    if not inside:
+        return None
+    return (f"{DELIVERY_WRITE_PATH_REFUSED}: {', '.join(inside)} lie(s) in the folder of the "
+            f"collector's delivery file ({folder}). The owner's sealed review reads that folder "
+            "and the runtime writes nothing there: move each outside the S&P 500 record's private "
+            "root")
 
 
 class PathsConfig(StrictModel):
@@ -353,12 +402,16 @@ def parse_config(raw: dict, *, base: Path) -> RuntimeConfig:
             raise ConfigError(str(exc)) from None
     _resolve_paths(raw, base)
     try:
-        return RuntimeConfig.model_validate(raw)
+        config = RuntimeConfig.model_validate(raw)
     except ValidationError as exc:
         problems = "; ".join(
             f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
         )
         raise ConfigError(f"invalid runtime config: {problems}") from None
+    problem = delivery_write_path_problem(config)  # None unless the delivery format (C5)
+    if problem:
+        raise ConfigError(problem)
+    return config
 
 
 def _check_mode_tables(raw: dict) -> None:
