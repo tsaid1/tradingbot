@@ -31,11 +31,12 @@ def iso(dt: datetime | None) -> str | None:
 
 def post_line(post_id: str, published: datetime, received: datetime, *, text: str,
               revision: int = 1, source_id: str | None = None, revised: datetime | None = None,
-              verified: bool = True, complete: bool = True, window: str = "IN") -> dict:
+              verified: bool = True, complete: bool = True, window: str = "IN",
+              repost: bool = False) -> dict:
     """One ``POST`` line, with the collector's ``post_line`` keys."""
     return {"kind": "POST", "source_id": source_id or post_id, "post_id": post_id,
             "revision": revision, "author_verified": verified, "text_complete": complete,
-            "is_repost": False, "published_at": iso(published), "revised_at": iso(revised),
+            "is_repost": repost, "published_at": iso(published), "revised_at": iso(revised),
             "received_at": iso(received), "window": window,
             "conversation_id": source_id or post_id, "links": [], "media": [], "text": text,
             "tool_version": TOOL_VERSION}
@@ -156,6 +157,7 @@ def run(cfg, p, *, transport, clock, wall_time, sleep, out, max_polls, after_wri
 from pathlib import Path
 
 PRIVATE = {private!r}  # None: the scratch root's own private folder
+{import_code}
 
 
 def paths():
@@ -200,6 +202,7 @@ def setup_config(root, token_expires_at=0):
     (root / "creds").mkdir(exist_ok=True)
     cfg = {{"token_file": TOKEN_FILE or str(root / "creds" / "tokens.json"),
            "client_file": str(root / "creds" / "client.json")}}
+    cfg = {{k: v for k, v in cfg.items() if k != {drop_key!r}}}
     (root / "config" / "collect.toml").write_text(json.dumps(cfg))
     return cfg, paths()
 ''',
@@ -207,17 +210,30 @@ def setup_config(root, token_expires_at=0):
 
 
 def stand_in_collector(folder: Path, *, private: Path | None = None,
-                       token_file: Path | None = None) -> Path:
+                       token_file: Path | None = None, import_code: str = "",
+                       no_allowance: bool = False, drop_key: str | None = None,
+                       start_code: str = "") -> Path:
     """An INVENTED collector folder (no private code) with the module names and calls the proof's
     collector role uses (``tests/dlv_proof.py``). ``private`` points its ``paths()`` private folder
-    elsewhere; ``token_file`` makes its setup return a config naming that token file."""
+    elsewhere; ``token_file`` makes its setup return a config naming that token file;
+    ``import_code`` is one line its ``sp500_common`` runs when imported (before any guard of
+    names can look); ``no_allowance`` leaves out its ``allowance_path``; ``drop_key`` leaves that
+    key out of its setup's config; ``start_code`` is one line its ``set_start`` runs first (after
+    every guard of names has looked)."""
     folder = Path(folder)
     for rel, text in _STAND_IN.items():
         p = folder / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         if rel in ("sp500_common.py", "tests/test_collect.py"):
             text = text.format(private=None if private is None else str(private),
-                               token_file=None if token_file is None else str(token_file))
+                               token_file=None if token_file is None else str(token_file),
+                               import_code=import_code, drop_key=drop_key)
+        if rel == "collect.py" and start_code:
+            head = "def set_start(cfg, p, *, transport, clock, wall_time, out):\n"
+            text = text.replace(head, head + "    " + start_code + "\n")
+        if rel == "collect.py" and no_allowance:
+            text = text.replace('def allowance_path(p):\n    return Path(p["config"]).parent / '
+                                '"allowance.json"\n', "")
         p.write_text(text, encoding="utf-8")
     return folder
 

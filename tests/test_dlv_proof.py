@@ -19,7 +19,16 @@ from pathlib import Path
 
 import pytest
 from dlv_handoff import stand_in_collector
-from dlv_proof import NOT_NAMED, PATH_REFUSED, REDUCE_TEXT, find_tools, outside_root, run_proof
+from dlv_proof import (
+    NOT_NAMED,
+    PATH_REFUSED,
+    REDUCE_TEXT,
+    UNKNOWN_REFUSED,
+    WRITE_REFUSED,
+    find_tools,
+    outside_root,
+    run_proof,
+)
 
 TOOLS = find_tools()
 PROOF = Path(__file__).resolve().parent / "dlv_proof.py"
@@ -94,6 +103,70 @@ def test_a_collector_step_inside_the_scratch_root_is_accepted(tmp_path):
         assert r.returncode == 0 and line in r.stdout, (r.stdout, r.stderr)
     assert (root / "private" / "delivery.jsonl").read_text().splitlines() == [
         "STAND_IN START_POINT", "STAND_IN POST"]
+
+
+# ================================================================== the backstop (the review of fa675df, round 2)
+
+IMPORT_WRITES = {
+    "a file written": ("Path({t!r}).write_text('x')", "open"),
+    "a folder created": ("os.mkdir({t!r})", "os.mkdir"),
+    "a file moved out of the root": (
+        ("Path(os.environ['SP500_FOLLOW_TEST_ROOT'], 'f').write_text('x'); "
+         "os.rename(os.path.join(os.environ['SP500_FOLLOW_TEST_ROOT'], 'f'), {t!r})"),
+        "os.rename"),
+    "a write the collector's own code catches": (
+        "with __import__('contextlib').suppress(OSError): Path({t!r}).write_text('x')", "open"),
+}
+
+
+@pytest.mark.parametrize("case", list(IMPORT_WRITES))
+def test_the_backstop_refuses_a_write_outside_the_root_from_the_collectors_import(tmp_path,
+                                                                                  case):
+    """The review of fa675df, round 2: some collector code (its import, ``paths()``, its setup)
+    runs before the names can be checked. An audit hook installed before its first import
+    refuses every write outside the scratch root, names the event (never the path) and fails
+    the step, also when the collector's own code catches the refusal."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    code, event = IMPORT_WRITES[case]
+    tools = stand_in_collector(tmp_path / "collector",
+                               import_code=code.format(t=str(outside / "written")))
+    r = collector_step(tools, root, SETUP)
+    assert r.returncode == 3, (r.stdout, r.stderr)
+    assert f"{WRITE_REFUSED} event={event}" in r.stdout, r.stdout
+    assert str(outside) not in r.stdout + r.stderr
+    assert list(outside.iterdir()) == []  # nothing written where it points
+    assert not any(p.name == "delivery.jsonl" for p in root.rglob("*"))  # no starting point
+
+
+def test_a_refused_write_the_collectors_setup_catches_still_fails_the_step(tmp_path):
+    """A write refused during the collector's own setup (after every check of names) that its
+    code catches and goes on from: the step still fails, and nothing is written there."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    code = IMPORT_WRITES["a write the collector's own code catches"][0]
+    tools = stand_in_collector(tmp_path / "collector",
+                               start_code=code.format(t=str(outside / "written")))
+    r = collector_step(tools, root, SETUP)
+    assert "STAND_IN START_POINT written" in r.stdout  # the collector's code went on
+    assert r.returncode == 3, (r.stdout, r.stderr)
+    assert f"{WRITE_REFUSED} event=open" in r.stdout and list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("missing", ["allowance_path", "token_file", "client_file"])
+def test_a_setup_path_the_guard_cannot_find_refuses_the_step(tmp_path, missing):
+    """The review of fa675df, round 2: a function or config key the guard expects but cannot
+    find no longer skips its check silently; the step is refused before its starting point."""
+    root = tmp_path / "root"
+    root.mkdir()
+    kw = {"no_allowance": True} if missing == "allowance_path" else {"drop_key": missing}
+    tools = stand_in_collector(tmp_path / "collector", **kw)
+    r = collector_step(tools, root, SETUP)
+    assert r.returncode == 3, (r.stdout, r.stderr)
+    assert r.stdout.startswith(f"{UNKNOWN_REFUSED} names={missing}"), r.stdout
+    assert not any(p.name == "delivery.jsonl" for p in root.rglob("*"))
 
 
 def test_the_collectors_folder_is_found_only_when_named(tmp_path, monkeypatch):

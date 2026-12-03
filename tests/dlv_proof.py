@@ -6,12 +6,20 @@ read, and the real collector is never started.
     TRADINGBOT_SP500_TOOLS=<workspace>/eval_tools/sp500 PYTHONPATH=src \
         python tests/dlv_proof.py OUT_DIR [--tools <folder>] [--json FILE] [--product-timings]
 
-OPT-IN, AND GUARDED (the review of 1a02580, B1). The collector's code is private: the proof runs it
-only when its folder is NAMED (``TRADINGBOT_SP500_TOOLS``, or ``--tools`` here), never one found by
-walking up from the repository; without it a default ``pytest`` run skips the proof. Each
-collector step refuses (``COLLECTOR_REFUSED code=PATH_OUTSIDE_SCRATCH_ROOT``, exit 3) before its
-code writes anything unless every path it would use resolves, symlinks resolved, under the
-step's scratch root (``outside_root``).
+OPT-IN, AND GUARDED (the review of 1a02580, B1, and of fa675df, round 2). The collector's code is
+private: the proof runs it only when its folder is NAMED (``TRADINGBOT_SP500_TOOLS``, or
+``--tools`` here), never one found by walking up from the repository; without it a default
+``pytest`` run skips the proof. Each collector step runs in its own process under two guards:
+(1) THE BACKSTOP, an audit hook installed before anything of the collector is imported
+(``write_guard``): every write-open, creation, rename, removal, permission change or database
+connection whose path does not resolve under the step's scratch root is refused and the step exits
+3 (``COLLECTOR_REFUSED code=WRITE_OUTSIDE_SCRATCH_ROOT``); its temporary files go inside that root;
+(2) the paths the collector NAMES (``paths()``, its setup's token and client files, the allowance
+marker) must resolve under the root (``outside_root``; ``PATH_OUTSIDE_SCRATCH_ROOT``), checked
+before its starting point or a delivery is written, and a name the guard expects but cannot find
+refuses the step (``SETUP_PATH_UNKNOWN``) instead of skipping its check. What the backstop cannot
+see: what Python does not audit (``stat``, ``flock``, ``mmap``) and writes by native code outside
+Python's own file calls.
 
 The ONE reader of the publisher's timeline is the S&P 500 record's collector
 (``eval_tools/sp500/collect.py``, in the workspace, outside this repository). It runs here in its
@@ -136,20 +144,67 @@ def _refuse(*args, **kwargs):
 
 
 PATH_REFUSED = "COLLECTOR_REFUSED code=PATH_OUTSIDE_SCRATCH_ROOT"
+WRITE_REFUSED = "COLLECTOR_REFUSED code=WRITE_OUTSIDE_SCRATCH_ROOT"
+UNKNOWN_REFUSED = "COLLECTOR_REFUSED code=SETUP_PATH_UNKNOWN"
+# Python's audit events that write, create, move or remove a path (the backstop's scope).
+_WRITE_EVENTS = frozenset({"os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.chmod",
+                           "os.chown", "os.truncate", "os.link", "os.symlink", "os.utime",
+                           "shutil.copyfile", "shutil.copytree", "shutil.move", "shutil.rmtree",
+                           "sqlite3.connect"})
+_TWO_PATHS = frozenset({"os.rename", "os.link", "os.symlink", "shutil.copyfile",
+                        "shutil.copytree", "shutil.move"})
+_OPEN_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+
+
+def write_guard(root: Path, refusals: list):
+    """THE BACKSTOP (the review of fa675df, round 2): an audit hook for the collector's process,
+    installed before anything of the collector is imported. Every write-open, creation, rename,
+    removal, permission change or database connection whose path does not resolve under the
+    scratch ``root`` (symlinks resolved) is refused (``PermissionError``) and named by its audit
+    event (never its path); ``refusals`` records each, so a step whose code caught the error still
+    exits 3."""
+    base = os.path.realpath(root)
+
+    def written(event: str, args: tuple) -> list:
+        if event == "open":
+            path, mode, flags = (tuple(args) + (None, None, None))[:3]
+            writes = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
+                isinstance(flags, int) and bool(flags & _OPEN_WRITE_FLAGS))
+            return [path] if writes else []
+        if event in _TWO_PATHS:
+            return list(args[:2])
+        return list(args[:1]) if event in _WRITE_EVENTS else []
+
+    def hook(event: str, args: tuple) -> None:
+        for path in written(event, args):
+            if not isinstance(path, (str, bytes, os.PathLike)):
+                continue  # a descriptor: its path was checked when it was opened
+            real = os.path.realpath(os.fsdecode(path))
+            if real != base and not real.startswith(base + os.sep) and real != os.devnull:
+                refusals.append(event)
+                print(f"{WRITE_REFUSED} event={event}", flush=True)
+                raise PermissionError(WRITE_REFUSED)
+
+    return hook
 
 
 def _collector_role(tools: Path, step: dict) -> int:
     """ONE step of the collector's ordinary code path, in its own process, on the fake delivery
     (``FakeX.from_file(<test root>/fake_x.json)``: the collector's own test-mode transport).
 
+    THE BACKSTOP (the review of fa675df, round 2): ``write_guard``'s audit hook is installed
+    before the collector's first module is imported, so no write of its Python code outside the
+    scratch root happens, from the import on (``WRITE_OUTSIDE_SCRATCH_ROOT``, exit 3).
+
     THE GUARD (B1): that every path stays in the scratch root is a contract of the collector's
     private code (its ``paths()`` honouring ``SP500_FOLLOW_TEST_ROOT``), which this repository does
-    not pin. So before any collector code may write, everything ``paths()`` returns must resolve
-    under the scratch root (the setup writes into that root and into the config's folder, which
-    ``paths()`` names); after the setup, and before a delivery step runs, so must the config's
-    token and client files and the allowance marker it returns. Otherwise the step prints
-    ``COLLECTOR_REFUSED code=PATH_OUTSIDE_SCRATCH_ROOT`` with the names (never a path) and exits 3,
-    having written nothing more."""
+    not pin. Everything ``paths()`` returns must resolve under the scratch root before the setup
+    runs; after the setup, before its starting point or a delivery is written, so must the
+    config's token and client files and the allowance marker it names. A name the guard expects
+    but cannot find (no ``allowance_path``, no ``token_file`` or ``client_file`` key) refuses the
+    step (``SETUP_PATH_UNKNOWN``). The collector's import, ``paths()`` and setup run before those
+    checks; the backstop covers them. A refusal prints ``COLLECTOR_REFUSED code=...`` with names
+    or an event (never a path) and exits 3."""
     import socket
 
     for name in ("connect", "connect_ex", "bind"):
@@ -159,6 +214,17 @@ def _collector_role(tools: Path, step: dict) -> int:
     if root.is_symlink() or not root.is_dir():
         print(f"{PATH_REFUSED} names=scratch_root (not a real folder)")
         return 3
+    refusals: list[str] = []
+    sys.addaudithook(write_guard(root, refusals))  # before anything of the collector is imported
+    try:
+        return _collector_step(tools, root, step, refusals)
+    except PermissionError:
+        if refusals:  # the backstop refused a write; its line is printed
+            return 3
+        raise
+
+
+def _collector_step(tools: Path, root: Path, step: dict, refusals: list) -> int:
     sys.path[:] = [str(tools), str(tools / "tests")] + [
         p for p in sys.path if p and Path(p).resolve() != HERE]
     import collect as C  # first: it puts the collector's own product pin on the path
@@ -170,12 +236,19 @@ def _collector_role(tools: Path, step: dict) -> int:
             print(f"{PATH_REFUSED} names={','.join(bad)}")
         return bool(bad)
 
-    def returned(cfg: dict, p: dict) -> dict:
+    def returned(cfg: dict, p: dict) -> dict | None:
+        """The paths the setup names; None (refused, fail closed) when one cannot be found."""
         allowance = getattr(C, "allowance_path", None)
-        return {**p, "token_file": cfg.get("token_file"), "client_file": cfg.get("client_file"),
-                **({"allowance": allowance(p)} if allowance else {})}
+        unknown = [k for k in ("token_file", "client_file")
+                   if not isinstance(cfg.get(k), (str, os.PathLike))]
+        unknown += [] if callable(allowance) else ["allowance_path"]
+        if unknown:
+            print(f"{UNKNOWN_REFUSED} names={','.join(unknown)}")
+            return None
+        return {**p, "token_file": cfg["token_file"], "client_file": cfg["client_file"],
+                "allowance": allowance(p)}
 
-    if refused(paths()):  # before ANY collector code may write
+    if refusals or refused(paths()):  # before the setup or a delivery runs
         return 3
     from fake_x import FakeX
     from invented import Clock
@@ -185,14 +258,16 @@ def _collector_role(tools: Path, step: dict) -> int:
     fake = FakeX.from_file(root / "fake_x.json")
     if step["cmd"] == "setup":  # as test_collect.py: invented config, credentials, test allowance
         cfg, p = setup_config(root, token_expires_at=4102444800)
-        if refused(returned(cfg, p)):  # before the starting point is written
+        named = returned(cfg, p)
+        if refusals or named is None or refused(named):  # before the starting point
             return 3
         rc = C.set_start(cfg, p, transport=fake, clock=clock,
                          wall_time=lambda: clock().timestamp(), out=print)
     else:
         p = paths()
         cfg = C.load_config(p["config"], test=True)
-        if refused(returned(cfg, p)):  # before the delivery writes
+        named = returned(cfg, p)
+        if refusals or named is None or refused(named):  # before the delivery writes
             return 3
         crash = step.get("crash_after")
         crash_id = fake.posts[crash]["id"] if crash is not None else None
@@ -212,7 +287,7 @@ def _collector_role(tools: Path, step: dict) -> int:
     print(f"FAKE_DELIVERY timeline_requests={fake.timeline_requests} "
           f"token_requests={fake.token_requests} posts_served={fake.posts_served}")
     print("COLLECTOR_COUNTS " + " ".join(f"{k}={counts.get(k, 0)}" for k in C.Counts.KEYS))
-    return rc
+    return 3 if refusals else rc  # a refused write the collector's code caught still fails
 
 
 # ============================================================================= the proof
@@ -293,8 +368,10 @@ class Proof:
         self._write_spec()
         env = {k: v for k, v in os.environ.items()
                if k not in ("PYTHONPATH", "PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
+        tmp = self.collector_root / "tmp"  # its temporary files inside its root (the backstop)
+        tmp.mkdir(mode=0o700, exist_ok=True)
         env.update(SP500_FOLLOW_TEST_ROOT=str(self.collector_root), TRADINGBOT_BLOCK_IBAPI="1",
-                   PYTHONDONTWRITEBYTECODE="1")
+                   PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(tmp))
         paused = self.run is not None and _clock.ShiftedDatetime.paused is None
         if paused:
             _clock.pause()

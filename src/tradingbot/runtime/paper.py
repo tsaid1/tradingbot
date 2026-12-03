@@ -33,6 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from tradingbot.execution.broker import BrokerEnvironment, TimeInForce, broker_environment
+from tradingbot.runtime.config import DELIVERY_WRITE_PATH_REFUSED, path_inside
 from tradingbot.runtime.mapping import PAPER_MODE, MappingPolicy
 from tradingbot.runtime.operator_lines import OperatorLineSource
 from tradingbot.runtime.sources import PrivateFileError, ReplayFileSource, read_private_file
@@ -591,14 +592,18 @@ def working_while_flat(coordinator, broker) -> list[tuple[str, str]]:
     return out
 
 
-def build_broker(order_config: Path, *, state_dir: Path, session_factory=None):
+def build_broker(order_config: Path, *, state_dir: Path, session_factory=None,
+                 refuse_inside: Path | None = None):
     """The assembly of paper mode (``runtime.app.build_service``): the private order config
     (``load_order_config``: 0600, owner, paper only; it must name ``paper-runtime-1``), the BUILD
     RECORD (``build_problem``: this checkout's record in paper-runtime-1's own evidence directory;
     refused otherwise, before any session), the order session (exactly ``PaperOrderSession``;
     ``session_factory`` is a test seam whose result must still be one), connected (identity gate,
     order-mode check, contract, baseline), then the binding (the index resolved once; what it
-    sends recorded in ``state_dir``). Anything that fails disconnects the session."""
+    sends recorded in ``state_dir``). Anything that fails disconnects the session.
+    ``refuse_inside`` (only with the collector's delivery file as the source, C5; None for every
+    other source): its folder; an order config whose state directory lies in it is refused here,
+    as soon as that config is read, before the build record and any session."""
     from tradingbot.ibkr_orders.config import load_order_config
     from tradingbot.ibkr_orders.runtime_binding import IndexExitPaperBroker
 
@@ -606,6 +611,12 @@ def build_broker(order_config: Path, *, state_dir: Path, session_factory=None):
     if cfg.experiment.name not in RUNTIME_EXPERIMENTS:
         raise PaperStartRefused(f"the order config names {cfg.experiment.name!r}; paper mode runs "
                                 f"{EXPERIMENT_NAME!r} or {PORTFOLIO_EXPERIMENT!r} only")
+    if refuse_inside is not None and path_inside(cfg.state_dir, refuse_inside):
+        raise PaperStartRefused(f"{DELIVERY_WRITE_PATH_REFUSED}: the order config's state_dir "
+                                "lies in the folder of the collector's delivery file "
+                                f"({refuse_inside}). The owner's sealed review reads that folder "
+                                "and the runtime writes nothing there: move it outside the S&P "
+                                "500 record's private root")
     from tradingbot.ibkr_orders.session import PaperOrderSession  # the broker SDK, from here on
 
     problem = build_problem(cfg)  # before any session: this experiment's own build record

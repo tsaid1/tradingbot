@@ -202,6 +202,10 @@ SHADOW_CANDIDATE_REFUSED = ("a candidate lexicon may not run in shadow mode: an 
                             "directory, and a shadow run reads a real broker session")
 # Bounds the arithmetic only; max_backoff_seconds still bounds the wait itself.
 MAX_BACKOFF_EXPONENT = 32
+# The conditions a source names itself (``alert_conditions``), alerted under this prefix. Only the
+# collector's delivery file names any (runtime.sources.DeliveryFileSource); no other source has
+# the method, so for every other source and mode nothing is raised or resolved under it.
+SOURCE_CONDITION_PREFIX = "SOURCE_CONDITION:"
 FAILURE_KIND = {
     "source": N.SOURCE_FAILURE,
     "broker": N.BROKER_FAILURE,
@@ -2133,6 +2137,23 @@ class RuntimeService:
                     "unprotected and their sibling is not secured by the product: do not restart "
                     "while a share is held, and watch the exits in TWS", now)
             self.alerter.sweep("PAPER:", keep, now)
+        # 9. The conditions the source itself names (only a source with ``alert_conditions``).
+        self._raise_source_conditions(now)
+
+    def _raise_source_conditions(self, now: datetime) -> None:
+        """A source that defines ``alert_conditions()`` (key -> (kind, title, message), the
+        conditions true at its last poll) has each raised under ``SOURCE_CONDITION_PREFIX`` +
+        key, on the usual schedule, and resolved once it no longer names it. Only the collector's
+        delivery file defines it (``runtime.sources.DeliveryFileSource``): for every other source
+        this returns at once and no alert is raised or resolved."""
+        conditions = getattr(self.source, "alert_conditions", None)
+        if conditions is None:
+            return
+        keep = set()
+        for key, (kind, title, message) in conditions().items():
+            keep.add(SOURCE_CONDITION_PREFIX + key)
+            self.alerter.raise_(SOURCE_CONDITION_PREFIX + key, kind, title, message, now)
+        self.alerter.sweep(SOURCE_CONDITION_PREFIX, keep, now)
 
     def _heartbeat(self, report: CycleReport) -> None:
         now = self.clock()
