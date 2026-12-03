@@ -63,6 +63,9 @@ PROTECTION_EXCEPTIONS = frozenset({"UNPROTECTED_POSITION", "PROTECTION_UNVERIFIE
                                    "EXIT_OUTCOME_UNKNOWN", "EXIT_CANCEL_UNCONFIRMED"})
 TARGET_NOT_REPLACED = "PROTECTIVE_TARGET_NOT_REPLACED"  # the core's record of a target not given back
 TARGET_ALERT = "PORTFOLIO:TARGET_MISSING"
+# DECIDED 94: a stop the binding kept because the quote was stale immediately before its cancel
+STOP_KEPT = "PAPER_PORTFOLIO_STOP_KEPT_QUOTE_STALE"
+STOP_KEPT_KEY = "paper_portfolio_stops_kept"
 # The reconciliation's kinds that say the ledger holds what the broker does not (the count's
 # "disagrees": an idea ended outside the bot, a sale by hand say, which nothing in paper mode settles).
 LEDGER_ABOVE_BROKER = frozenset({"LEDGER_POSITION_MISSING_AT_BROKER", "QUANTITY_MISMATCH"})
@@ -89,6 +92,27 @@ def anchor_limits(mapping, refused) -> dict[str, float]:
         raise refused("the portfolio mapping must anchor exactly one family (phase 1)")
     a = anchors[0]
     return {"signal": float(a.max_signal_age_seconds), "quote": float(a.max_quote_age_seconds)}
+
+
+def hand_close_limit(broker, coordinator) -> None:
+    """At start (``runtime.paper.hand_limits``): the close's quote-age limit and its clock, for the
+    binding's check immediately before a stop's cancel (DECIDED 94). The core's OWN policy object
+    and clock, never a copy: the binding reads ``policy.max_quote_age_seconds`` when it checks, so
+    the two checks always judge against the same value with the same clock."""
+    broker.close_policy = coordinator.policy
+    broker.close_clock = coordinator.clock
+    broker.idea_flat = lambda ref: idea_flat(coordinator, ref)
+
+
+def idea_flat(coordinator, order_ref: str) -> bool:
+    """Whether the protective order ``order_ref`` belongs to an idea the execution core's ledger
+    holds nothing of (its stop, target or backstop): the core cancels such an order as
+    housekeeping, never to make room for an exit (the independent review, section 5: no check of
+    the exit applies to it). An order of no known idea: False (judged as before)."""
+    for p in coordinator.store.positions():
+        if order_ref in (p.stop_ref, p.target_ref, p.backstop_ref):
+            return p.quantity == 0
+    return False
 
 
 def _held(action, code: str):
@@ -222,6 +246,7 @@ def protection_gaps(service) -> tuple[list[str], list[str]]:
         return [], []
     listed = {o.order_ref: o for o in service.broker.open_orders()}
     open_exc = store.exceptions(open_only=True)
+    kept = service.store.get(STOP_KEPT_KEY) or {}  # stops kept for a stale quote, and why
     exits = {r.order_ref: r.idea_id for r in store.orders() if r.role.value == "EXIT"}
     stops, targets = [], []
     for p in held:
@@ -243,6 +268,9 @@ def protection_gaps(service) -> tuple[list[str], list[str]]:
                    "again (apart from its stop, outside their one-cancels-other group, the two "
                    "could sell more than is held)"
                    if any(e.kind == TARGET_NOT_REPLACED for e in mine)
+                   else "cancelled for a close that was then refused: the quote was stale "
+                   f"immediately before the stop's cancel, so the stop was kept ({kept[p.stop_ref]})"
+                   if p.stop_ref in kept
                    else "the broker does not list it working (cancelled for an exit that did "
                    "not complete, or not shown)")
             s = listed.get(p.stop_ref) if p.stop_ref else None
@@ -284,6 +312,14 @@ def refresh_exposure_halt(service, now: datetime) -> str | None:
     halting."""
     broker = service.broker
     broker.exposure_check = lambda: exposure_problem(service)
+    take = getattr(broker, "take_stop_kept_reports", None)
+    reports = take() if callable(take) else []
+    if reports:  # DECIDED 94: each stop kept for a stale quote, journaled and remembered
+        kept = dict(service.store.get(STOP_KEPT_KEY) or {})
+        for r in reports:
+            service.store.event(now, STOP_KEPT, **r)
+            kept[r["stop_ref"]] = r["why"]
+        service.store.put(STOP_KEPT_KEY, kept, now)
     problem = exposure_problem(service)
     broker.exposure_halt = problem
     before = service.store.get(EXPOSURE_KEY)
@@ -442,7 +478,10 @@ def render_count(report: dict) -> str:
 
 
 __all__ = ["EXPOSURE_HALT", "EXPOSURE_HALTED", "EXPOSURE_LIFTED", "KINDS", "PROTECTION_EXCEPTIONS",
-           "RECONCILED", "SIZED", "SIZE_HELD", "SIZE_ZERO", "TARGET_ALERT", "TARGET_NOT_REPLACED",
+           "RECONCILED", "SIZED", "SIZE_HELD", "SIZE_ZERO", "STOP_KEPT", "TARGET_ALERT",
+           "TARGET_NOT_REPLACED",
            "TARGET_ROUND_TRIPS", "anchor_limits",
-           "count_round_trips", "exposure_problem", "protection_gaps", "record_reconciliation",
+           "count_round_trips", "exposure_problem", "hand_close_limit", "idea_flat",
+           "protection_gaps",
+           "record_reconciliation",
            "refresh_exposure_halt", "render_count", "size_openings"]

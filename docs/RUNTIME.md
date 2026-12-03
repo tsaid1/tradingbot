@@ -1252,10 +1252,20 @@ is that limit less about 2.1 s (about 2.9 s at five seconds, about 0.9 s at thre
 the cancels needs the quote to become unusable within those seconds (a feed that stops printing, a
 quote that is not live, a machine stalled longer than the room); the floor then gives the stop back
 (measured with a genuinely stale quote, which waits its whole eight-second window: about eight
-seconds without a stop) and the owner completes the close by hand in TWS. A quote that goes stale
-between the target's cancel and the stop's does not keep the stop (the stop's own dry check asks
-whether the exit can be priced, not how old the quote is): the stop is cancelled too and the floor
-gives it back. Until the owner decides otherwise every publisher close is to be watched.
+seconds without a stop) and the owner completes the close by hand in TWS. IMMEDIATELY BEFORE A
+STOP'S CANCEL (DECIDED 94) its dry check judges the quote it has just read with the close's own
+rule: the execution core's `[policy] max_quote_age_seconds` and clock, handed to the binding once
+at start (`runtime.paper.hand_limits`), the age being the service clock read after the quote
+returned less the quote's `received_at` (`ibkr_orders/portfolio_binding.quote_age_problem`, the
+same as `ExecutionCoordinator._usable_quote`). A quote that goes stale between the target's cancel
+and the stop's therefore KEEPS the original stop working: no sale, the close refused
+(`PROTECTIVE_CANCEL_UNCONFIRMED`; the binding's `PORTFOLIO_QUOTE_STALE_AT_STOP_CANCEL` in the core's
+journal and `PAPER_PORTFOLIO_STOP_KEPT_QUOTE_STALE` in the service's), the missing target alerted,
+no share without its stop. Only a cancel is judged, never a resize; a limit not handed over fails
+closed (`PORTFOLIO_CLOSE_QUOTE_LIMIT_UNKNOWN`). The cost: this check reads once, so a read slower
+than the room left at that moment refuses a close that would otherwise execute (the stop kept),
+and the owner completes it by hand. Until the owner decides otherwise every publisher close is to
+be watched.
 
 **Liveness.** The service must run, with the heartbeat watchdog watched, during every regular session
 in which anything is held or works: an execution while it is down that has aged out of the day's

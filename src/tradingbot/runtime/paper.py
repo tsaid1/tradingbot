@@ -249,6 +249,19 @@ def anchor_limits(mapping: MappingPolicy) -> dict[str, float]:
             "quote": float(a.max_quote_age_seconds)}
 
 
+def hand_limits(service) -> None:
+    """At start, once (``RuntimeService.__init__``, paper mode only): the binding's limits. Every
+    paper binding: the anchored entry's limits for the opening's send deadline (``anchor_limits``),
+    exactly as before. paper-portfolio-1's binding only (``runtime.portfolio.hand_close_limit``):
+    also the close's quote-age limit and the clock its check measures with, read from the
+    execution core itself, so that the check before the stop's cancel and the close's own check
+    cannot disagree about what "old" means (DECIDED 94)."""
+    service.broker.anchor_limits = anchor_limits(service.mapping)
+    if getattr(service.broker, "portfolio_rules", None) is not None:
+        from tradingbot.runtime.portfolio import hand_close_limit
+        hand_close_limit(service.broker, service.coordinator)
+
+
 def working_while_flat(coordinator, broker) -> list[tuple[str, str]]:
     """THE RECONCILIATION RULE of paper mode: (order reference, text) of every working order of the
     experiment while the ledger or the broker's position holds no share. Not counted: the
@@ -365,6 +378,7 @@ __all__ = ["BUILD_RECORD_SCRIPT", "EXECUTION_OVERRIDES", "EXIT_VALIDITY_SECONDS"
            "PORTFOLIO_EXECUTION_OVERRIDES", "PORTFOLIO_EXPERIMENT", "PORTFOLIO_MAPPING_FILE",
            "PORTFOLIO_MAPPING_SHA256", "RUNTIME_EXPERIMENTS", "WORKING_WHILE_FLAT",
            "PaperStartRefused", "anchor_limits", "build_broker", "build_problem",
-           "build_record_path", "execution_overrides", "line_problem", "load_mapping",
+           "build_record_path", "execution_overrides", "hand_limits", "line_problem",
+           "load_mapping",
            "order_capable_problem", "record_reconciliation", "replay_file_sha256",
            "service_problem", "session_inputs", "size_openings", "working_while_flat"]

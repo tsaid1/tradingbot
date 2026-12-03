@@ -535,7 +535,9 @@ class RuntimeService:
                 self.store.event(now, "SHADOW_SIMULATED_FILL", **record)
         if self.paper:
             self._paper_block_openings()  # an open exception of the rule survives a restart
-            self.broker.anchor_limits = P.anchor_limits(self.mapping)  # the send deadline
+            # the binding's limits, once at start: the opening's send deadline (every paper
+            # binding, as before); paper-portfolio-1's binding also the close's quote-age limit
+            P.hand_limits(self)
             # what the session's approval names (the review's section 1), recorded at start
             self.paper_inputs = P.session_inputs(config, lexicon_sha256=lexicon_sha256,
                                                  replay_sha256=replay_sha256,

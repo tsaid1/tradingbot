@@ -28,6 +28,10 @@ What differs, each the owner's to accept (docs/RUNTIME.md, "Paper portfolio mode
 * PROTECTION FROM THE BROKER'S OWN LISTING: an own order the broker did not list in this read (shown
   from the session's local state) is handed to the execution core as UNKNOWN, never as working, so
   it protects nothing until the broker lists it;
+* THE QUOTE'S AGE IMMEDIATELY BEFORE A STOP'S CANCEL (DECIDED 94): the stop's dry check, inside a
+  cancel, judges the quote it has just read against the close's own ``max_quote_age_seconds`` with
+  the close's own clock and stamp (``quote_age_problem``, the core's rule in
+  ``ExecutionCoordinator._usable_quote``); a stale quote keeps the stop working (``STALE_AT_CANCEL``);
 * RECONNECT: ``connected`` / ``reconnect`` (the core's optional session control): a lost session is
   replaced by a new one of the same order config, connected through every check again (identity,
   order mode, the contract confirmed against the campaign journal, the baseline);
@@ -78,6 +82,24 @@ SIZE_NOT_DECIDED = "PORTFOLIO_SIZE_NOT_DECIDED"
 # _resize_confirmed), so no BUY amendment leaves this binding: neither a raised quantity (unsized
 # new exposure) nor any change while new exposure is halted.
 BUY_AMENDMENT = "PORTFOLIO_BUY_AMENDMENT_REFUSED"
+# DECIDED 94: a stop is not cancelled when the quote read immediately before its cancel is older than
+# the close's configured limit (or that limit was never handed over: fail closed).
+STALE_AT_CANCEL = "PORTFOLIO_QUOTE_STALE_AT_STOP_CANCEL"
+LIMIT_UNKNOWN = "PORTFOLIO_CLOSE_QUOTE_LIMIT_UNKNOWN"
+FUTURE_TOLERANCE_SECONDS = 5  # the core's own: a quote dated more than this in the future is refused
+
+
+def quote_age_problem(received_at: datetime, at: datetime, limit: float) -> str | None:
+    """THE CLOSE'S OWN RULE for an old quote (``ExecutionCoordinator._usable_quote``,
+    ``execution/coordinator.py``): the age is ``at`` (the service clock read AFTER the quote
+    returned) less the quote's ``received_at`` (its older side, dated by its price, as the strict
+    quote stamps it); refused above ``limit`` or below minus five seconds. None: fresh enough."""
+    age = (at - received_at).total_seconds()
+    if age > limit or age < -FUTURE_TOLERANCE_SECONDS:
+        return f"{age:.3f} s old against the close's limit of {limit} s"
+    return None
+
+
 # What the session adds to its open-orders answer from its own state (not listed by the broker).
 NOT_LISTED = frozenset({"LOCAL_STATE_NOT_IN_SNAPSHOT", "SENT_NOT_VISIBLE"})
 
@@ -100,6 +122,16 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         # the halt of new exposure: the runtime's fresh check, and its last answer (None: none)
         self.exposure_check: Callable[[], str | None] | None = None
         self.exposure_halt: str | None = None
+        # the close's own policy (its max_quote_age_seconds) and clock, handed ONCE at start by
+        # the runtime (runtime.portfolio.hand_close_limit): None until then
+        self.close_policy: Any = None
+        self.close_clock: Callable[[], datetime] | None = None
+        self.last_quote: BrokerQuote | None = None  # the quote of the last read (for its age)
+        self._at_cancel = False  # inside ``cancel``: the dry check judges the quote's age
+        # the runtime's (``runtime.portfolio.hand_close_limit``): whether a protective order's idea
+        # is flat in the core's ledger (its cancel is housekeeping, not for an exit)
+        self.idea_flat: Callable[[str], bool] | None = None
+        self.stop_kept_reports: list[dict] = []  # each stop kept for a stale quote (evidence)
 
     def _index_contract(self, session: Any) -> ContractRef | None:
         return None  # no index, no condition: the route's protection is a stop at the broker
@@ -182,6 +214,17 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         if instrument.symbol not in self.portfolio_rules.routes:
             raise BrokerError(f"{instrument.symbol} has no route in {self.EXPERIMENT.name}")
         return IbkrPaperBroker.resolve(self, instrument)
+
+    def quote(self, contract: ContractRef) -> BrokerQuote:
+        """``IndexExitPaperBroker.quote``, keeping the quote read (its ``received_at`` is what the
+        check before a stop's cancel judges)."""
+        q = super().quote(contract)
+        self.last_quote = q
+        return q
+
+    def take_stop_kept_reports(self) -> list[dict]:
+        out, self.stop_kept_reports = self.stop_kept_reports, []
+        return out
 
     def reference_quote(self, contract: ContractRef) -> BrokerQuote:
         raise BrokerError("no reference series in this route (nothing is decided on one)")
@@ -279,17 +322,57 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
                 groups.setdefault(sent.oca_group, []).append(oid)
         return groups
 
+    def cancel(self, order_ref: str) -> BrokerOrder:
+        """``IndexExitPaperBroker.cancel`` (the target first, then the stop, each after the stop's
+        dry check), with the dry check of a stop ALSO judging the age of the quote it reads
+        (DECIDED 94): only on this path, never when a stop is resized."""
+        self._at_cancel = True
+        try:
+            return super().cancel(order_ref)
+        finally:
+            self._at_cancel = False
+
+    def _stale_problem(self) -> str | None:
+        """Inside a cancel: why the quote just read is too old for the close (``STALE_AT_CANCEL``),
+        or why it cannot be judged (``LIMIT_UNKNOWN``: fail closed), or None."""
+        policy, clock, q = self.close_policy, self.close_clock, self.last_quote
+        if policy is None or clock is None:
+            return (f"{LIMIT_UNKNOWN}: the close's quote-age limit was not handed to the binding "
+                    "at start")
+        if q is None:
+            return None  # no quote was read: the exit cannot be priced, refused as before
+        why = quote_age_problem(q.received_at, clock(), float(policy.max_quote_age_seconds))
+        return f"{STALE_AT_CANCEL}: the quote read immediately before it was {why}" if why else None
+
     def _dry_check_exit(self, snap: OrderSnapshot) -> bool:
         """A protective STOP is cancelled or shrunk only when the exit it makes room for would pass
         the guard, judged with its whole pair gone and for what it covers (other ideas may share
-        the contract). A target only limits the upside: its cancel removes no protection."""
+        the contract). A target only limits the upside: its cancel removes no protection. Inside a
+        cancel (DECIDED 94) the quote read for that judgement must also be fresh by the close's own
+        rule: otherwise, while anything is held, the stop is NOT cancelled."""
         if snap.action != "SELL" or snap.order_type != "STP":
+            return False
+        if self._at_cancel and self.idea_flat is not None and self.idea_flat(snap.order_ref):
+            # the independent review, section 5: a stop of an idea the ledger holds nothing of is
+            # cancelled as housekeeping, not to make room for an exit: neither the exit's dry check
+            # nor the quote's age may keep it working for shares already sold
             return False
         group = self._group_of(snap.order_id)
         pair = tuple(self._members(group, but=snap.order_id)) if group else ()
+        self.last_quote = None
+        price = self.exit_limit()  # ONE read of the quote, as before
+        stale = self._stale_problem() if self._at_cancel else None
         try:
-            self._s.dry_check_exit(snap.order_id, limit_price=self.exit_limit(), with_gone=pair)
+            # a stale quote is judged as no price at all: refused while anything is held (the
+            # session's own rule), never when nothing is held (a stop of a flat idea may go)
+            self._s.dry_check_exit(snap.order_id, limit_price=None if stale else price,
+                                   with_gone=pair)
         except OrderRefused as exc:
+            if stale:
+                self.stop_kept_reports.append({"stop_ref": snap.order_ref, "why": stale,
+                                               "noted_at": datetime.now(UTC).isoformat()})
+                raise BrokerError(f"{stale}; the protective stop {snap.order_ref} was NOT "
+                                  "cancelled and works") from exc
             raise BrokerError(f"EXIT_WOULD_BE_REFUSED: {exc}; the protective stop "
                               f"{snap.order_ref} was NOT cancelled or resized") from exc
         except IbkrError as exc:
@@ -334,5 +417,6 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
                     self.record_problems.append(text)
 
 
-__all__ = ["BUY_AMENDMENT", "ENTRY_SEND_DEADLINE", "NOT_LISTED", "RUNAWAY", "SIZE_NOT_DECIDED",
-           "PortfolioPaperBroker"]
+__all__ = ["BUY_AMENDMENT", "ENTRY_SEND_DEADLINE", "FUTURE_TOLERANCE_SECONDS", "LIMIT_UNKNOWN",
+           "NOT_LISTED", "RUNAWAY", "SIZE_NOT_DECIDED", "STALE_AT_CANCEL", "PortfolioPaperBroker",
+           "quote_age_problem"]
