@@ -8,6 +8,10 @@ configuration model.
   aa7a902; a sample of cases, of the reviewer's fresh posts and of the sequences gives exactly the
   recorded aa7a902 runtime records (TRADINGBOT_HOLD_FULL=1 runs every case and every fresh job). The
   whole case list is also checked by scripts/compare_interpreter_hold.py --identity-commit aa7a902.
+  EXCEPT the cases and fresh jobs the negated-close fix changes (NEGATED EXITS in tkl_interpreter.py: a
+  negated exit is no instruction, a real verb beside it is read, an unclear negation is held): their new
+  records are fixtures/interpreter_hold/negated_exit_changes.json, and with that rule switched off
+  (tests/_negated_exit_rule.py) every case reads, and every changed record runs, exactly as aa7a902.
 * ON: every reading is the baseline's, at most with POSSIBLY_NOT_OWN_ACTION added, and only on a
   reading whose underlying action is OPEN or ADD; the gateway HOLDs such an action with
   SOURCE_AMBIGUITIES; exits, reductions and stop changes are untouched; the counts and traces are pinned.
@@ -19,22 +23,31 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 from collections import Counter
 from pathlib import Path
 
 import pytest
+from _negated_exit_rule import negated_exit_rule_off
 
 from tradingbot import interpreter_hold_eval as ev
 from tradingbot.models import Action
 from tradingbot.runtime.config import InterpreterConfig, parse_config
-from tradingbot.tkl_interpreter import POSSIBLY_NOT_OWN_ACTION, TklInterpreter
+from tradingbot.tkl_interpreter import NEGATION_UNCLEAR, POSSIBLY_NOT_OWN_ACTION, TklInterpreter
 
 DATA = Path(__file__).resolve().parents[1] / "fixtures" / "interpreter_hold"
 CASES = ev.load_cases(DATA / "cases.json")
-RESULTS = {r["id"]: r for r in json.loads((DATA / "results.json").read_text())["results"]}
-BY_TEXT = {r["text"]: r for r in RESULTS.values()}
+RESULTS = {r["id"]: r for r in json.loads((DATA / "results.json").read_text())["results"]}   # aa7a902
 FRESH_JOBS = json.loads((DATA / "fresh_jobs.json").read_text())["jobs"]
-FRESH = json.loads((DATA / "fresh_results.json").read_text())
+FRESH = json.loads((DATA / "fresh_results.json").read_text())   # aa7a902
+# The records the negated-close fix changes (and only those); EXPECTED / FRESH_EXPECTED: aa7a902's record,
+# or the fix's record where it changes it.
+NEGATED = json.loads((DATA / "negated_exit_changes.json").read_text())
+EXPECTED = {cid: {**r, **{k: NEGATED["cases"][cid][k] for k in ("baseline", "candidate")}} if cid in NEGATED["cases"]
+            else r for cid, r in RESULTS.items()}
+FRESH_EXPECTED = {run: {jid: NEGATED["fresh"][jid][run] if jid in NEGATED["fresh"] else rec
+                        for jid, rec in FRESH[run].items()} for run in ("base", "on")}
+BY_TEXT = {r["text"]: r for r in EXPECTED.values()}
 FULL = bool(os.environ.get("TRADINGBOT_HOLD_FULL"))
 ENTRY_ACTIONS = {Action.OPEN, Action.ADD}
 
@@ -107,15 +120,63 @@ def test_the_case_list_and_the_fresh_posts_are_complete():
 # ----------------------------------------------------------------------------- readings
 
 @pytest.mark.parametrize("case", CASES, ids=[c["id"] for c in CASES])
-def test_off_reads_every_case_exactly_as_aa7a902(case):
-    assert _strings(_read(case, hold=False)) == RESULTS[case["id"]]["baseline"]["reading"]
+def test_off_reads_every_case_as_aa7a902_except_the_negated_exits(case):
+    assert _strings(_read(case, hold=False)) == EXPECTED[case["id"]]["baseline"]["reading"]
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["id"] for c in CASES])
 def test_on_adds_at_most_the_one_code_and_only_to_openings_and_additions(case):
     off, on = _read(case, hold=False), _read(case, hold=True)
     _same_plus_at_most_the_code_on_entries(off, on)
-    assert _strings(on) == RESULTS[case["id"]]["candidate"]["reading"]
+    assert _strings(on) == EXPECTED[case["id"]]["candidate"]["reading"]
+
+
+@pytest.mark.parametrize("case", CASES, ids=[c["id"] for c in CASES])
+def test_with_the_negated_exit_rule_off_every_case_reads_exactly_as_aa7a902(case):
+    with negated_exit_rule_off():
+        assert _strings(_read(case, hold=False)) == RESULTS[case["id"]]["baseline"]["reading"]
+        assert _strings(_read(case, hold=True)) == RESULTS[case["id"]]["candidate"]["reading"]
+
+
+# Every case whose record the negated-close fix changes (68 of 561). Each holds a negated exit of the
+# publisher's position, now no instruction; a real verb beside a negated exit, now read alone (c539, c541,
+# c542, c543, c544, c545); or an unclear negation, now held (the double negations c532, c536, c567, and the
+# sentence rule's partners).
+PINNED_NEGATED_CASES = [
+    "c001", "c002", "c003", "c004", "c005", "c006", "c007", "c008", "c009", "c010", "c011", "c035", "c036", "c038",
+    "c039", "c041", "c042", "c044", "c046", "c120", "c126", "c127", "c165", "c168", "c170", "c312", "c314", "c315",
+    "c316", "c318", "c319", "c320", "c321", "c323", "c356", "c357", "c359", "c371", "c377", "c378", "c417", "c418",
+    "c420", "c424", "c425", "c431", "c434", "c473", "c483", "c486", "c498", "c528", "c532", "c534", "c536", "c537",
+    "c539", "c541", "c542", "c543", "c544", "c545", "c546", "c547", "c548", "c549", "c551", "c567"]
+NEGATOR = re.compile(r"\b(?:not|never|no|neither|nor|cannot|without|rather than|instead of|far from)\b|n't",
+                     re.IGNORECASE)
+
+
+def test_the_records_the_negated_exit_rule_changes_are_pinned_and_each_holds_a_negation():
+    assert sorted(NEGATED["cases"]) == PINNED_NEGATED_CASES
+    assert sorted(NEGATED["fresh"]) == PINNED_NEGATED_FRESH
+    for cid, change in NEGATED["cases"].items():
+        assert change["text"] == RESULTS[cid]["text"] and NEGATOR.search(change["text"]), cid
+        assert change["aa7a902_reading"] == RESULTS[cid]["baseline"]["reading"]
+        assert (change["baseline"], change["candidate"]) != (RESULTS[cid]["baseline"], RESULTS[cid]["candidate"])
+    for jid in NEGATED["fresh"]:
+        texts = [p["text"] if isinstance(p, dict) else p for p in _JOB[jid]["posts"]]
+        assert any(NEGATOR.search(t) for t in texts), jid
+
+
+@pytest.mark.parametrize("case_id", sorted(NEGATED["cases"]))
+def test_a_changed_case_runs_exactly_as_aa7a902_with_the_negated_exit_rule_off(case_id):
+    case = _CASE[case_id]
+    with negated_exit_rule_off():
+        assert ev.run_case(case, hold=False) == RESULTS[case_id]["baseline"]
+        assert ev.run_case(case, hold=True) == RESULTS[case_id]["candidate"]
+
+
+@pytest.mark.parametrize("job_id", sorted(NEGATED["fresh"]))
+def test_a_changed_fresh_job_runs_exactly_as_aa7a902_with_the_negated_exit_rule_off(job_id):
+    with negated_exit_rule_off():
+        assert _json(ev.run_sequence(_JOB[job_id], hold=False)) == FRESH["base"][job_id]
+        assert _json(ev.run_sequence(_JOB[job_id], hold=True)) == FRESH["on"][job_id]
 
 
 @pytest.mark.parametrize("job", FRESH_JOBS, ids=[j["id"] for j in FRESH_JOBS])
@@ -170,8 +231,8 @@ _CASE = {c["id"]: c for c in CASES}
 @pytest.mark.parametrize("case_id", RUNTIME_IDS)
 def test_runtime_records_off_and_on_are_the_recorded_ones(case_id):
     case = _CASE[case_id]
-    assert ev.run_case(case, hold=False) == RESULTS[case_id]["baseline"]
-    assert ev.run_case(case, hold=True) == RESULTS[case_id]["candidate"]
+    assert ev.run_case(case, hold=False) == EXPECTED[case_id]["baseline"]
+    assert ev.run_case(case, hold=True) == EXPECTED[case_id]["candidate"]
 
 
 def _differs(job_id: str) -> bool:
@@ -193,8 +254,8 @@ def test_fresh_and_sequence_records_off_equal_aa7a902_and_on_the_recorded_ones(j
     (base) and on this branch with the switch on; every post: reading, action rows, new orders with child
     legs, stop and limit changes, position, protective stops, the interpreter's idea context."""
     job = _JOB[job_id]
-    assert _json(ev.run_sequence(job, hold=False)) == FRESH["base"][job_id]
-    assert _json(ev.run_sequence(job, hold=True)) == FRESH["on"][job_id]
+    assert _json(ev.run_sequence(job, hold=False)) == FRESH_EXPECTED["base"][job_id]
+    assert _json(ev.run_sequence(job, hold=True)) == FRESH_EXPECTED["on"][job_id]
 
 
 # ----------------------------------------------------------------------------- the gateway's hold
@@ -244,6 +305,14 @@ def test_the_fresh_posts_whose_runtime_record_changes():
     assert changed == PINNED_FRESH_CHANGED
 
 
+# Every fresh job whose record the negated-close fix changes (49 of 177): each holds a negated exit.
+PINNED_NEGATED_FRESH = [
+    "I01", "I04", "I05", "I06", "I10", "I11", "I20", "I21", "I22", "I37", "I44", "I45", "I46", "I48", "I49", "I50",
+    "I51", "I61", "I63", "I64", "I66", "N27", "S03a_double_neg_then", "S05b_negclose_then_close",
+    "S09d_negclose_then_followups", "S12_trace3_then", "S17_held_close_then_reopen_then_stop",
+    "T1alt_named_by_earlier_work", "T3", "T3_order_reversed", "W01", "W02", "W05", "W06", "W07", "W08", "W09", "W13",
+    "W14", "W15", "W16", "W17", "W19", "W20", "W21", "W22", "W23", "W24", "W25"]
+
 PINNED_FRESH_CHANGED = [   # every fresh job whose record (any post: actions, orders, book, memory) changes
     "E01_genuine_flagged_then_followups", "E02_genuine_flagged_then_restatement", "E03_genuine_flagged_then_reannouncement", "E04_desk_flagged_then_reannouncement_add_close", "E05_question_answer_flagged_then_add_close", "E06_object_flagged_then_stop_reannouncement_close", "E07_short_genuine_flagged_then_cover", "E08_negated_open_then_open_add_stop_close", "E09_actor_open_then_open_close", "E10_negated_open_then_restatement", "I17", "I18", "I19", "I54", "I56", "I58", "I60", "I65", "I69", "N21", "N38", "N44", "S07c_negadd_then_add", "S08c_short_negadd_then_add", "S11_negopen_then_open", "T1_at_8850", "T1_stated_87", "T1alt_negated_opening", "T1alt_same_price"]
 
@@ -267,12 +336,16 @@ def test_trace_genuine_addition_and_close_execute_in_both():
     assert off == on and on["position_after"] == [] and on["stop_after"] == []
 
 
-def test_trace_mixed_post_is_exactly_as_today():
-    """The negated close with a stop change: the narrow rule does not touch it (nothing is released on
-    either run: the false CLOSE and the MODIFY fail together, as on aa7a902)."""
+def test_trace_mixed_post_is_the_same_on_and_off():
+    """The negated close with a stop change: the narrow rule does not touch it. On aa7a902 nothing was
+    released on either run (the false CLOSE and the MODIFY failed together); since the negated-close fix
+    the close is no instruction and the stop change executes alone, on both runs."""
     r = BY_TEXT["$TLT: We are not closing, raising our stop to $87.00."]
     assert r["baseline"] == r["candidate"]
-    assert r["candidate"]["orders"] == [] and r["candidate"]["stop_after"] == ["TLT SELL 2 STOP 86.00"]
+    assert r["candidate"]["orders"] == ["STOP 86.00 -> 87.00"]   # the amendment only; nothing sold
+    assert r["candidate"]["position_after"] == ["TLT +2"] and r["candidate"]["stop_after"] == ["TLT SELL 2 STOP 87.00"]
+    old = RESULTS[r["id"]]["candidate"]
+    assert old["orders"] == [] and old["stop_after"] == ["TLT SELL 2 STOP 86.00"]   # aa7a902
 
 
 # ----------------------------------------------------------------------------- V2: no idea from a held opening
@@ -372,17 +445,27 @@ def test_g_a_close_main_itself_group_holds_now_executes():
     assert _statuses(on) == [("CLOSE", "EXECUTED"), ("OPEN", "HOLD")]
 
 
+@pytest.mark.parametrize("text", [
+    "$TLT: We are not adding to the long at $88.50, and we are not exiting this position here.",
+    "$TLT: We are not exiting this position here, and we are not adding to the long at $88.50.",
+    "$TLT: We are not adding to the long at $88.50, and we are not trimming half here.",
+])
+def test_g_a_negated_exit_beside_a_held_entry_executes_nothing(text):
+    """The rule's known price below was paid by these three on aa7a902 (the negated exit, decided as if the
+    held entry were not there, sold). Since the negated-close fix the negated exit is no instruction, and
+    the negated addition is held by the detection and by the negated-exit sentence rule."""
+    on = _last("u", "long", text, hold=True)
+    assert on["orders"] == [] and on["stop_changes"] == [] and on["position"] == ["TLT +2"]
+    assert sorted((a["action"], a["status"], tuple(a["reasons"])) for a in on["actions"]) == [
+        ("ADD", "HOLD", ("SOURCE_AMBIGUITIES", POSSIBLY_NOT_OWN_ACTION, NEGATION_UNCLEAR)),
+        ("NO_TRADE", "NO_TRADE", ("COMMENTARY_OR_SUMMARY",))]
+
+
 @pytest.mark.parametrize("text, on_rel, on_pos, price", [
     # The rule's KNOWN PRICE: a doubtful exit beside a held entry is decided as if the entry clause were
-    # not there. A negated close or reduction, or a third party's close, then executes where today's
-    # grouping happened to hold it (or traded it together with the wrong addition). Each only reduces
-    # exposure.
-    ("$TLT: We are not adding to the long at $88.50, and we are not exiting this position here.",
-     ["TLT SELL 2 LMT @87.62 RO"], [], True),
-    ("$TLT: We are not exiting this position here, and we are not adding to the long at $88.50.",
-     ["TLT SELL 2 LMT @87.62 RO"], [], True),
-    ("$TLT: We are not adding to the long at $88.50, and we are not trimming half here.",
-     ["TLT SELL 1 LMT @87.62 RO"], ["TLT +1"], True),
+    # not there. A third party's close then executes where today's grouping happened to hold it (or traded
+    # it together with the wrong addition). Each only reduces exposure. (A NEGATED close or reduction no
+    # longer pays it: test_g_a_negated_exit_beside_a_held_entry_executes_nothing.)
     ("$TLT: Funds are closing longs, adding to ours at $88.50.",            # the carried actor flags ours
      ["TLT SELL 2 LMT @87.62 RO"], [], True),
     # A genuine exit the detection doubts ("rate trade", "rates") executes: right for a follower.

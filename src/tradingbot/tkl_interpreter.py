@@ -8,6 +8,8 @@ Rules
   * A deterministic grammar for the publisher's house style. Tests use synthetic wording only.
   * Present tense authorizes; past tense reconciles; conditions hold; commentary, cancellations
     and position summaries never trade. Tense is decided per clause, not per post.
+  * A negated exit of the publisher's own position is no instruction; an unclear negation of an exit
+    is held (NEGATED EXITS below).
   * References to existing positions are resolved against a point-in-time view of the publisher's
     book: only posts published at or before the current post are visible, so later messages can
     never leak into earlier decisions.
@@ -122,7 +124,8 @@ class LexiconExtension(StrictModel):
     """Extra verb and header patterns supplied at runtime, for example from a private, git-ignored
     file that holds a publisher's house phrasings so they never enter the public code. Each entry is
     a regular expression compiled case-insensitively; extension verbs take precedence over the built-in
-    verbs of the same class and tense, and extension entry verbs count as explicit entry language."""
+    verbs of the same class and tense, and extension entry verbs count as explicit entry language.
+    Extension close and reduce verbs are read by the NEGATED EXITS rule exactly as the built-in ones."""
     open_present: list[str] = Field(default_factory=list)
     open_past: list[str] = Field(default_factory=list)
     add_present: list[str] = Field(default_factory=list)
@@ -284,8 +287,10 @@ VERBS.insert(_close_past_index, (STOP_TRIGGERED_RE, MessageClass.CLOSE, Tense.PA
 # marker. Only the verb the base reading used is checked (the detection runs on every OPEN / ADD /
 # REDUCE / CLOSE verb, so that a third-party subject detected on an exit is still carried to the rest
 # of its sentence), and only the code's placement is restricted. A sentence whose FIRST verb is an exit
-# but which also states an addition ("Not trimming but adding to the long") is read as the exit and is
-# therefore untouched. The detected constructions (the parked branch's wording, "rejected" there):
+# but which also states an addition is read as the exit and is therefore untouched, unless that exit is
+# negated: the NEGATED EXITS rule below (always on) then reads "Not trimming but adding to the long" as the
+# addition, which this detection checks like any other. The detected constructions (the parked branch's
+# wording, "rejected" there):
 #   1. Governing negation: directly before the verb group, a negator (not, n't, never, neither, nor,
 #      cannot, no longer, no plan(s) to), optionally followed by one comma-delimited insertion of at
 #      most five words ("not, as some think, closing"), or the inversion "never would/will/do/did/
@@ -423,6 +428,286 @@ def _not_own_action(text: str, m: re.Match[str], *, carried_actor: bool = False)
     return None
 
 
+# NEGATED EXITS (always on; no switch). A NEGATED EXIT OF THE PUBLISHER'S OWN POSITION IS NO INSTRUCTION.
+# Only a clause whose verb main reads (the first lexicon match) is a CLOSE or REDUCE verb, present or past
+# (the stop-triggered close and extension verbs of those classes included), or whose only reading is an
+# exit infinitive ("plan to exit"), is touched; every other clause reads exactly as before.
+#   CLEAR: a negator governs the exit verb (_EXIT_NEGATION_RE: the negators of NEGATION_RE above, the same
+#      contractions written without the apostrophe, "no intention of", "no way we're", "don't expect us
+#      to", "nowhere near"; then only NEGATION_FILLERS words), or "without / rather than / instead of /
+#      far from" stands directly before it. The negation also covers a verb that "or" or "nor" joins to a
+#      negated verb of the clause ("not adding or trimming"; "but" ends it), and the first verb of a clause
+#      that begins with "or" / "nor" after a negated clause of the same sentence ("We are not adding, or
+#      trimming"). The clause is then read as if every negated verb were not there: the verb main would
+#      choose among the rest ("Not trimming but adding" is the addition), or NO INSTRUCTION (COMMENTARY).
+#      NEVER DROPPED SILENTLY: when no verb is left but the clause still holds a condition ("If $TLT breaks
+#      86 we are not closing") or an action word no negation governs ("Rather than closing, we are adding
+#      at 88.50"; "Shorts are not covering, and we lower our stop"), the exit is held, not commentary.
+#      A clean negation is no instruction in a sentence with a "?" too ("Not closing, any questions?", "We
+#      are not closing?"): only the negated question forms below are held. So is a negated close of the
+#      market's level whose subject is the market ("$TLT is not closing above 90 today": a ticker, a
+#      series, the market, price, it).
+#   UNCLEAR (HELD, NEGATION_UNCLEAR; never acted on, never dropped silently, and the publisher's book is
+#      left as it was): a double negation ("not not closing", "can't not close", "no reason not to be
+#      closing": a negator and at most two words before "not"), "why not (close)", a negated question
+#      ("aren't we closing", the inversion "are we not closing", "why are we not taking profits"), and a
+#      negated close of the market's level or direction with no market subject ("Not closing at the highs
+#      today"). The bare verb after a double negation, "why not" or "-n't we" is read as that held exit too
+#      when the position, a time or a price follows it ("why not take profits here?"); otherwise it stays
+#      commentary ("Why don't we cover the CPI print first", "Can't we get out of this range").
+#   NOTHING IS RELEASED BY REMOVING A NEGATED EXIT (the sentence rule, decided by mechanism: would main,
+#      which read the negated exit, have acted on this action?). Main read the clause as the exit, and a
+#      current action of the same sentence and market formed one atomic group with that false exit, which
+#      the gateway held or executed only as a whole. So, in a sentence where an exit was negated (read
+#      without it, or held), with NEGATION_UNCLEAR:
+#      (1) EVERY opening or addition is held: the clause's own other verb ("Not trimming but adding" is a
+#          held addition) and every OPEN or ADD clause of the sentence, whatever its subject, its own
+#          wording or its market ("We are not closing, and we are adding at 89" is held, as on main);
+#      (2) a stop change, reduction, close or exit announcement that the removal released (the clause's own
+#          other verb, or a clause of the same sentence and market) is read only when it is plainly the
+#          publisher's own: no negator word anywhere in its words (_ANY_NEGATOR_RE, not only the forms the
+#          exit patterns read), its subject the publisher (its own, else the negated exit's; none in the
+#          house headline style), only connectives, "we are" and commas before its verb (_PLAIN_WORDS: a
+#          closed list of what may stand there, so an unread negation such as "we have zero intention of"
+#          holds rather than acts), no "?" in its sentence, it does not continue the negated clause
+#          ("..., or raising the stop"; "Not trimming and raising the stop"), and, for a close or a
+#          reduction, no price of its own ("Not exiting at 88.50, exiting at 89.00 instead": the exit order
+#          would go at the quote, not at the publisher's level). Otherwise it is held. So "We are not
+#          closing, raising our stop to 87" moves the stop and "Not adding, not trimming, closing the long"
+#          sells, while "..., and we would never consider lowering the stop" is held.
+#      (1) and (2) also apply to an action of a LATER sentence of the post on the same market: the gateway
+#      processes a post's actions in order, so main's false close made every later action of the post on
+#      that idea fail ("We are not closing. Real money is adding to longs at 88.50" is held; "We are not
+#      trimming. Selling half here would be a mistake" is held: (2) also holds a released action whose
+#      words state a hypothetical: would, could, might, may; and one whose verb phrase is followed in its clause
+#      by a finite verb or modal, _JUDGEMENT_AFTER_RE: "We are not trimming, selling half here is a mistake",
+#      the gerund being the subject of a judgement). An earlier sentence is untouched: main acted
+#      on it before the false close ("Raising our stop to 87. We are not closing." moves the stop).
+#      One negation also reaches across the clause split: a verb that a trailing "or" / "nor" of the
+#      negated clause before it governs ("We are not trimming nor, frankly, | closing the long"); and a serial
+#      list under one negator: when a later clause of the sentence begins "or" / "nor", every clause from the
+#      negated exit to that one is held ("We are not trimming, selling half, or closing the long": none of
+#      these; "Not adding, not trimming, closing the long" has no such "or" and is read). A negated exit that a
+#      position-summary post takes into its summary still counts for this rule ("Current positions: ... We are
+#      not closing our long, adding to our long" holds the addition).
+#   BOUNDS AND SPELLING: every end-anchored pattern searches at most the last _HEAD_CAP (200) characters
+#      before the verb, from a word's start and never across a line break (_head), so a post of any length
+#      reads in time linear in its length; an "or" carries a negation over at most as many characters. The
+#      apostrophe may be ', U+02BC or U+2018 (U+2019 is normalised before the grammar); a dash of any kind
+#      between spaces is a joining word; letter case never matters.
+#   THE BOOK AFTER A NEGATED EXIT (observe; PointInTimeContext.kept_open). Main read a negated close as the
+#      close and closed that idea in the book; the rule keeps it open, so a restated opening that followed
+#      ("We are not closing" then "We are now long $TLT at ...", held as a duplicate) became a second idea and
+#      every later exit was held as MULTIPLE_OPEN_IDEAS_IN_CONTEXT. So an idea gets a MARK when a negated exit
+#      (read without it, or held) of an eligible first revision is one main read as the close, present or past,
+#      of that one open idea (_kept_open): main closed it, the rule kept it open. While the mark is unspent,
+#      the first CURRENT opening on the same market and side that is held with
+#      EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT, while that idea is the only open one there, is read as its
+#      restatement and records no new idea; that spends the mark. Later exits and stop changes then refer to
+#      the one idea; an ADDITION to a restated idea is read as with two ideas (MULTIPLE_OPEN_IDEAS_IN_CONTEXT,
+#      held), so nothing buys into the first lot because of the restatement. The mark is set after the
+#      post's own readings (an opening of the same post is never one), is removed when the idea closes in
+#      the book, and is neither set, spent nor removed by a revision or an ineligible post (observe ignores
+#      them). A later reduction, stop change or negated exit leaves it as it is; a spent mark is never renewed.
+#      It is stored with the book (an older build ignores the field) and survives a restart. Without a mark,
+#      a held same-side opening records its idea exactly as before.
+# Not read here (unchanged): negated openings, additions and stop changes outside NEGATED_MODIFY_RE, a
+# negation after the verb ("Closing? Not yet."), questions in general, third parties, past tense in general.
+NEGATION_UNCLEAR = "NEGATION_UNCLEAR"
+_EXIT_CLASSES = frozenset({MessageClass.CLOSE, MessageClass.REDUCE})
+_EXIT_ACTIONS = frozenset({Action.CLOSE, Action.REDUCE})
+_ENTRY_CLASSES = frozenset({MessageClass.OPEN, MessageClass.ADD})
+_RELEASABLE_CLASSES = frozenset({MessageClass.MODIFY, MessageClass.REDUCE, MessageClass.CLOSE,
+                                 MessageClass.EXIT_ANNOUNCEMENT})
+_HEAD_CAP = 200   # characters every end-anchored pattern searches before a verb (_head)
+_LINE_BREAK_RE = re.compile(r"[\n\r\v\f\x85\u2028\u2029]")
+# The apostrophe, and the two other forms _normalise leaves (it maps U+2019 already): U+02BC, U+2018.
+_APOS = "['\u02bc\u2018]"
+_APOS_RE = re.compile(_APOS)
+_NT = f"n{_APOS}t"
+_UNAPOSTROPHED = r"\b(?:aren|isn|wasn|weren|don|doesn|didn|won|wouldn|can|couldn|shouldn|haven|hasn|hadn)t"
+_EXIT_NEGATOR = rf"(?:\b(?:not|never|neither|nor|cannot|no longer|no plans? to)|{_NT}|{_UNAPOSTROPHED})"
+_EXIT_NEGATOR_PHRASE = (rf"\bno (?:intentions?|plans?|desire|interest|reason|need|rush|hurry|appetite)(?: whatsoever)? "
+                        rf"(?:of|to|in|for)|\bno way (?:we|i)(?:{_APOS}re|{_APOS}ll|{_APOS}m| are| will| am)?|"
+                        rf"\b(?:do{_NT}|do not|does{_NT}|does not) expect (?:us|me) to|\bnowhere near")
+_EXIT_NEGATION_RE = _r(rf"(?:(?:{_EXIT_NEGATOR}{_INSERTION}|{_INVERSION}|{_EXIT_NEGATOR_PHRASE})"
+                       rf"(?:\s+(?:{_FILLER_ALT}))*(?:\s+[a-z]{{3,}}ing\s*,?\s+(?:or|nor))?|\bno)\s+$")
+# A double negation: a negator, at most two words (no punctuation, no joining word, no gerund), then "not"
+# ("not not closing", "can't not close", "no reason not to be closing", "no way we're not closing").
+_DOUBLE_NEGATOR = rf"(?:{_EXIT_NEGATOR}|\bno)(?:\s+(?!(?:or|nor|and|but)\b)[^\s,.;:!?()\"]+(?<!ing)){{0,2}}"
+_DOUBLE_NEGATION_RE = _r(rf"{_DOUBLE_NEGATOR}\s+not(?:\s+(?:{_FILLER_ALT}))*\s+$")
+_WHY_NOT_RE = _r(rf"\bwhy\s+not(?:\s+(?:{_FILLER_ALT}))*\s+$")
+_NEGATIVE_QUESTION_RE = _r(rf"(?:{_NT}|{_UNAPOSTROPHED})\s+(?:we|i)(?:\s+(?:{_FILLER_ALT}))*\s+$")
+# The interrogative inversion: "are we not closing", "why are we really not taking profits".
+_QUESTION_INVERSION_RE = _r(rf"\b(?:are|is|am|was|were|do|does|did|should|shall|will|would|can|could|have|has|"
+                            rf"had|must)\s+(?:we|i)(?:\s+(?:{_FILLER_ALT}))*\s+not(?:\s+(?:{_FILLER_ALT}))*\s+$")
+_MARKET_CLOSE_AFTER_RE = _r(r"^\s*(?:the\s+(?:day|session|week|month|year)\s+)?(?:(?:sharply|slightly|well|firmly)\s+)?"
+                            r"(?:above|below|under|over|beneath|higher|lower|up|down|flat|unchanged|green|red|"
+                            r"in\s+the\s+(?:green|red)|in\s+on|(?:at|near)\s+(?:(?:the|its|session|new|record)\s+){1,2}"
+                            r"(?:highs?|lows?))\b")
+_PRICE_SUBJECTS = frozenset({"price", "prices", "it", "the price", "its price"})
+# The bare exit verb is a held exit only when the position, a time or a price follows it.
+_BARE_OBJECT = (r"(?=\s*(?:[.!?,;:)\"']|$)|\s+(?:our|my|it|them|half|all|some|everything|here|now|today|tonight|"
+                r"tomorrow|soon|at|above|below|near|around|into|on|out)\b|\s+(?:the|this|that|these|those)\s+(?:long|"
+                r"short|position|positions|trade|rest|remainder|remaining|whole|entire|full|lot|one|idea)\b|"
+                r"\s+(?:of|out\s+of)\s+(?:\$|our\b|my\b|it\b|(?:the|this)\s+(?:long|short|position|trade|one)\b)|"
+                r"\s+[$@\d])")
+_UNCLEAR_BARE_EXIT_RE = _r(rf"(?:{_DOUBLE_NEGATOR}\s+not|\bwhy\s+not|(?:{_NT}|{_UNAPOSTROPHED})\s+(?:we|i))"
+                           rf"(?:\s+(?:{_FILLER_ALT}))*\s+(?P<verb>close|exit|sell|cover|cut|get out|trim|reduce|"
+                           rf"scale out|take (?:full |partial |some )?profits?)\b{_BARE_OBJECT}")
+# NEVER DROPPED SILENTLY: an action word (a gerund, or a verb after "we" / "I") left in a clause whose negated
+# exit was removed. A list on the HOLD side: a word it misses leaves the clause commentary, as before.
+_ACTION_WORD_RE = _r(r"\b(?:adding|buying|selling|shorting|covering|closing|exiting|trimming|reducing|raising|"
+                     r"lowering|moving|tightening|trailing|entering|scaling|cutting|doubling|increasing|reversing|"
+                     r"flipping|re-?entering|going\s+(?:long|short)|getting\s+out|taking\s+(?:\w+\s+)?profits?|"
+                     r"locking\s+in|booking|"
+                     r"(?:we|i)(?:'ll|'re|'d|\s+will|\s+shall|\s+would|\s+are|\s+am|\s+now|\s+also|\s+then|\s+just|"
+                     r"\s+instead)*\s+(?:add|buy|sell|short|cover|close|exit|trim|reduce|raise|lower|move|tighten|trail|"
+                     r"enter|cut|double|increase|reverse|flip|re-?enter|go\s+(?:long|short)|get\s+out|"
+                     r"take\s+(?:\w+\s+)?profits?|lock\s+in|book))\b")
+_BARE_EXIT_CLASS = {"trim": MessageClass.REDUCE, "reduce": MessageClass.REDUCE, "scale out": MessageClass.REDUCE}
+_JOINER_RE = _r(r"\b(?:or|nor|but|instead|rather|so|then|yet|while|whereas)\b|[;:]|\s[-\u2010-\u2015\u2212]\s")
+_OR_START_RE = _r(r"^\s*(?:or|nor)\b(?!\s+(?:rather|instead|better)\b)")   # "or rather" corrects, not joins
+_SUBJECTLESS_RE = _r(r"\s*(?:(?:also|then|now|just|instead|still|even|already)\s+)*")
+_FILLERS_ONLY_RE = _r(rf"\s*(?:(?:{_FILLER_ALT})\s+)*")     # between "or" / "nor" and the verb it carries to
+_CORRECTION_RE = _r(r"\s*(?:rather|instead|better)\b")       # "or rather": a correction, not a continuation
+# The sentence rule (2): any negator word anywhere in a released action's own words.
+_ANY_NEGATOR_RE = _r(rf"\b(?:not|no|never|neither|nor|none|nothing|nobody|nowhere|cannot|without|hardly|barely|"
+                     rf"scarcely|nope)\b|{_NT}|{_UNAPOSTROPHED}\b|\b(?:rather than|instead of|far from)\b")
+# The sentence rule (2): a hypothetical anywhere in a released action's own words ("Selling half here would be a
+# mistake"). A list on the HOLD side, like _ANY_NEGATOR_RE.
+_HYPOTHETICAL_RE = _r(rf"\b(?:would|could|might|may|ought)\b|\b(?:we|i|you|they){_APOS}d\b")
+# The sentence rule (2): a finite verb or a modal AFTER a released action's verb phrase, in its clause: the gerund is
+# then the subject of a statement, not an instruction ("selling half here is a mistake", "selling half can wait",
+# "raising the stop to 87 is premature"). A list on the HOLD side, like _ANY_NEGATOR_RE.
+_JUDGEMENT_AFTER_RE = _r(rf"\b(?:is|was|are|were|seems?|looks?|sounds?|feels?|makes?|can|will|should|must|needs?|"
+                         rf"has|had|remains?|becomes?|means?)\b|{_APOS}s\b")
+# The sentence rule (2): the only words that may stand before a released action's verb (commas and dashes
+# aside). A closed list on purpose: whatever else stands there may be a negation no pattern reads.
+_PLAIN_WORDS = frozenset({"and", "but", "so", "then", "now", "also", "just", "still", "already", "instead", "rather",
+                          "or", "yet", "today", "here", "anyway", "simply", "therefore", "thus", "hence", "we", "i",
+                          "are", "am", "will", "be", "our", "my", "we're", "we'll", "i'm", "i'll"})
+_PLAIN_TOKEN_RE = re.compile(r"[^\s,\-\u2010-\u2015\u2212]+")
+_TICKER_LEAD_RE = re.compile(r"\$[A-Za-z]{1,5}:?|:")
+# The sentence rule: words skipped from the end of the phrase before a verb to find its subject.
+_ACTOR_SKIP = frozenset({"not", "never", "no", "longer", "neither", "nor", "cannot", "yet", "also", "now", "just",
+                         "still", "then", "instead", "even", "already", "really", "currently", "actually", "but",
+                         "so", "and", "or", "anyway", "rather", "than", "is", "are", "was", "were", "am", "be",
+                         "been", "being", "have", "has", "had", "do", "does", "did", "will", "would", "shall",
+                         "should", "can", "could", "may", "might", "must", "to", "going", "planning", "looking",
+                         "about", "ready", "willing", "on", "in", "any", "hurry", "rush", "a", "get", "got",
+                         "getting", "go", "went", "'s", "'re", "'ve", "'ll", "'m"})
+_PUBLISHER_WORDS = frozenset({"we", "i", "us", "our", "my", "we're", "we'll", "we've", "i'm", "i'll", "i've"})
+_CONTRACTED_NEGATOR_RE = re.compile(rf"\w+{_NT}|(?:aren|isn|wasn|weren|don|doesn|didn|won|wouldn|can|couldn|shouldn|"
+                                    r"haven|hasn|hadn)t")
+
+
+def _head(text: str, start: int) -> tuple[str, int]:
+    """NEGATED EXITS: the words the end-anchored patterns search before ``start``, and their offset in ``text``:
+    at most the last _HEAD_CAP characters, from a word's start (so every search is bounded whatever the post's
+    length: a negator, a five-word insertion and fillers fit many times over), and nothing before a line break
+    (a "No" at one line's end never governs the next line's verb)."""
+    lo = max(0, start - _HEAD_CAP)
+    head = text[lo:start]
+    if lo > 0 and not text[lo - 1].isspace():
+        cut = re.search(r"\s", head)
+        head, lo = (head[cut.end():], lo + cut.end()) if cut else ("", start)
+    cut = max((b.end() for b in _LINE_BREAK_RE.finditer(head)), default=0)
+    return head[cut:], lo + cut
+
+
+def _negation_of(text: str, m: re.Match[str]) -> tuple[str | None, int]:
+    """NEGATED EXITS: how a negation governs the verb matched at ``m`` ("clean", "unclear" or None) and where
+    that negation starts in ``text`` (``m.start()`` when there is none)."""
+    head, lo = _head(text, m.start())
+    for rx in (_DOUBLE_NEGATION_RE, _WHY_NOT_RE, _NEGATIVE_QUESTION_RE, _QUESTION_INVERSION_RE):
+        if (n := rx.search(head)) is not None:
+            return "unclear", lo + n.start()
+    n = _EXIT_NEGATION_RE.search(head) or _NOT_INSTEAD_RE.search(head)
+    if n is None:
+        return None, m.start()
+    if _CLOSE_WORD_RE.search(m.group(0)) and _MARKET_CLOSE_AFTER_RE.match(text[m.end():m.end() + _HEAD_CAP]) \
+            and not _market_actor(text, lo + n.start()):
+        return "unclear", lo + n.start()   # "Not closing at the highs today": the market's close, or ours?
+    return "clean", lo + n.start()         # ("$TLT is not closing above 90 today": the market's, no instruction)
+
+
+def _market_actor(text: str, start: int) -> bool:
+    """NEGATED EXITS: the subject before ``start`` is the market itself: a ticker, a known ETF, a series, bonds,
+    stocks, the market, price or it."""
+    head, _lo = _head(text, start)
+    words, _tail = _subject(_phrase_before(head, len(head)))
+    subject = " ".join(words)
+    return bool(words) and (_MARKET_SUBJECT_RE.match(subject) is not None or subject.lower() in _PRICE_SUBJECTS)
+
+
+def _unnegated_action_word(text: str, removed: list[tuple[int, int]]) -> bool:
+    """NEGATED EXITS, never dropped silently: an action word (_ACTION_WORD_RE) stands in ``text`` outside the
+    ``removed`` spans (the negated verbs with their negations) and outside an infinitive the clause reads,
+    and no negation governs it ("we are not closing, we are adding": "adding"; "not adding or trimming": no)."""
+    infinitives = [(i.start(), i.end()) for i in INFINITIVE_RE.finditer(text)]
+    for w in _ACTION_WORD_RE.finditer(text):
+        if any(a < w.end() and w.start() < b for a, b in [*removed, *infinitives]):
+            continue
+        head, _lo = _head(text, w.start())
+        if not (_EXIT_NEGATION_RE.search(head) or _NOT_INSTEAD_RE.search(head) or _DOUBLE_NEGATION_RE.search(head)):
+            return True
+    return False
+
+
+def _carry(status: str | None, gap: str) -> str | None:
+    """NEGATED EXITS: the negation ``status`` of a verb, carried over ``gap`` (the words between it and the
+    next verb, across the clause split too) to that next verb: when the last joining word of the gap is "or"
+    or "nor" and only filler words follow it ("not trimming or adding": the same status); when other words
+    follow it, it is unclear whether they correct or continue the negation ("or more precisely closing",
+    "nor, frankly, closing": "unclear", held); a correction ("or rather closing") or any other joining word
+    ("but", "then", ...) or none (a comma) ends it (None), and so does a gap longer than _HEAD_CAP characters
+    (the search stays bounded). ("and" never stands between two verbs of one clause: the conjunction split
+    cuts there.)"""
+    if status is None or len(gap) > _HEAD_CAP:
+        return None
+    words = list(_JOINER_RE.finditer(gap))
+    if not words or words[-1].group(0).strip().lower() not in ("or", "nor"):
+        return None
+    after = gap[words[-1].end():]
+    if _FILLERS_ONLY_RE.fullmatch(after):
+        return status
+    return None if _CORRECTION_RE.match(after) else "unclear"
+
+
+def _actor(text: str, start: int) -> str | None:
+    """NEGATED EXITS, the sentence rule: whose action the verb that starts at ``start`` states, from the
+    words before it back to the nearest phrase break: "publisher" (we, I, our, my), "other" (any other
+    subject: "Dealers are not trimming", "$TLT is not closing", "nobody is raising") or None (none stated:
+    the house headline style "Not closing, raising our stop")."""
+    head, _lo = _head(text, start)
+    phrase = _phrase_before(head, len(head))
+    relative = list(_RELATIVE_RE.finditer(phrase))
+    phrase = phrase[relative[-1].end():] if relative else phrase
+    words = [_APOS_RE.sub("'", w.lower()) for w in re.findall(r"[\w$&'\u02bc\u2018]+", phrase)]
+    while words and (words[-1] in _ACTOR_SKIP or _CONTRACTED_NEGATOR_RE.fullmatch(words[-1])
+                     or _GERUND_RE.match(words[-1])):
+        words.pop()
+    if not words:
+        return None
+    return "publisher" if words[-1] in _PUBLISHER_WORDS else "other"
+
+
+def _plain(lead: str) -> bool:
+    """NEGATED EXITS, the sentence rule (2): only _PLAIN_WORDS, a "$TICKER:" prefix, commas and dashes stand
+    in ``lead`` (the words before a released action's verb)."""
+    return all(_APOS_RE.sub("'", t.lower()) in _PLAIN_WORDS or _TICKER_LEAD_RE.fullmatch(t)
+               for t in _PLAIN_TOKEN_RE.findall(lead))
+
+
+def _residual(text: str, removed: list[tuple[int, int]]) -> str:
+    """``text`` with the ``removed`` spans (each negated verb with its negation) blanked, offsets kept."""
+    chars = list(text)
+    for a, b in removed:
+        chars[a:b] = " " * (b - a)
+    return "".join(chars)
+
+
 POSSIBLY_NOT_OWN_ACTION = "POSSIBLY_NOT_OWN_ACTION"   # the one ambiguity code the candidate adds
 # The underlying actions that create or increase exposure: the only readings that can get the code.
 _HELD_ENTRY_ACTIONS = frozenset({Action.OPEN, Action.ADD})
@@ -482,6 +767,15 @@ class PendingIntent:
 
 
 @dataclass
+class KeptOpenMark:
+    """NEGATED EXITS (see the comment block): an idea a negated or held exit kept open where main closed it.
+    ``kept_at``: that exit's post. ``restated_at``: the post whose held same-side opening was read as the
+    idea's restatement (the mark is then spent)."""
+    kept_at: datetime
+    restated_at: datetime | None = None
+
+
+@dataclass
 class PointInTimeContext:
     """Append-only view of the publisher's book. Every lookup is filtered by `as_of`, so a post is
     always interpreted against exactly the state that existed when it was published, whatever
@@ -490,9 +784,26 @@ class PointInTimeContext:
     intents: dict[str, PendingIntent] = field(default_factory=dict)
     observed_posts: set[tuple[str, int]] = field(default_factory=set)   # eligible posts that advanced the book
     seen_posts: set[tuple[str, int]] = field(default_factory=set)       # every post shown to observe()
+    kept_open: dict[str, KeptOpenMark] = field(default_factory=dict)    # NEGATED EXITS: idea id -> its mark
 
     def has_other_revision(self, source_id: str, revision: int) -> bool:
         return any(sid == source_id and rev != revision for sid, rev in self.seen_posts)
+
+    def unspent_kept_open(self, asset: str, side: PositionSide, as_of: datetime) -> IdeaView | None:
+        """NEGATED EXITS: the only open idea on ``asset`` and ``side`` as of ``as_of``, when it carries a mark set
+        at or before ``as_of`` that no restatement has spent yet."""
+        same = self.open_ideas(asset, as_of, side)
+        if len(same) != 1:
+            return None
+        mark = self.kept_open.get(same[0].idea_id)
+        if mark is None or mark.kept_at > as_of or mark.restated_at is not None:
+            return None
+        return same[0]
+
+    def is_restated(self, idea_id: str, as_of: datetime) -> bool:
+        """NEGATED EXITS: a held same-side opening was read as this idea's restatement at or before ``as_of``."""
+        mark = self.kept_open.get(idea_id)
+        return mark is not None and mark.restated_at is not None and mark.restated_at <= as_of
 
     def open_ideas(self, asset: str, as_of: datetime, side: PositionSide | None = None) -> list[IdeaView]:
         return sorted(
@@ -539,6 +850,8 @@ ConfirmedPositions = Callable[[], "dict[str, ConfirmedIdea]"]
 class _Clause:
     text: str
     sentence: int
+    joiner: str = ""         # the text the conjunction split removed before it (NEGATED EXITS only)
+    asks: bool = False       # its sentence holds a "?" anywhere (NEGATED EXITS, the sentence rule only)
 
 
 class TklInterpreter:
@@ -696,9 +1009,12 @@ class TklInterpreter:
             return
         self.context.observed_posts.add(key)
         when = post.published_at
+        # NEGATED EXITS: the ideas this post's negated exits kept open (read before the book moves, as interpret did)
+        kept = self._kept_open_ideas(post) if interpreted.backend == "deterministic" and self.backend is None \
+            and any(i.is_open_as_of(when) for i in self.context.ideas.values()) else []
         for c in interpreted.classifications:
-            if not c.asset:
-                continue
+            if not c.asset or NEGATION_UNCLEAR in c.ambiguities:
+                continue   # NEGATED EXITS: a reading held for its negation leaves the book as it was
             is_open = c.message_class == MessageClass.OPEN and c.tense == Tense.PRESENT
             is_stated = c.message_class == MessageClass.RETROSPECTIVE and c.underlying == Action.OPEN
             if (is_open or is_stated) and c.side is not None:
@@ -710,6 +1026,13 @@ class TklInterpreter:
                     continue
                 if is_stated and self.context.open_ideas(c.asset, when, c.side):
                     continue   # "we are long X from Y" restates a position already in view
+                if is_open and "EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT" in c.ambiguities:
+                    restated = self.context.unspent_kept_open(c.asset, c.side, when)
+                    if restated is not None:
+                        # NEGATED EXITS: the held duplicate restates the idea a negated exit kept open (main
+                        # had closed it, so this opening was main's one idea): no new idea; the mark is spent.
+                        self.context.kept_open[restated.idea_id].restated_at = when
+                        continue
                 idea_id = f"{post.source_id}:{c.action_id}"
                 self.context.ideas[idea_id] = IdeaView(
                     idea_id=idea_id, source_id=post.source_id, asset=c.asset, side=c.side, opened_at=when,
@@ -719,6 +1042,7 @@ class TklInterpreter:
                 idea = self.context.ideas.get(c.idea_reference)
                 if idea is not None and c.underlying == Action.CLOSE and idea.closed_at is None:
                     idea.closed_at = when
+                    self.context.kept_open.pop(idea.idea_id, None)   # NEGATED EXITS: the close ends its mark
             elif c.message_class == MessageClass.MODIFY and c.idea_reference and c.tense == Tense.PRESENT:
                 idea = self.context.ideas.get(c.idea_reference)
                 if idea is not None:
@@ -732,6 +1056,17 @@ class TklInterpreter:
             elif c.message_class == MessageClass.CANCEL:
                 for intent in self.context.pending_intents(c.asset, when):
                     intent.cancelled_at = when
+        for idea_id in kept:   # NEGATED EXITS: set after the post's own readings; a spent mark is never renewed
+            idea = self.context.ideas.get(idea_id)
+            if idea is not None and idea.closed_at is None and idea_id not in self.context.kept_open:
+                self.context.kept_open[idea_id] = KeptOpenMark(kept_at=when)
+
+    def _kept_open_ideas(self, post: SourcePost) -> list[str]:
+        """NEGATED EXITS: the ideas the post's negated exits kept open (_kept_open), from the clause marks of the
+        same reading interpret made; the readings themselves are not used."""
+        kept: list[str] = []
+        self._classify(post, kept=kept)
+        return kept
 
     @property
     def observed_posts(self) -> set[tuple[str, int]]:
@@ -767,16 +1102,20 @@ class TklInterpreter:
     # ------------------------------------------------------------------ deterministic grammar
 
     def _classify(self, post: SourcePost, *, held: dict[str, ConfirmedIdea] | None = None,
-                  targets: dict[str, str] | None = None) -> list[Classification]:
-        """``held`` / ``targets``: only with follow_confirmed_positions (see ``_stated_closed_held``)."""
+                  targets: dict[str, str] | None = None, kept: list[str] | None = None) -> list[Classification]:
+        """``held`` / ``targets``: only with follow_confirmed_positions (see ``_stated_closed_held``). ``kept``
+        receives the ideas the post's negated exits kept open (NEGATED EXITS, observe only)."""
         text = _normalise(post.text)
         if not text.strip():
             return []
         eligible = self.is_source_eligible(post)
         summary_mode = self._is_summary(text)
         out: list[Classification] = []
+        marks: list[dict] = []        # NEGATED EXITS: per classification in ``out`` (see _classify_clause)
+        diverted: list[tuple[Classification, dict]] = []   # NEGATED EXITS: negated exits a summary post took in
         summary_parts: list[str] = []
         carried_asset: str | None = None
+        previous: tuple[int, str | None, str] | None = None   # NEGATED EXITS: (sentence, negation, tail)
         self._actor_sentence = None   # candidate only: a sentence whose third-party subject was detected
         for clause in self._clauses(text):
             if summary_mode and _is_summary_clause(clause.text):
@@ -791,16 +1130,26 @@ class TklInterpreter:
                 host.prices.extend(m for m in _prices(clause.text, host.underlying, conditional=False)
                                    if m.role in roles and m.role not in host_roles)
                 continue
+            mark: dict = {}
+            carried_in = (previous[1], previous[2] + clause.joiner) if previous is not None \
+                and previous[0] == clause.sentence and previous[1] is not None else None
             c = self._classify_clause(clause, post, len(out) + 1, carried_asset, eligible,
-                                      held=held, targets=targets)
+                                      held=held, targets=targets, carried_in=carried_in, mark=mark)
+            previous = (clause.sentence, mark.get("status"), mark.get("tail", ""))
             if c is None:
                 continue
             if summary_mode and c.message_class == MessageClass.COMMENTARY:
                 summary_parts.append(clause.text)   # descriptive lines of a summary post
+                if mark.get("exit"):   # NEGATED EXITS: the sentence rule still sees it (its own list: no reading)
+                    diverted.append((c, mark))
                 continue
             if c.asset:
                 carried_asset = c.asset
             out.append(c)
+            marks.append(mark)
+        _hold_sentence_partners(out, marks, diverted)
+        if kept is not None:
+            kept.extend(m["kept"] for m in [*marks, *(m for _c, m in diverted)] if m.get("kept"))
         if summary_parts:
             joined = " ".join(summary_parts)
             out.append(Classification(action_id=f"a{len(out) + 1}", message_class=MessageClass.POSITION_SUMMARY,
@@ -817,14 +1166,31 @@ class TklInterpreter:
     def _clauses(self, text: str) -> list[_Clause]:
         clauses: list[_Clause] = []
         for s_index, sentence in enumerate(p for p in SENTENCE_SPLIT.split(text) if p and p.strip()):
-            for part in _split_conjunctions(sentence.strip(), self._verbs):
+            stripped = sentence.strip()
+            asks = "?" in stripped
+            cursor = 0
+            for part in _split_conjunctions(stripped, self._verbs):
                 if part.strip():
-                    clauses.append(_Clause(part.strip(), s_index))
+                    piece = part.strip()
+                    at = stripped.find(piece, cursor)
+                    joiner = stripped[cursor:at] if at >= 0 else ""
+                    cursor = (at if at >= 0 else cursor) + len(piece)
+                    clauses.append(_Clause(piece, s_index, joiner, asks))
         return clauses
 
     def _classify_clause(self, clause: _Clause, post: SourcePost, index: int,
                          carried: str | None, eligible: bool, *, held: dict[str, ConfirmedIdea] | None = None,
-                         targets: dict[str, str] | None = None) -> Classification | None:
+                         targets: dict[str, str] | None = None, carried_in: tuple[str, str] | None = None,
+                         mark: dict | None = None) -> Classification | None:
+        """NEGATED EXITS. ``carried_in``: the clause before it in its sentence was negated: (that negation, the
+        words after that clause's last verb and the split's joiner). ``mark`` receives, for the next clause and
+        the sentence rule: ``status`` and ``negated`` (a negation governs this clause's verb), ``tail`` (the
+        words after its last verb), ``exit`` (its exit was negated: read without it, or held), ``continues``
+        (it continues the clause before), ``released`` (its reading is a verb the removal of its negated exit
+        freed), ``exit_actor`` (the subject of its negated exit), and of its reading: ``negator`` (a negator
+        word outside the removed negations), ``hypothetical`` (would, could, might, may), ``plain`` (_plain
+        before its verb), ``judged`` (a finite verb or modal after its verb phrase), ``actor`` (its own subject) and
+        ``asks`` (a "?" in its sentence)."""
         text = clause.text
         action_id = f"a{index}"
         ambiguities: list[str] = []
@@ -835,11 +1201,61 @@ class TklInterpreter:
             ambiguities.append(asset_ambiguity)
 
         verb = next(((cls, tense, m) for rx, cls, tense in self._verbs if (m := rx.search(text))), None)
+        main_verb = verb   # NEGATED EXITS: the verb main reads (for the book, _kept_open)
+        # NEGATED EXITS: only a clause whose verb is an exit is read differently.
+        own_negation = None if verb is None else _negation_of(text, verb[2])[0]
+        exit_negation = None
+        removed: list[tuple[int, int]] = []   # each negated verb of the clause with its negation
+        released = False                       # the reading is a verb that removing a negated exit freed
+        if verb is not None and verb[0] in _EXIT_CLASSES:
+            exit_negation, verb, removed, released = self._negated_exit(text, verb, carried_in=carried_in)
         if verb is not None and verb[0] == MessageClass.MODIFY and NEGATED_MODIFY_RE.search(text):
-            verb = None   # "we are not moving our stop" changes nothing
+            verb, released = None, False   # "we are not moving our stop" changes nothing
         cancel = CANCEL_RE.search(text) is not None
         conditional = CONDITIONAL_RE.search(text) is not None
         infinitive = INFINITIVE_RE.search(text)
+        if verb is None and infinitive is not None and not cancel:
+            infinitive_negation, negated_at = _negation_of(text, infinitive)
+            own_negation = own_negation or infinitive_negation
+            if INFINITIVE_ACTION[infinitive.group("verb").lower()] in _EXIT_ACTIONS and infinitive_negation:
+                exit_negation = infinitive_negation          # "we do not plan to exit"
+                removed = [*removed, (negated_at, infinitive.end())]
+                if infinitive_negation == "clean" and (conditional or _unnegated_action_word(text, removed)):
+                    exit_negation = "unclear"                # never dropped silently: held, not commentary
+                elif infinitive_negation == "clean":
+                    infinitive = None
+        if verb is None and infinitive is None and not cancel and exit_negation is None:
+            bare = _UNCLEAR_BARE_EXIT_RE.search(text)    # "We can't not close", "Why not take profits here?"
+            if bare is not None:
+                verb = (_BARE_EXIT_CLASS.get(bare.group("verb").lower(), MessageClass.CLOSE), Tense.PRESENT, bare)
+                exit_negation = "unclear"
+        if mark is not None:
+            reading = verb[2] if verb is not None else infinitive
+            negation = exit_negation or own_negation
+            mark["status"] = negation
+            mark["negated"] = negation is not None
+            mark["exit"] = exit_negation is not None and not cancel
+            mark["continues"] = _OR_START_RE.match(text) is not None or (
+                re.search(r"\band\b", clause.joiner, re.IGNORECASE) is not None and reading is not None
+                and _SUBJECTLESS_RE.fullmatch(text[:reading.start()]) is not None)
+            mark["released"] = released
+            mark["asks"] = clause.asks
+            mark["or_start"] = _OR_START_RE.match(text) is not None   # "or ..." / "nor ...", not "or rather"
+            if negation is not None:   # a trailing "or" / "nor" of this clause may govern the next one's verb
+                ends = [m.end() for rx, _cls, _tense in self._verbs for m in rx.finditer(text)]
+                mark["tail"] = text[max([*ends, *(m.end() for m in INFINITIVE_RE.finditer(text))], default=len(text)):]
+            if removed:
+                mark["exit_actor"] = _actor(text, removed[0][0])
+            if mark["exit"] and main_verb is not None and main_verb[0] in _EXIT_CLASSES and asset is not None \
+                    and not conditional:
+                mark["kept"] = _kept_open(self.context, text, main_verb[0], asset, post.published_at)
+            if reading is not None:
+                lead_from = max((b for _a, b in removed if b <= reading.start()), default=0)
+                mark["negator"] = _ANY_NEGATOR_RE.search(_residual(text, removed)) is not None
+                mark["hypothetical"] = _HYPOTHETICAL_RE.search(_residual(text, removed)) is not None
+                mark["judged"] = _JUDGEMENT_AFTER_RE.search(_residual(text, removed), reading.end()) is not None
+                mark["plain"] = _plain(text[lead_from:reading.start()])
+                mark["actor"] = _actor(text, reading.start())
         commentary_words = COMMENTARY_RE.search(text) is not None
 
         if cancel:
@@ -887,7 +1303,12 @@ class TklInterpreter:
         if asset is not None and underlying in (Action.ADD, Action.REDUCE, Action.CLOSE, Action.MODIFY) \
                 and message_class != MessageClass.CONDITIONAL:
             matches = self.context.open_ideas(asset, post.published_at, side)
-            if len(matches) == 1:
+            if len(matches) == 1 and underlying == Action.ADD and self.context.is_restated(matches[0].idea_id,
+                                                                                           post.published_at):
+                # NEGATED EXITS: an addition to an idea whose held duplicate opening was read as its restatement
+                # (observe) is read as with the second idea that opening would have recorded: held.
+                ambiguities.append("MULTIPLE_OPEN_IDEAS_IN_CONTEXT")
+            elif len(matches) == 1:
                 idea_reference = matches[0].idea_id
                 side = side or matches[0].side
                 if underlying in _FOLLOW_ACTIONS and _nothing_held(held, idea_reference):
@@ -958,11 +1379,59 @@ class TklInterpreter:
         if message_class == MessageClass.OPEN and verb is not None and re.search(r"\bwe are (?:long|short)\b", text, re.IGNORECASE) \
                 and not re.search(r"\bnow\b", text, re.IGNORECASE):
             ambiguities.append("POSITION_STATEMENT_OR_ENTRY")
+        if exit_negation == "unclear" and message_class not in (MessageClass.COMMENTARY, MessageClass.CANCEL):
+            ambiguities.append(NEGATION_UNCLEAR)   # NEGATED EXITS: held, and the book is left as it was
 
         return Classification(action_id=action_id, message_class=message_class, tense=tense, underlying=underlying,
                               asset=asset, side=side, prices=prices, close_fraction=fraction,
                               idea_reference=idea_reference, exit_kind=exit_kind, clause=text[:200],
                               sentence=clause.sentence, ambiguities=[a for a in dict.fromkeys(ambiguities) if a])
+
+    def _negated_exit(self, text: str, base, *, carried_in: tuple[str, str] | None):
+        """NEGATED EXITS. ``base`` is the exit verb main reads. Returns (status, the verb to read, the removed
+        spans: each negated verb with its negation, released). Status None: no negation governs it, the
+        reading stands. "unclear": it is kept and the reading is held. "clean": the clause is read as if every
+        negated verb were not there: the verb main would choose among the others, by lexicon order and then
+        position (released: the sentence rule decides whether it may act), or none (no instruction), unless
+        the clause still holds a condition or an unnegated action word: then the exit is held ("unclear")."""
+        hits = [(i, m) for i, (rx, _cls, _tense) in enumerate(self._verbs) for m in rx.finditer(text)]
+        occurrences: list[list[tuple[int, re.Match[str]]]] = []   # verb occurrences in text order
+        for h in sorted(hits, key=lambda h: (h[1].start(), -h[1].end())):
+            if occurrences and h[1].start() < max(m.end() for _i, m in occurrences[-1]):
+                occurrences[-1].append(h)
+            else:
+                occurrences.append([h])
+        status: list[str | None] = []
+        removed: list[tuple[int, int]] = []
+        for k, occurrence in enumerate(occurrences):
+            first, last = min(m.start() for _i, m in occurrence), max(m.end() for _i, m in occurrence)
+            found = [_negation_of(text, m) for _i, m in occurrence]
+            s = "unclear" if any(f == "unclear" for f, _at in found) else \
+                "clean" if any(f == "clean" for f, _at in found) else None
+            at = min((a for f, a in found if f == s), default=first)
+            if s is None and k == 0 and carried_in is not None:
+                # "We are not adding, or trimming the long"; "We are not trimming nor, frankly, closing"
+                s, at = _carry(carried_in[0], carried_in[1] + text[:first]), 0
+            elif s is None and k > 0 and status[k - 1] is not None:
+                end = max(m.end() for _i, m in occurrences[k - 1])
+                s, at = _carry(status[k - 1], text[end:first]), end   # "not trimming or adding": both verbs
+            status.append(s)
+            if s is not None:
+                removed.append((at, last))
+        b = next(k for k, occurrence in enumerate(occurrences)
+                 if any(m.start() < base[2].end() and base[2].start() < m.end() for _i, m in occurrence))
+        if status[b] is None:
+            return None, base, [], False   # main's reading stands; its words are checked whole as a partner
+        if status[b] == "unclear":
+            return "unclear", base, removed, False
+        free = [h for k, occurrence in enumerate(occurrences) if status[k] is None for h in occurrence]
+        if not free:
+            if CONDITIONAL_RE.search(text) or _unnegated_action_word(text, removed):
+                return "unclear", base, removed, False   # never dropped silently: held, not commentary
+            return "clean", None, removed, False
+        i, m = min(free, key=lambda h: (h[0], h[1].start()))
+        _rx, cls, tense = self._verbs[i]
+        return "clean", (cls, tense, m), removed, True
 
     def _stated_closed_held(self, asset: str, as_of: datetime, side: PositionSide | None,
                             held: dict[str, ConfirmedIdea] | None) -> list[IdeaView]:
@@ -1012,7 +1481,7 @@ class TklInterpreter:
         out: list[tuple[str, str]] = []
         for c in interpreted.classifications:
             if c.message_class != MessageClass.RETROSPECTIVE or c.underlying not in (Action.CLOSE, Action.REDUCE) \
-                    or not c.asset:
+                    or not c.asset or NEGATION_UNCLEAR in c.ambiguities:   # a held negation reports nothing
                 continue
             for idea in self._stated_closed_held(c.asset, post.published_at, c.side, held):
                 if all(idea.idea_id != seen for _, seen in out):
@@ -1093,6 +1562,81 @@ class TklInterpreter:
         )
 
 
+def _hold_sentence_partners(out: list[Classification], marks: list[dict],
+                            diverted: list[tuple[Classification, dict]] = ()) -> None:
+    """NEGATED EXITS, the sentence rule: NOTHING IS RELEASED BY REMOVING A NEGATED EXIT. Where a clause's exit
+    was negated (read without it, or held), with NEGATION_UNCLEAR:
+    (1) every OPEN or ADD of the sentence is held, whatever its subject, wording or market: main read the
+        clause as the exit, and a partner opening or addition failed with that false exit in its atomic group
+        ("Not trimming but adding" and "We are not closing, and we are adding at 89" are held, as on main);
+    (2) a MODIFY, REDUCE, CLOSE or exit announcement that the removal released (``released``: the clause's own
+        other verb; or any of them of the same sentence and market, which today's atomic group tied to the
+        false exit) is held unless it is plainly the publisher's own (see the NEGATED EXITS comment): no
+        negator word in its words, no subject but the publisher (its own, else the negated exit's), plain
+        words before its verb, no "?" in its sentence, it does not continue the negated clause, and an exit
+        names no price of its own.
+    LATER SENTENCES OF THE POST: the gateway processes a post's actions in order on the ledger they leave, so
+    main's false close of a market made every later action of the post on that market's idea fail ("We are not
+    closing. Real money is adding to longs at 88.50": main sold and the addition failed). An action of a later
+    sentence on the market of a negated exit is therefore treated as a partner too: (1) and (2) apply.
+    POSITION-SUMMARY POSTS: a negated exit a summary post took into its summary (``diverted``: its reading and
+    mark, no reading in ``out``) counts as a negated exit all the same ("Current positions: ... We are not closing
+    our long, adding to our long at 88.50" holds the addition, where main held the sentence).
+    Every other clause (an earlier sentence, another market in another sentence) is untouched. ``out`` and
+    ``marks`` are appended together in ``_classify``, one mark per classification, so the pairs always match; the
+    diverted marks are a list of their own."""
+    exits = [(c, mark) for c, mark in zip(out, marks, strict=True) if mark.get("exit")] + list(diverted)
+    if not exits:
+        return
+    sentences = {c.sentence for c, _mark in exits}
+    markets = {(c.sentence, c.asset) for c, _mark in exits}
+    first_on: dict[str, int] = {}   # each market with a negated exit: its first such sentence
+    actors: dict[int | str, str] = {}   # the negated exit's subject, by sentence and by market
+    for c, mark in exits:
+        if c.asset is not None:
+            first_on[c.asset] = min(first_on.get(c.asset, c.sentence), c.sentence)
+        for key in (c.sentence, c.asset):
+            if mark.get("exit_actor") and key is not None and key not in actors:
+                actors[key] = mark["exit_actor"]
+    # A serial list under one negator ("We are not trimming, selling half, or closing the long here": none of
+    # these): in a sentence with a negated exit, a later clause that begins "or" / "nor" reaches back to it, and
+    # every clause from the negated exit to that one is held. ("or rather" is a correction: not an "or" start.)
+    first_exit: dict[int, int] = {}
+    for k, mark in enumerate(marks):
+        if mark.get("exit") and out[k].sentence not in first_exit:
+            first_exit[out[k].sentence] = k
+    or_reach: dict[int, int] = {}   # sentence -> the last "or" / "nor" clause after its negated exit
+    for k, mark in enumerate(marks):
+        s = out[k].sentence
+        if mark.get("or_start") and s in first_exit and k > first_exit[s]:
+            or_reach[s] = k
+    held: set[int] = set()
+    for k, (c, mark) in enumerate(zip(out, marks, strict=True)):
+        later = c.asset in first_on and c.sentence > first_on[c.asset]   # a later sentence, same market
+        if c.sentence not in sentences and not later:
+            continue
+        if c.message_class in _ENTRY_CLASSES:
+            hold = True                                                           # (1)
+        elif c.message_class in _RELEASABLE_CLASSES and (mark.get("released") or (
+                not mark.get("exit") and ((c.sentence, c.asset) in markets or later))):   # (2)
+            before = k > 0 and out[k - 1].sentence == c.sentence and bool(
+                marks[k - 1].get("exit") or marks[k - 1].get("negated") or k - 1 in held)
+            actor = mark.get("actor") or mark.get("exit_actor") or actors.get(c.sentence) or actors.get(c.asset)
+            own_negation = mark.get("negated") and not mark.get("released")   # a released verb's is the exit's
+            # an exit at a price of its own: the order would go at the quote, not at the publisher's level
+            priced_exit = c.message_class in _EXIT_CLASSES and bool(c.prices)
+            in_list = c.sentence in or_reach and first_exit[c.sentence] < k <= or_reach[c.sentence]
+            hold = bool(own_negation or mark.get("negator") or actor == "other" or not mark.get("plain")
+                        or mark.get("asks") or (mark.get("continues") and before) or priced_exit
+                        or mark.get("hypothetical") or mark.get("judged") or in_list)
+        else:
+            hold = False
+        if hold:
+            held.add(k)
+            if NEGATION_UNCLEAR not in c.ambiguities:
+                c.ambiguities.append(NEGATION_UNCLEAR)
+
+
 def _is_summary_clause(text: str) -> bool:
     """Header or listed-position line of a summary post. An explicit instruction ("We are now short
     $SPY at 685", "Closing our $TLT long") never matches, so it survives inside a summary post."""
@@ -1158,9 +1702,10 @@ def _without_held_entries(ids: list[str], by_id: dict) -> list[str]:
     themselves exactly as before (two or more: a group; one: a single action). So the candidate never
     holds an exit, a reduction or a stop change, directly or through a group.
     Known price: a doubtful exit beside a held entry is decided as if the entry clause were not there,
-    so it can execute where today's grouping happened to hold it ("We are not adding to the long at N,
-    and we are not exiting this position here." sells the long; so does a third party's close beside a
-    third party's addition). Such an order only reduces exposure."""
+    so it can execute where today's grouping happened to hold it (a third party's close beside a third
+    party's addition sells the long). Such an order only reduces exposure. A NEGATED exit is no
+    instruction (NEGATED EXITS), so "We are not adding to the long at N, and we are not exiting this
+    position here." sells nothing."""
     return [i for i in ids if POSSIBLY_NOT_OWN_ACTION not in by_id[i][1].ambiguities]
 
 
@@ -1323,6 +1868,16 @@ def _asset(text: str) -> tuple[str | None, str | None, str | None]:
     if series:
         return series[0], None, None
     return None, None, None
+
+
+def _kept_open(context: PointInTimeContext, text: str, cls: MessageClass, asset: str, as_of: datetime) -> str | None:
+    """NEGATED EXITS: the idea that main's reading of this negated exit closed in the book, else None. Main read
+    the clause's exit verb (class ``cls``, present or past) as a close when it has no fraction and, for a REDUCE
+    verb, no partial marker; a close of the one open idea it matched, which main's observe then closed."""
+    if _fraction(text) is not None or (cls == MessageClass.REDUCE and PARTIAL_RE.search(text)):
+        return None
+    matches = context.open_ideas(asset, as_of, _side(text, Action.CLOSE))
+    return matches[0].idea_id if len(matches) == 1 else None
 
 
 def _side(text: str, underlying: Action) -> PositionSide | None:

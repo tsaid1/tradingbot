@@ -924,6 +924,20 @@ held entry can execute where the group would otherwise have held it). A held cur
 become an open idea in the interpreter's memory. The held action is a `SIGNAL_HOLD` exception; nothing
 on `main` releases it. Code: `tkl_interpreter.py` (`POSSIBLY_NOT_OWN_ACTION`, `group_linked_actions`).
 
+## A negated exit (always on)
+
+A negated exit of the publisher's own position ("We are not closing our `$TLT` long") is no instruction:
+no order, the position and its stop stay. An unclear one (a double negation, a negated question, a
+negated close of the market's level, a negated exit whose clause still holds a condition or another
+action word) is held with the ambiguity `NEGATION_UNCLEAR`, and so is every opening or addition of its
+sentence, and any stop change or exit beside it that is not plainly the publisher's own: the gateway
+holds them (`SOURCE_AMBIGUITIES`, `NEGATION_UNCLEAR`), each is a `SIGNAL_HOLD` exception, and the
+coverage report shows `NEGATION_UNCLEAR` as the reason. The interpreter's memory of the publisher's
+ideas is left as it was by a held reading: `ack-signal` closes the exception record only and never
+changes that memory, so after a held genuine close the idea stays open there until the publisher's next
+close of it (which then executes). Rule and examples: `docs/SPRINT_1_2A_TKL_INTERPRETER.md`, "Negated
+exits".
+
 ## Vocabulary review (owner only)
 
 The entry rule fails closed: an entry holds when its post holds a word the public lists do not

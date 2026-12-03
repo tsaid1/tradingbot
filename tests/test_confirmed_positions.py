@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _negated_exit_rule import negated_exit_rule_off
 from confirmed_position_harness import OPENERS, SequenceRun, run_sequence
 
 from tradingbot.models import Action, PositionSide
@@ -199,21 +200,21 @@ def test_a_mixed_sentence_then_stop_change_then_close():
     posts = [MIXED, RAISE, CLOSE]
     off = run_sequence(posts, follow=None)
     on = run_sequence(posts, follow=True)
-    # the mixed sentence: CLOSE + MODIFY in one group, rejected, both held; the idea is marked closed (P)
+    # Since the negated-close fix (NEGATED EXITS) the mixed sentence is the stop change it states: the
+    # negated close is no instruction, the publisher's idea stays open, the stop moves alone. (On aa7a902 the
+    # false CLOSE and the MODIFY failed together as a group, the idea was marked closed in the book and every
+    # later instruction was held with NO_OPEN_IDEA_IN_CONTEXT unless the switch's R1 recovered the lot:
+    # fixtures/confirmed_positions/sequences_aa7a902.json keeps that record.)
     for run in (off, on):
-        assert _statuses(run[1]) == [("CLOSE", "HOLD"), ("MODIFY", "HOLD")]
-        assert run[1]["publisher"] == [f"{HELD} LONG closed stop 87.00"]
-        assert run[1]["ledger"] == [f"{HELD} LONG 2 OPEN stop 86.00"]
-    # before: every later instruction held, the bot keeps +2 with the old stop while the publisher is flat
-    assert _reasons(off[2]) == [["SOURCE_AMBIGUITIES", "NO_OPEN_IDEA_IN_CONTEXT"]]
-    assert _reasons(off[3]) == [["SOURCE_AMBIGUITIES", "NO_OPEN_IDEA_IN_CONTEXT"]]
-    assert _end(off[3]) == (["TLT +2"], ["TLT SELL 2 STOP 86.00"])
-    # after: the stop change and the close reach the bot's position through the gateway
-    assert on[2]["stop_changes"] == ["STOP 86.00->87.00"] and on[2]["targets"] == [f"MODIFY->{HELD}"]
-    assert _statuses(on[2]) == [("MODIFY", "EXECUTED")]
-    assert on[3]["orders"] == ["SELL 2 LMT @87.62 RO"] and _statuses(on[3]) == [("CLOSE", "EXECUTED")]
-    assert _end(on[3]) == ([], []) and on[3]["ledger"] == []
-    assert on[3]["publisher"] == [f"{HELD} LONG closed stop 87.00"]   # P: the stated close stays as stated
+        assert _statuses(run[1]) == [("NO_TRADE", "NO_TRADE"), ("MODIFY", "EXECUTED")]
+        assert run[1]["stop_changes"] == ["STOP 86.00->87.00"] and run[1]["orders"] == []
+        assert run[1]["publisher"] == [f"{HELD} LONG open stop 87.00"]
+        assert run[1]["ledger"] == [f"{HELD} LONG 2 OPEN stop 87.00"]
+        assert _statuses(run[2]) == [("MODIFY", "EXECUTED")] and run[2]["targets"] == [f"MODIFY->{HELD}"]
+        assert run[3]["orders"] == ["SELL 2 LMT @87.62 RO"] and _statuses(run[3]) == [("CLOSE", "EXECUTED")]
+        assert _end(run[3]) == ([], []) and run[3]["ledger"] == []
+        assert run[3]["publisher"] == [f"{HELD} LONG closed stop 87.00"]
+    assert off == on   # no stated close, so nothing for the switch to recover
 
 
 @pytest.mark.parametrize("held_close", [
@@ -303,8 +304,10 @@ def test_approved_close_left_working_then_the_publisher_closes_again(submit, qua
 # ----------------------------------------------------------------------------- stored context
 
 def test_stored_context_has_the_aa7a902_shape_and_reloads(tmp_path):
-    """No new stored field: the context written with the switch on is exactly the dataclasses and
-    fields of aa7a902 (an older build loads it), and a restart reloads it (test_f)."""
+    """The switch adds no stored field: the context written with the switch on is the dataclasses and
+    fields of aa7a902 (an older build loads it), and a restart reloads it (test_f). The one field added
+    since is the NEGATED EXITS mark (``kept_open``, empty here): an older build's decoder reads only the
+    fields it knows, so it loads such a context too, without the marks."""
     run = SequenceRun(tmp_path, [OPENERS["long"], CLOSE], follow=True)
     try:
         run.run_until(90)
@@ -313,7 +316,7 @@ def test_stored_context_has_the_aa7a902_shape_and_reloads(tmp_path):
         run.close()
     names = {(d["$dc"], tuple(sorted(d["f"]))) for d in _walk(json.loads(stored))}
     assert names == {
-        ("PointInTimeContext", ("ideas", "intents", "observed_posts", "seen_posts")),
+        ("PointInTimeContext", ("ideas", "intents", "kept_open", "observed_posts", "seen_posts")),
         ("IdeaView", ("asset", "closed_at", "idea_id", "opened_at", "side", "source_id", "stop_price",
                       "target_price")),
     }
@@ -332,23 +335,50 @@ def _walk(value):
 
 # ----------------------------------------------------------------------------- OFF identity
 
+# The sequences whose record the negated-close fix (NEGATED EXITS) changes: each holds a negated close (no
+# instruction now) or a double negation (held now, the publisher's book left as it was). Their new record is
+# fixtures/confirmed_positions/sequences_negated_close.json; aa7a902's stays in sequences_aa7a902.json.
+NEGATED_CLOSE = json.loads((REPO / "fixtures" / "confirmed_positions" / "sequences_negated_close.json")
+                           .read_text(encoding="utf-8"))["results"]
+
+
 def _identity_jobs():
     data = json.loads(IDENTITY.read_text(encoding="utf-8"))
     return [(job, res) for job, res in zip(data["jobs"], data["results"], strict=True)]
+
+
+def _record(job: dict, expected: dict) -> list[dict]:
+    """aa7a902's record, or the negated-close fix's record for the sequences it changes."""
+    return NEGATED_CLOSE[job["id"]]["steps"] if job["id"] in NEGATED_CLOSE else expected["steps"]
 
 
 @pytest.mark.parametrize("job, expected", _identity_jobs(), ids=lambda x: x["id"] if isinstance(x, dict) and "id" in x else "")
 def test_switch_absent_is_identical_to_aa7a902(job, expected):
     """The reviewer's 17 invented sequences: every per-post record (reading, targets, statuses,
     reasons, orders with child legs, stop changes, position, stops, ledger, publisher book) equals
-    the record aa7a902 produced (fixtures/confirmed_positions/sequences_aa7a902.json)."""
-    assert run_sequence(job["posts"], follow=None, context=job["context"]) == expected["steps"]
+    the record aa7a902 produced (fixtures/confirmed_positions/sequences_aa7a902.json), except the five
+    the negated-close fix changes, which equal their new record."""
+    assert run_sequence(job["posts"], follow=None, context=job["context"]) == _record(job, expected)
 
 
 @pytest.mark.parametrize("index", [0, 4, 8, 11, 12])
 def test_switch_false_is_identical_to_aa7a902(index):
     job, expected = _identity_jobs()[index]
-    assert run_sequence(job["posts"], follow=False, context=job["context"]) == expected["steps"]
+    assert run_sequence(job["posts"], follow=False, context=job["context"]) == _record(job, expected)
+
+
+@pytest.mark.parametrize("job_id", sorted(NEGATED_CLOSE))
+def test_the_sequences_the_negated_exit_rule_changes_are_aa7a902s_with_the_rule_off(job_id):
+    jobs = {job["id"]: (i, job, res) for i, (job, res) in enumerate(_identity_jobs())}
+    assert sorted(NEGATED_CLOSE) == ["S03a_double_neg_then", "S05b_negclose_then_close",
+                                     "S09d_negclose_then_followups", "S12_trace3_then",
+                                     "S17_held_close_then_reopen_then_stop"]
+    index, job, expected = jobs[job_id]
+    first = NEGATED_CLOSE[job_id]["first_changed_step"]
+    assert NEGATED_CLOSE[job_id]["index"] == index and first == 1   # the opener's record is unchanged
+    assert NEGATED_CLOSE[job_id]["steps"][:first] == expected["steps"][:first]
+    with negated_exit_rule_off():
+        assert run_sequence(job["posts"], follow=None, context=job["context"]) == expected["steps"]
 
 
 # ----------------------------------------------------------------------------- R3 / R4 (second commit)
@@ -586,22 +616,23 @@ def test_f2_check_script_counts_lots_read_only(tmp_path, capsys, lots, texts, ha
     assert chk.main(["check", str(tmp_path / "missing")]) == 2
 
 
-# F3 (a): INHERITED behaviour. A recovered lot is exactly as exposed to a misread exit sentence as an
-# ordinary open lot already is on main (the reviewer: 118 of 146 not-own sentences sell it, the same 118
-# as on an ordinary lot). After a GENUINE held close the sale moves the bot toward the publisher (flat);
-# after a MISREAD close (the mixed sentence) it moves the bot AWAY from the publisher, who is still long.
+# F3 (a): INHERITED behaviour, fixed by the negated-close fix. A recovered lot is exactly as exposed to a
+# misread exit sentence as an ordinary open lot (the reviewer: 118 of 146 not-own sentences sell it, the
+# same 118 as on an ordinary lot). On aa7a902 the negated close below sold an ordinary lot and, with the
+# switch on, the recovered lot (after a MISREAD close it moved the bot AWAY from the publisher, who is still
+# long). Since NEGATED EXITS it is no instruction: nothing is sold in any of the runs.
 
 MISREAD_EXIT = "$TLT: We are not closing this position."
 
 
 @pytest.mark.parametrize("held_close", [HALTED_CLOSE, MIXED], ids=["genuine_held_close", "misread_close"])
-def test_f3_inherited_misread_exit_after_a_held_close_sells_the_recovered_lot(held_close):
+def test_f3_a_negated_close_after_a_held_close_sells_nothing(held_close):
     off = run_sequence([held_close, MISREAD_EXIT], follow=None)
     on = run_sequence([held_close, MISREAD_EXIT], follow=True)
     ordinary = run_sequence([MISREAD_EXIT], follow=None)
-    assert ordinary[1]["orders"] == ["SELL 2 LMT @87.62 RO"]      # main sells an ordinary open lot
-    assert off[2]["orders"] == [] and off[2]["position"] == ["TLT +2"]
-    assert on[2]["orders"] == ["SELL 2 LMT @87.62 RO"] and on[2]["position"] == []   # INHERITED
+    for step in (ordinary[1], off[2], on[2]):
+        assert step["orders"] == [] and step["position"] == ["TLT +2"]
+        assert _statuses(step) == [("NO_TRADE", "NO_TRADE")]
 
 
 # F3 (c): one ledger snapshot per post, also for a post with several follow-up clauses (the reviewer's
