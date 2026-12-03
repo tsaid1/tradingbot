@@ -1183,7 +1183,10 @@ a code constant in `caps.PAPER_PORTFOLIO_1.portfolio`, the owner's to accept or 
 - *The runaway stop* (NOT a submission cap; the owner asked for none and may remove this): one more
   submission that would make more than twenty in any sixty seconds or more than two hundred in any
   twenty-four hours HALTS the session (the HALT marker and alert of paper mode; nothing more is
-  sent). The journal's own times decide; cancels are never counted. It is ABSOLUTE (the owner's C7,
+  sent). The journal's own times decide, and the frames this session sent count again on the
+  monotonic clock (the review's D4: a jump of the wall clock forward cannot let them out of the
+  window; a jump back counts the journal's future times); across a restart only the journal's
+  times remain. Cancels are never counted. It is ABSOLUTE (the owner's C7,
   3 December): it refuses a protective stop too. An alert of its own, in the same cycle
   (`PORTFOLIO:RUNAWAY_PROTECTION`), names each idea whose shares may lack protection: when the
   frame it refuses is a stop (the floor's stop placed again, a stop of a bracket, a stop's
@@ -1259,11 +1262,14 @@ same order config, connected through every check again (identity, order mode, th
 the journal, the baseline); the service then runs its full resync before new exposure is allowed. A
 session under another account locks the service out, as in every mode.
 
-**The HALT and its narrow retry** are paper mode's (above), inherited unchanged. The stop and target
-of one entry are one pair, like the index pair: a sold exit's sibling is secured or the session
-HALTS (a group that is not exactly the two exits HALTS too); the runaway stop HALTS as well. The
-narrow retry withholds its cancel while the broker holds any share of the contract: with several
-ideas in one contract it therefore does nothing until the owner acts, and the HALT's alert stays.
+**The HALT and its narrow retry** are paper mode's (above). The stop and target of one entry are one
+pair, like the index pair: a sold exit's sibling is secured or the session HALTS (a group that is
+not exactly the two exits HALTS too); the runaway stop HALTS as well. The narrow retry judges the
+named order's IDEA (the review's D5): it may cancel that sibling only when the pair's other exit
+sold everything that idea held in the ledger and the broker's position equals exactly what the
+contract's other ideas hold there (each with its own stop); otherwise, as in paper mode, it
+withholds its cancel while the broker holds any share, and the HALT's alert stays until the owner
+acts. The HALT itself stays either way.
 
 **Timing, measured on the fake with the order session's production reads, the clock flowing** (no
 limit was changed). An opening's last frame leaves about two seconds before its send deadline (the
@@ -1319,7 +1325,10 @@ interpreter decision for the owner.
 **The count.** `python scripts/paper_portfolio_count.py --state-dir <runtime state dir>` (reads
 only) prints the completed round trips per family against the target of thirty-six and which of the
 owner's four kinds each included (an overlapping idea, a reduction, an amendment, a reconnect):
-counts only, no level, no account. An idea ended or reduced by the owner's attribution of a sale by
+counts only, no level, no account. A round trip counts once its idea is flat in the ledger and the
+reconciliation in effect right after its end was clean, or the broker's position read caught up
+(the first clean one after the end, with no fill of any idea in between); a later clean one after
+another trade never counts it. An idea ended or reduced by the owner's attribution of a sale by
 hand (the runbook below) is a MANUAL INTERVENTION: reported on its own line, never among the
 thirty-six, also when the publisher closes it later. An idea the ledger still holds while the last
 reconciliation found the broker holding less of its contract (a sale by hand not yet attributed,
@@ -1384,6 +1393,19 @@ only). Through the weekly login nothing reconnects until you log in, so the serv
   life plus up to one cycle) and its `lookup_horizon_seconds`;
 - the gateway's caps of the family's terms as the sizer sets them (the committed floor terms block
   anything the sizer did not size), so that they never bind before the rules.
+
+**The first session's evidence** (the review's C10). Every check the first session must measure
+that passes is journaled once, naming its idea and its contract:
+`PAPER_PORTFOLIO_EVIDENCE_CLOSE_READ` (the close's own quote read, its age measured just after the
+check), `PAPER_PORTFOLIO_EVIDENCE_STOP_CANCEL_READ` and `..._STOP_SHRINK_READ` (the stop's read
+immediately before its cancel or its shrink, as judged) and `PAPER_PORTFOLIO_EVIDENCE_OPENING_SLACK`
+(each frame of an opening against its send deadline, read just after the check). They are kept in
+memory at the decision and journaled by that cycle's end, with the paper reports, also when its
+reconciliation could not be read or the HALT engaged during it. What is still lost: the records of
+a cycle the service did not finish, a crash or a kill between a decision and the end of its cycle.
+`python scripts/paper_portfolio_count.py --state-dir <runtime state dir> --evidence` (reads only,
+as `--held` does; `--json` for the records) prints them with the events the first session's
+package relies on, by idea, in the order they were written.
 
 **When trading in a contract has ended.** Three events end trading in a contract for the rest of
 the campaign. *A sale by hand not attributed the same day* (below, "A sale by hand"), *or a fill in

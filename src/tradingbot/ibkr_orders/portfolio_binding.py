@@ -45,6 +45,7 @@ What differs, each the owner's to accept (docs/RUNTIME.md, "Paper portfolio mode
 from __future__ import annotations
 
 import contextlib
+import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -64,7 +65,7 @@ from tradingbot.execution.broker import (
 from tradingbot.ibkr.errors import AccountIdentityError, IbkrError
 from tradingbot.ibkr_orders.broker import IbkrPaperBroker
 from tradingbot.ibkr_orders.caps import PAPER_PORTFOLIO_1
-from tradingbot.ibkr_orders.guard import ProposedOrder
+from tradingbot.ibkr_orders.guard import PortfolioIdea, ProposedOrder
 from tradingbot.ibkr_orders.mapping import FINAL_STATUSES
 from tradingbot.ibkr_orders.portfolio import (
     RUNAWAY,
@@ -128,6 +129,10 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
     def __init__(self, session: Any, *, sent_record=None, halt_file=None,
                  reconnect_session: Callable[[], Any] | None = None) -> None:
         super().__init__(session, sent_record=sent_record, halt_file=halt_file)
+        # the review's D1: an addition's idea as the sizer found it, read by the session's guard
+        # for that order (``session._with_idea``); the same dict for every session of the binding
+        self.sized_ideas: dict[str, PortfolioIdea] = {}
+        session.portfolio_ideas = self.sized_ideas
         self._new_session = reconnect_session
         self.sized: dict[str, int] = {}  # order reference -> the units the sizer decided
         self.size_reports: list[dict] = []  # evidence: every sizing, in order (no level)
@@ -164,9 +169,12 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         # reads (None until a position is read after the latest read of the executions): the flat
         # idea's skip compares it with the ledger (the review's round 5, section 2)
         self.positions_read: dict[int, Decimal] | None = None
+        # the runtime's (``runtime.portfolio.hand_close_limit``; the review's D5): what the idea
+        # of an order holds in the core's ledger and what the contract's other ideas hold
+        self.idea_holdings: Callable[[str], tuple[Decimal, Decimal] | None] | None = None
         # THE FIRST SESSION'S EVIDENCE (the review's C10; item 10): each check the first session
         # must measure that PASSED, as the check judged it, kept in memory at the decision (no
-        # I/O, so nothing is delayed) and journaled by the cycle's refresh
+        # I/O, so nothing is delayed) and journaled at the paper cycle's end and start
         # (``runtime.portfolio.journal_evidence``): one record per check, never per cycle
         self.evidence_reports: list[dict] = []
         self.non_opening = False  # inside the close fix's context: a non-opening's execution
@@ -205,10 +213,17 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         """``portfolio.size_idea`` with this experiment's rules (the one sizing rule)."""
         return size_idea(self.portfolio_rules, **kw)
 
-    def record_size(self, order_ref: str, units: int, report: dict) -> None:
+    def record_size(self, order_ref: str, units: int, report: dict,
+                    idea: tuple | None = None) -> None:
         """The runtime's sizer, at a post's decision: the units it decided for the opening or
-        addition that will carry ``order_ref`` (the only size ``submit`` accepts for it)."""
+        addition that will carry ``order_ref`` (the only size ``submit`` accepts for it); for an
+        addition, its idea as the sizer found it, (held, average price, stop), for the guard's
+        own idea-level bounds (D1)."""
         self.sized[order_ref] = int(units)
+        if idea is not None:
+            held, avg, stop = idea
+            self.sized_ideas[order_ref] = PortfolioIdea(held=Decimal(held), avg_price=avg,
+                                                        stop_price=stop)
         self.size_reports.append({"order_ref": order_ref, "units": int(units), **report})
 
     def take_size_reports(self) -> list[dict]:
@@ -267,6 +282,7 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
             new.disconnect()
             raise BrokerError(f"a reconnect must give a session of {self.EXPERIMENT.name}")
         new.pre_send_check = self._pre_send
+        new.portfolio_ideas = self.sized_ideas
         self._s = new
         self._listed = None
         self._index_read = None
@@ -326,9 +342,11 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
                     f"{p.order_id}); nothing was sent")
         if self.exposure_halt and p.action == "BUY":
             return self.exposure_halt  # no opening, no addition (a SELL, an amendment pass)
-        runaway = runaway_problem(self.portfolio_rules,
-                                  [e.get("at") for e in self._s.journal_entries()],
-                                  datetime.now(UTC))
+        runaway = runaway_problem(  # the journal's wall times and this session's monotonic ones
+            self.portfolio_rules, [e.get("at") for e in self._s.journal_entries()],
+            datetime.now(UTC), monotonic_at=time.monotonic(),
+            sent_monotonic=[e["mono"] for e in getattr(self._s, "order_events", ())
+                            if e.get("event") == "SENT_PLACE" and "mono" in e])
         if runaway:
             if p.action == "SELL" and p.order_type == "STP":
                 # THE OWNER'S C7: the halt stays absolute (no exemption), but a refused STOP (the
@@ -370,10 +388,39 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         c = self._s.contract
         return {"symbol": getattr(c, "symbol", None), "con_id": getattr(c, "con_id", None)}
 
+    def _named_state(self, r: dict) -> dict:
+        """``IndexExitPaperBroker._named_state`` PER IDEA (the review's D5: with several ideas in
+        the contract the narrow retry was inert, any share held withholding its cancel). The
+        position the retry judges is the named order's IDEA's: zero when the pair's other exit
+        sold everything that idea held in the core's ledger AND the broker's position equals
+        exactly what the contract's other ideas hold there (each protected by its own stop);
+        otherwise the broker's whole position, as before, and the retry withholds. A read that
+        fails, or an idea not known, changes nothing."""
+        state = super()._named_state(r)
+        if "read_error" in state or self.idea_holdings is None:
+            return state
+        try:
+            found = self.idea_holdings(r["order_ref"])
+            sold = sum((Decimal(e.shares) for e in self._s.executions()
+                        if e.order_id == r["filled_id"] and e.side == "SELL"), Decimal(0))
+        except Exception:  # noqa: BLE001 - nothing concluded: as before
+            return state
+        if found is None:
+            return state
+        mine, others = found
+        if sold >= mine and Decimal(state["position"]) == others:
+            return {**state, "position": "0", "position_of_other_ideas": str(others)}
+        return state
+
     def take_evidence_reports(self) -> list[dict]:
         """The first session's evidence kept since the last call (``evidence_reports``)."""
         out, self.evidence_reports = self.evidence_reports, []
         return out
+
+    def put_back_evidence_reports(self, records: list[dict]) -> None:
+        """Records taken but not journaled (``runtime.portfolio.journal_evidence`` raised): kept
+        again, ahead of any kept since, for the next call (the review's round 7)."""
+        self.evidence_reports[:0] = records
 
     @contextlib.contextmanager
     def refreshed_reference_time(self):

@@ -241,6 +241,15 @@ def _portfolio_oca_wire_problems(o, caps: ExperimentCaps) -> list[str]:
     return []
 
 
+def _with_idea(facts: PortfolioFacts | None, ideas: dict | None,
+               p: ProposedOrder) -> PortfolioFacts | None:
+    """paper-portfolio-1: the facts read for this evaluation, with the idea of an ADDITION as the
+    runtime's sizer handed it to the binding (``PortfolioPaperBroker.record_size``; the review's
+    D1). Anything else: the facts as read."""
+    idea = (ideas or {}).get(p.order_ref) if p.action == "BUY" else None
+    return facts if facts is None or idea is None else replace(facts, idea=idea)
+
+
 def _wire_check(req: PlaceOrderRequest, policy: tuple) -> list[str]:
     """Defence in depth at the wire: the decoded PLACE_ORDER against the caps and SDK defaults.
     ``policy``: (account, conId, caps) and, once a paper-test-3 session has resolved its index,
@@ -1628,7 +1637,8 @@ class PaperOrderSession(IbkrSession):
             still_to_send=still, parent=parent, original=original, index=index,
             market_quote=market_quote, bracket=bracket, parent_limit=parent_limit,
             entry_fill_price=entry_fill_price,
-            portfolio=self._portfolio_facts if self._caps.portfolio is not None else None)
+            portfolio=(_with_idea(self._portfolio_facts, getattr(self, "portfolio_ideas", None),
+                                  p) if self._caps.portfolio is not None else None))
         decision = order_guard(p, ctx)
         if self._caps.index_condition is not None and p.order_type == "MKT":
             # paper-test-3 evidence: what this evaluation (the guard's, then the re-check just

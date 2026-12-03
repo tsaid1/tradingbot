@@ -187,6 +187,17 @@ class MarketQuote:
 
 
 @dataclass(frozen=True)
+class PortfolioIdea:
+    """paper-portfolio-1: the idea an ADDITION adds to, as the runtime's sizer found it in the
+    execution core's ledger (the review's D1: the guard's own idea-level bounds, so that they do
+    not rest on the sizer and the gateway alone): what it holds, its average price, its stop."""
+
+    held: Decimal
+    avg_price: Decimal | None
+    stop_price: Decimal | None
+
+
+@dataclass(frozen=True)
 class PortfolioFacts:
     """paper-portfolio-1: what the session read for this evaluation. ``balance``: the broker's own
     reported balance (``PortfolioRules.balance_tag`` in its currency) read for this order, None when
@@ -199,6 +210,7 @@ class PortfolioFacts:
     campaign_balance: Decimal | None
     confirmed_con_ids: frozenset[int]
     other_notional: Decimal | None = None
+    idea: PortfolioIdea | None = None  # an addition's idea (None: an opening, or not an addition)
 
 
 @dataclass(frozen=True)
@@ -553,6 +565,20 @@ def _portfolio_buy_refusal(order: ProposedOrder, ctx: GuardContext,
     if qty * price > rules.idea_notional_fraction * balance:
         return _refuse(RefusalReason.NOTIONAL_CAP, f"{qty} x {price} > "
                        f"{rules.idea_notional_fraction} of the balance")
+    idea = ctx.portfolio.idea
+    if idea is not None:  # an ADDITION: the idea's own bounds, as the sizer's (the review's D1)
+        avg = idea.avg_price if idea.avg_price is not None else price
+        if idea.held * max(avg, price) + qty * price > rules.idea_notional_fraction * balance:
+            return _refuse(RefusalReason.NOTIONAL_CAP, f"the idea's {idea.held} held at "
+                           f"{max(avg, price)} and {qty} x {price} > "
+                           f"{rules.idea_notional_fraction} of the balance")
+        stop = idea.stop_price
+        if stop is None or stop >= price:
+            return _refuse(RefusalReason.RISK_CAP, "the idea's stop is unknown or not below the "
+                           "addition's price: its risk is undefined")
+        if idea.held * max(avg - stop, 0) + qty * (price - stop) > rules.risk_fraction * balance:
+            return _refuse(RefusalReason.RISK_CAP, f"the idea's risk with this addition at its "
+                           f"stop {stop} > {rules.risk_fraction} of the balance")
     projected = pos + _working_buys(ctx, order) + qty
     if projected * price > rules.family_notional_fraction * balance:
         return _refuse(RefusalReason.FAMILY_NOTIONAL_CAP, f"{projected} held, working and this x "

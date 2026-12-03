@@ -53,9 +53,35 @@
 #    journals what it journals today and no passing record; paper-runtime-1 writes none of it.
 #    The close's own read (the core's check, through a hook of the shared paper coordinator):
 #    tests/test_pf_close_read_evidence.py.
+# 10a. Attribution (the review's round 6): a stop's read resolves its idea from the core's order
+#    rows, so a stop replaced under a new reference before the refresh (the floor, in the same
+#    cycle) still names its idea.
+# 10c. The read-only command (the review's round 6, section 5): `paper_portfolio_count.py
+#    --evidence` prints the evidence records and the package's item events by idea, from the
+#    runtime store and the core's journal, opening nothing for writing (run against a copy of the
+#    state directory made read-only: nothing changes, nothing is created).
+# 11. D6 (the review's round 1): the count's read-only opening and its "any later clean" rule. The
+#    runtime's stores keep SQLite's rollback journal (not WAL), so a read-only reader needs a
+#    shared lock only, and it waits while the service commits; a round trip counts only when the
+#    reconciliation in effect right after its end found agreement, or the broker's read caught up
+#    (the first clean one after the end, no fill of any idea in between); never a later clean one
+#    after another trade. (The broker's read lagging the stop's fill and catching up still counts:
+#    tests/test_pf_route_sdk.py::test_a_round_trip_counts_only_once_the_ledger_and_the_broker_agree.)
+# 12. D4 (the review's round 1): the runaway window also counts this session's frames on the
+#    monotonic clock, so a jump of the wall clock forward cannot let them out of the window; a jump
+#    back makes the journal's times future ones, which count.
+# 13. D1 (the review's round 1): the guard's own idea-level bounds on an ADDITION (the idea's
+#    notional, its held value at the higher of cost and price, and its risk with the addition at
+#    its stop), from the idea the sizer found, handed through the binding to the session; so they
+#    no longer rest on the sizer and the gateway alone. An opening is judged as before.
+# 14. D5 (the review's round 1): the narrow retry PER IDEA. B's target sells all of B with the
+#    broker's group not cancelling B's stop, and the binding's own cancel of it is refused: HALT,
+#    naming B's stop. A holds shares with its own stop. The retry judges B's position (the broker's
+#    less what A holds in the ledger): zero, so it cancels B's stop; the control, a share the
+#    ledger does not explain, keeps the retry withholding as before.
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -590,3 +616,356 @@ def test_paper_runtime_1_s_binding_keeps_no_evidence():
     assert not hasattr(IndexExitPaperBroker, "take_evidence_reports")
     service = type("S", (), {"broker": object()})()
     RP.journal_evidence(service, None)  # nothing to take: returns without a write
+
+
+def test_a_stop_read_whose_stop_was_replaced_before_the_refresh_names_its_idea(tmp_path,
+                                                                             monkeypatch):
+    # The close's reads before its cancels pass; after the stop's cancel the price is unusable, so
+    # the close is refused and the floor places the stop again under a new reference, in the same
+    # cycle, before the refresh journals the records of the old stop's reads.
+    from test_pf_refused_close import BadQuotes
+    with H.PortfolioRun(tmp_path / "run") as run:
+        ref, _ = held(run, "target", second=True)
+        idea = _idea(run, ref)
+        stop_id = next(fo.order_id for fo in run.tws.orders.values()
+                       if fo.order.orderRef.endswith(f"{ref}.STP"))
+        bad = BadQuotes(run, product=False)
+        cancel = run.session.cancel
+
+        def then_bad(order_id, *a, **k):
+            if order_id == stop_id:
+                bad.on = True
+            return cancel(order_id, *a, **k)
+
+        monkeypatch.setattr(run.session, "cancel", then_bad)
+        _invented_ages(run, [0.5])
+        d = close_cycle(run, "tests")
+        bad.off()
+        assert d["status"] != "EXECUTED"
+        pos = run.service.coordinator.store.position(idea)
+        assert pos.stop_ref != f"{ref}.STP"  # placed again under a new reference
+        recs = _evidence(run, "STOP_CANCEL_READ")
+        assert recs and all(r["order_ref"] == f"{ref}.STP" and r["idea_id"] == idea
+                            for r in recs)
+
+
+# ---------------------------------------------------------------- 10c. the read-only command
+def test_the_evidence_command_prints_by_idea_and_opens_nothing_for_writing(tmp_path):
+    import hashlib
+    import json
+    import os
+    import shutil
+    import stat
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    with H.PortfolioRun(tmp_path / "run") as run:
+        ref, _ = held(run, "target", second=True)
+        idea = _idea(run, ref)
+        _invented_ages(run, [0.5])
+        assert close_cycle(run, "tests")["status"] == "EXECUTED"
+        run.cycles(1)
+    copy = tmp_path / "copy"
+    shutil.copytree(tmp_path / "run" / "state", copy)
+    files = sorted(p for p in copy.rglob("*") if p.is_file())
+
+    def seal():
+        return {p.name: (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns)
+                for p in sorted(copy.rglob("*")) if p.is_file()}
+
+    before = seal()
+    for p in files:
+        p.chmod(stat.S_IRUSR)
+    copy.chmod(stat.S_IRUSR | stat.S_IXUSR)  # nothing can be written or created there
+    env = {**os.environ, "PYTHONPATH": str(root / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
+    try:
+        outs = [subprocess.run([sys.executable, str(root / "scripts" / "paper_portfolio_count.py"),
+                                "--state-dir", str(copy), "--evidence", *extra],
+                               env=env, capture_output=True, text=True, check=False, timeout=120)
+                for extra in ([], ["--json"])]
+    finally:
+        copy.chmod(stat.S_IRWXU)
+        for p in files:
+            p.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    assert all(o.returncode == 0 for o in outs), [o.stderr for o in outs]
+    assert seal() == before  # nothing changed, nothing created
+    text, report = outs[0].stdout, json.loads(outs[1].stdout)
+    assert f"idea {idea}" in text and "the session" in text
+    for name in ("PAPER_PORTFOLIO_EVIDENCE_CLOSE_READ", "PAPER_PORTFOLIO_EVIDENCE_STOP_CANCEL_READ",
+                 "PAPER_PORTFOLIO_EVIDENCE_OPENING_SLACK", "PAPER_SESSION_INPUTS",
+                 "EXIT_PRICED_AFTER_NETTING", "PROTECTIVE_CANCELLED"):
+        assert name in text, name
+    mine = [r["event"] for r in report[idea]]
+    assert mine.count("PAPER_PORTFOLIO_EVIDENCE_CLOSE_READ") == 2
+    assert all(r["at"] <= s["at"] for r, s in zip(report[idea], report[idea][1:], strict=False))
+
+
+# ---------------------------------------------------------------- 11. D6, the count's reading
+def _round_trip(tmp_path):
+    root = tmp_path / "run"
+    with H.PortfolioRun(root) as run:
+        assert step(run, H.OPEN_A)["status"] == "EXECUTED"
+        run.cycles(3)
+        assert step(run, H.CLOSE, cycles=3)["status"] == "EXECUTED"
+    return root / "state"
+
+
+def test_the_stores_keep_the_rollback_journal_and_the_count_reads_them_read_only(tmp_path):
+    import sqlite3
+    state = _round_trip(tmp_path)
+    for name in ("runtime.sqlite3", "execution.sqlite3"):
+        conn = sqlite3.connect(f"file:{state / name}?mode=ro", uri=True)
+        try:
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete", name
+        finally:
+            conn.close()
+    assert RP.count_round_trips(state)["completed"] == 1
+
+
+def test_the_count_waits_while_the_service_commits(tmp_path):
+    import sqlite3
+    import threading
+    import time
+    state = _round_trip(tmp_path)
+    lock = sqlite3.connect(state / "runtime.sqlite3", isolation_level=None,
+                           check_same_thread=False)
+    lock.execute("BEGIN EXCLUSIVE")  # the service in the middle of a commit
+    release = threading.Timer(0.5, lambda: lock.execute("COMMIT"))
+    release.start()
+    started = time.monotonic()
+    try:
+        assert RP.count_round_trips(state)["completed"] == 1
+    finally:
+        release.join()
+        lock.close()
+    assert time.monotonic() - started >= 0.4  # it waited for the commit, it did not fail
+
+
+def test_a_later_clean_reconciliation_counts_only_when_no_trade_came_between(tmp_path):
+    import json
+    import shutil
+    import sqlite3
+    from datetime import timedelta
+    state = _round_trip(tmp_path)
+    assert RP.count_round_trips(state)["completed"] == 1  # the control
+    ex = sqlite3.connect(state / "execution.sqlite3")
+    end = max(datetime.fromisoformat(r[0]) for r in ex.execute(
+        "SELECT executed_at FROM exec_fills WHERE role != 'ENTRY'"))
+    ex.close()
+    rt = sqlite3.connect(state / "runtime.sqlite3")
+    with rt:
+        rows = rt.execute("SELECT seq, at, detail FROM service_events WHERE event=? ORDER BY seq",
+                          (RP.RECONCILED,)).fetchall()
+        first = next(r for r in rows if datetime.fromisoformat(r[1]) >= end)
+        detail = {**json.loads(first[2]), "clean": False}  # the first after the end disagreed
+        rt.execute("UPDATE service_events SET detail=? WHERE seq=?",
+                   (json.dumps(detail), first[0]))
+        later = datetime.fromisoformat(rows[-1][1]) + timedelta(hours=1)
+        rt.execute("INSERT INTO service_events (at, event, detail) VALUES (?, ?, ?)",
+                   (later.isoformat(), RP.RECONCILED, json.dumps({**detail, "clean": True})))
+    rt.close()
+    # nothing traded in between: the broker's read caught up, the round trip counts
+    assert RP.count_round_trips(state)["completed"] == 1
+    traded = tmp_path / "traded"
+    shutil.copytree(state, traded)
+    ex = sqlite3.connect(traded / "execution.sqlite3")
+    with ex:  # another idea's fill between the disagreement and the clean reconciliation
+        ex.execute("INSERT INTO exec_fills (exec_id, order_ref, idea_id, role, side, quantity, "
+                   "price, executed_at) VALUES ('invented.1', 'TB-invented.ENT', 'invented', "
+                   "'ENTRY', 'BUY', 12, '100', ?)", ((later - timedelta(minutes=30)).isoformat(),))
+    ex.close()
+    assert RP.count_round_trips(traded)["completed"] == 0
+    still = [i for i in RP.count_round_trips(traded)["ideas"] if i["completed"] is False]
+    assert still, RP.count_round_trips(traded)
+
+
+# ---------------------------------------------------------------- 12. D4, the runaway's clocks
+def test_the_runaway_window_counts_this_session_s_frames_on_the_monotonic_clock():
+    from tradingbot.ibkr_orders import portfolio as PF
+    from tradingbot.ibkr_orders.caps import PAPER_PORTFOLIO_1
+    rules, now = PAPER_PORTFOLIO_1.portfolio, datetime(2026, 12, 16, 15, 0, tzinfo=UTC)
+    old = [(now.replace(minute=0) - timedelta(minutes=2)).isoformat()] * 20  # the wall jumped on
+    assert PF.runaway_problem(rules, old, now) is None  # by the wall clock alone: out of window
+    refused = PF.runaway_problem(rules, old, now, sent_monotonic=[100.0] * 20,
+                                 monotonic_at=130.0)  # 30 s ago by the monotonic clock
+    assert refused and refused.startswith(PF.RUNAWAY) and "21 submissions in 60 seconds" in refused
+    future = [(now + timedelta(minutes=5)).isoformat()] * 20  # the wall clock went back
+    assert PF.runaway_problem(rules, future, now) is not None
+
+
+def test_a_wall_clock_jump_forward_does_not_let_the_session_pass_the_runaway_stop(tmp_path,
+                                                                                monkeypatch):
+    import time
+    with H.PortfolioRun(tmp_path / "run") as run:
+        run.cycles(1)
+        s = run.session
+        real = s.journal_entries
+        two_minutes_ago = (PB.datetime.now(UTC) - timedelta(minutes=2)).isoformat()
+        monkeypatch.setattr(s, "journal_entries", lambda: (
+            *real(), *({"at": two_minutes_ago} for _ in range(20))))  # out of window by the wall
+        s.order_events.extend({"event": "SENT_PLACE", "mono": time.monotonic(), "order_id": -1}
+                              for _ in range(20))  # but sent in this session within the minute
+        sent = len(run.tws.placed())
+        d = step(run, H.OPEN_A)  # an opening: the 21st submission
+        assert d["status"] != "EXECUTED", d
+        assert len(run.tws.placed()) == sent and run.broker.halted() is not None
+
+
+# ---------------------------------------------------------------- 13. D1, the guard's idea bounds
+def _add(idea, qty, limit="100"):
+    from dataclasses import replace
+
+    from test_pf_rules import GOOD, buy, ctx
+
+    from tradingbot.ibkr_orders.guard import order_guard
+    return order_guard(buy(qty=qty, limit=limit), ctx(portfolio=replace(GOOD, idea=idea)))
+
+
+def test_the_guard_bounds_an_addition_s_idea_notional():
+    from tradingbot.ibkr_orders.guard import ALLOW, PortfolioIdea, RefusalReason
+    # a tenth of one million: 600 held at 100 and 400 more at 100 pass; 401 do not (the stop
+    # close below, so that the risk stays far inside its own bound)
+    idea = PortfolioIdea(held=Decimal(600), avg_price=Decimal(100), stop_price=Decimal("99.9"))
+    assert _add(idea, 400) is ALLOW
+    refused = _add(idea, 401)
+    assert refused.reason == RefusalReason.NOTIONAL_CAP and "the idea's 600 held" in refused.detail
+    # the held value at the higher of its cost and the price: 200 held at 110 and 780 more at 100
+    # pass; 781 do not
+    dearer = PortfolioIdea(held=Decimal(200), avg_price=Decimal(110), stop_price=Decimal("99.9"))
+    assert _add(dearer, 780) is ALLOW and _add(dearer, 781).reason == RefusalReason.NOTIONAL_CAP
+
+
+def test_the_guard_bounds_an_addition_s_idea_risk():
+    from tradingbot.ibkr_orders.guard import ALLOW, PortfolioIdea, RefusalReason
+    # a quarter of one percent of one million, 2500: 300 held at 100 above a stop at 96 (1200)
+    # and 325 more at 100 (1300) pass; 326 do not
+    idea = PortfolioIdea(held=Decimal(300), avg_price=Decimal(100), stop_price=Decimal(96))
+    assert _add(idea, 325) is ALLOW
+    refused = _add(idea, 326)
+    assert refused.reason == RefusalReason.RISK_CAP and "the idea's risk" in refused.detail
+    for stop_price in (None, Decimal(100), Decimal(101)):  # no stop, or not below: undefined
+        bad = PortfolioIdea(held=Decimal(300), avg_price=Decimal(100), stop_price=stop_price)
+        assert _add(bad, 1).reason == RefusalReason.RISK_CAP
+
+
+def test_the_sizer_s_idea_reaches_the_guard_for_an_addition(tmp_path, monkeypatch):
+    # The idea the sizer found is handed to the guard: made ten times larger on its way, the
+    # addition is refused by the guard's own bound, and nothing is sent; the control executes.
+    for inflated in (False, True):
+        with H.PortfolioRun(tmp_path / f"run-{inflated}") as run:
+            assert step(run, H.OPEN_A)["status"] == "EXECUTED"
+            run.cycles(3)
+            assert step(run, H.RAISE_A)["status"] == "EXECUTED"  # less risk: room to add
+            run.cycles(3)
+            real = run.broker.record_size
+
+            def record(ref, units, report, idea=None, _real=real, _inflate=inflated):
+                if idea is not None and _inflate:
+                    idea = (idea[0] * 10, idea[1], idea[2])
+                return _real(ref, units, report, idea=idea)
+
+            monkeypatch.setattr(run.broker, "record_size", record)
+            sent = len(run.tws.placed())
+            d = step(run, H.ADD_A, cycles=2)
+            monkeypatch.undo()
+            ideas = list(run.broker.sized_ideas.values())
+            assert len(ideas) == 1 and ideas[0].held > 0
+            if inflated:
+                assert d["status"] != "EXECUTED" and len(run.tws.placed()) == sent
+                assert any("the idea's" in str(e.detail)
+                           for e in run.service.coordinator.store.journal())
+            else:
+                assert d["status"] == "EXECUTED", d
+
+
+# ---------------------------------------------------------------- 14. D5, the narrow retry per idea
+def _halted_on_b_s_stop(run, monkeypatch, refusals: int, unexplained: int = 0):
+    from _ibkr_fake_tws import error_frame
+
+    from tradingbot.ibkr_orders import runtime_binding as RB
+    monkeypatch.setattr(RB, "HALT_RETRY_SECONDS", 0.5)
+    ref, other = held(run, "target", second=True)
+    run.tws.positions = [(a, s, c, str(Decimal(q) + unexplained))
+                         for a, s, c, q in run.tws.positions]  # a share no idea explains
+    orders = {fo.order.orderType: fo.order_id for fo in run.tws.orders.values()
+              if fo.working and f"{ref}." in fo.order.orderRef}
+    stop_b, target_b = orders["STP"], orders["LMT"]
+    real, refused = run.tws.on["CANCEL_ORDER"], []
+
+    def cancel(s, conn, req):
+        if req.orderId == stop_b and len(refused) < refusals:
+            refused.append(req.orderId)
+            conn.push(error_frame(req.orderId, 10148, f"OrderId {req.orderId} that needs to be "
+                                                      "cancelled cannot be cancelled"))
+            return None
+        return real(s, conn, req)
+
+    run.tws.on["CANCEL_ORDER"] = cancel
+    with monkeypatch.context() as m:  # the broker's group does not cancel B's stop
+        m.setattr(run.tws, "children", lambda *a, **k: [])
+        run.tws.fill(target_b, run.tws.orders[target_b].order.totalQuantity)
+    run.cycle()
+    assert run.broker.halted() is not None
+    return ref, other, stop_b
+
+
+def _retries(run) -> list[dict]:
+    return [e["detail"] for e in run.service.store.events()
+            if e["event"] in ("PAPER_HALT_RETRY", "PAPER_HALT_RETRY_ENDED")]
+
+
+def test_the_narrow_retry_cancels_the_sold_idea_s_sibling_while_another_idea_holds(
+        tmp_path, monkeypatch):
+    import time
+    with H.PortfolioRun(tmp_path / "run") as run:
+        _, other, stop_b = _halted_on_b_s_stop(run, monkeypatch, refusals=2)
+        a_stop = [p for p in protective(run, other) if p[0] == "STP"]
+        run.service._paper_wait(5.0, time.sleep)
+        run.cycle()
+        outcomes = [r.get("outcome") for r in _retries(run)]
+        assert outcomes and outcomes[-1] == "CANCELLED", _retries(run)
+        assert run.tws.orders[stop_b].status == "Cancelled"
+        assert [p for p in protective(run, other) if p[0] == "STP"] == a_stop  # A untouched
+        judged = _retries(run)[-1]["read_before"]
+        assert judged["position"] == "0" and Decimal(judged["position_of_other_ideas"]) > 0
+
+
+def test_a_share_the_ledger_does_not_explain_keeps_the_retry_withholding(tmp_path, monkeypatch):
+    import time
+    with H.PortfolioRun(tmp_path / "run") as run:
+        _, _, stop_b = _halted_on_b_s_stop(run, monkeypatch, refusals=2, unexplained=12)
+        run.service._paper_wait(3.0, time.sleep)
+        run.cycle()
+        assert all(r.get("outcome") is None for r in _retries(run))
+        assert run.tws.orders[stop_b].working  # withheld: the broker holds what no idea explains
+
+
+def test_the_retry_s_idea_position_is_zero_only_when_its_exit_sold_all_and_the_rest_agrees(
+        tmp_path, monkeypatch):
+    # The decision itself, on the binding, with the reads made to answer as each case needs.
+    from types import SimpleNamespace
+
+    from tradingbot.ibkr_orders import runtime_binding as RB
+    with H.PortfolioRun(tmp_path / "run") as run:
+        run.cycles(1)
+        b = run.broker
+        named = {"order_ref": "TB-b.STP", "order_id": 31, "filled_id": 32}
+        cases = [  # (the idea holds, the others hold, the broker's position, its exit sold, zero?)
+            (1128, 948, 948, 1128, True),  # sold everything; the rest agrees
+            (1128, 948, 948, 500, False),  # its exit sold part only: something else sold the rest
+            (1128, 948, 960, 1128, False),  # the broker holds a share no idea explains
+            (0, 948, 948, 0, True),  # the ledger already flat: its stop protects nothing
+        ]
+        for mine, others, position, sold, zero in cases:
+            monkeypatch.setattr(RB.IndexExitPaperBroker, "_named_state",
+                                lambda self, r, p=position: {"position": str(p)})
+            monkeypatch.setattr(b, "idea_holdings",
+                                lambda ref, m=mine, o=others: (Decimal(m), Decimal(o)))
+            monkeypatch.setattr(b._s, "executions", lambda s=sold: [SimpleNamespace(
+                order_id=32, side="SELL", shares=Decimal(s))])
+            state = b._named_state(named)
+            assert (state["position"] == "0") is zero, (mine, others, position, sold, state)
+        monkeypatch.setattr(RB.IndexExitPaperBroker, "_named_state",
+                            lambda self, r: {"read_error": "invented"})
+        assert b._named_state(named) == {"read_error": "invented"}

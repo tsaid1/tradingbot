@@ -392,8 +392,8 @@ def close_read_evidence(coordinator, out, now) -> None:
     """THE FIRST SESSION'S EVIDENCE of the close's own quote read (the review's C10; the lead's
     item 10), from ``service._PaperCoordinator._usable_quote`` after the core's check returned.
     Every binding but paper-portfolio-1's returns here at once, before anything. A quote that
-    PASSED inside a non-opening's execution is kept in the binding's memory (journaled by the
-    cycle's refresh): its age, the limit and the room. The age is MEASURED IMMEDIATELY AFTER THE
+    PASSED inside a non-opening's execution is kept in the binding's memory (journaled at the
+    paper cycle's end): its age, the limit and the room. The age is MEASURED IMMEDIATELY AFTER THE
     CHECK: at the check's own ``now`` when the core was given one, else at the coordinator's clock
     read once more here, at most microseconds after the check's own read, so it is never smaller
     than the age the check judged."""
@@ -406,18 +406,39 @@ def close_read_evidence(coordinator, out, now) -> None:
     at = now if now is not None else coordinator.clock()
     age = (at - q.received_at).total_seconds()
     limit = float(coordinator.policy.max_quote_age_seconds)
+    # the action the core is executing names its idea under ``idea_reference`` (the real action,
+    # ``event_models.TradeAction``, has no ``idea_id``: the review's round 7); kept as it is (no
+    # I/O here) and resolved in the core's ledger when journaled
+    action = getattr(coordinator, "paper_action", None)
     broker.evidence_reports.append({
-        "kind": "CLOSE_READ", "symbol": q.contract.symbol, "con_id": q.contract.con_id,
+        "kind": "CLOSE_READ", "action_idea_reference": getattr(action, "idea_reference", None),
+        "symbol": q.contract.symbol, "con_id": q.contract.con_id,
         "age_seconds_measured_after_the_check": age, "limit_seconds": limit,
         "room_seconds": limit - age, "received_at": q.received_at.isoformat(),
         "measured_at": at.isoformat(), "order_refs": None})
 
 
+def journal_evidence(service, now) -> None:
+    """At every paper cycle's end, and at its start before the HALT check (``service.
+    RuntimeService._journal_paper_reports``, guarded there): paper-portfolio-1's first-session
+    evidence kept in memory is journaled now (``runtime.portfolio.journal_evidence``, the only
+    place it is journaled: never in the refresh, the review's round 7; each record is taken once,
+    and put back if it could not be journaled). Every other binding returns at once. Still lost:
+    what a crash, or a kill of the service, takes between a decision and the end of its cycle (the
+    review's round 6)."""
+    if getattr(service.broker, "portfolio_rules", None) is None:
+        return
+    from tradingbot.runtime.portfolio import journal_evidence as journal
+    journal(service, now)
+
+
 def evidence_problem(coordinator, exc: BaseException) -> None:
     """An exception of ``close_read_evidence``, which ``service._PaperCoordinator._usable_quote``
-    swallowed so that the core never sees it (the review's round 6): counted on paper-portfolio-1's
-    binding by its type (journaled by the cycle's refresh, no alert); nothing for any other
-    binding."""
+    swallowed so that the core never sees it (the review's round 6), or of ``journal_evidence``,
+    which ``service.RuntimeService._journal_paper_reports`` swallowed so that the cycle never sees
+    it (the review's round 7): counted on paper-portfolio-1's
+    binding by its type (journaled at the next call of ``runtime.portfolio.journal_evidence``, no
+    alert); nothing for any other binding."""
     broker = coordinator.broker
     if getattr(broker, "portfolio_rules", None) is None:
         return
@@ -545,8 +566,8 @@ __all__ = ["BUILD_RECORD_SCRIPT", "CONTRACT_CHANGED_KEY", "EXECUTION_OVERRIDES",
            "PORTFOLIO_MAPPING_FILE", "PORTFOLIO_MAPPING_SHA256", "RUNTIME_EXPERIMENTS",
            "WORKING_WHILE_FLAT", "PaperStartRefused", "anchor_limits", "build_broker",
            "build_problem", "build_record_path", "close_read_evidence", "evidence_problem",
-           "execution_overrides", "hand_limits", "line_problem", "load_mapping", "lockout_alert",
-           "lockout_reason", "lockout_record_text", "operator_cli_problem",
-           "operator_queue_refused", "operator_requests_applied", "order_capable_problem",
-           "record_reconciliation", "replay_file_sha256", "service_problem", "session_inputs",
-           "size_openings", "working_while_flat"]
+           "execution_overrides", "hand_limits", "journal_evidence", "line_problem",
+           "load_mapping", "lockout_alert", "lockout_reason", "lockout_record_text",
+           "operator_cli_problem", "operator_queue_refused", "operator_requests_applied",
+           "order_capable_problem", "record_reconciliation", "replay_file_sha256",
+           "service_problem", "session_inputs", "size_openings", "working_while_flat"]
