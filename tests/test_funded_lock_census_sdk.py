@@ -14,7 +14,15 @@
 #   * the read-only constructor takes the paper mode only (a paper control); a hand-built config
 #     with mode paper and a live-style id passing it is a STRICT expected failure;
 #   * paper mode with a live-style expected account locks itself out (a paper control);
-#   * the allow-lists, pinned here by value.
+#   * the allow-lists, pinned here by value;
+#   * the executions reader (scripts/ibkr_paper_executions.py): its own two allow-lists by value,
+#     and its constructor refusing the hand-built live-style config that the read-only
+#     constructor's expected failure records (a passing row beside it);
+#   * the paper portfolio session (#111, paper-portfolio-1), as its service assembles it: the caps
+#     the wire reads, pinned by value; the wire check refusing a frame for a live-style account
+#     (and a permitted one never reaching the fake); the binding's paper identity (a live-style
+#     session account locks the service out); a reconnect to a live login locked out; the
+#     service's portfolio branch refusing a binding that does not declare PAPER.
 from __future__ import annotations
 
 import socket
@@ -255,6 +263,25 @@ ORDER_MODE_METHODS = (READ_ONLY_METHODS - {
     "validateAttachedOrdersParameters", "validateOrderParameters"}
 
 
+# The executions reader's own allow-lists (ibkr/executions_read.py), pinned here by value: the
+# connect path's two ids and the executions request, and 22 methods (the twenty lifecycle names,
+# the read-only check's config read and the protobuf executions request).
+EXECUTIONS_READER_OUT_IDS = {7, 71, 108}
+EXECUTIONS_READER_METHODS = {
+    "checkConnected", "connect", "disconnect", "isConnected", "keyboardInterrupt",
+    "keyboardInterruptHard", "logRequest", "msgLoopRec", "msgLoopTmo", "reqConfigProtoBuf",
+    "reqExecutionsProtoBuf", "reset", "run", "sendMsg", "sendMsgProtoBuf", "serverVersion",
+    "setConnState", "startApi", "startApiProtoBuf", "twsConnectionTime", "useProtoBuf",
+    "validateInvalidSymbols"}
+
+
+def test_the_executions_readers_allow_lists_are_exactly_these():
+    from tradingbot.ibkr import executions_read as XR
+    assert {int(m) for m in XR.EXECUTIONS_READ_OUT_MESSAGES} == EXECUTIONS_READER_OUT_IDS
+    assert set(XR.EXECUTIONS_READ_CLIENT_METHODS) == EXECUTIONS_READER_METHODS
+    assert len(EXECUTIONS_READER_METHODS) == 22
+
+
 def test_the_allow_lists_are_exactly_these():
     from tradingbot.ibkr.session import ALLOWED_CLIENT_METHODS, ALLOWED_OUT_MESSAGES
     assert {int(m) for m in ALLOWED_OUT_MESSAGES} == READ_ONLY_OUT_IDS
@@ -293,6 +320,22 @@ def test_the_read_only_constructor_refuses_a_hand_built_live_style_id(tws):  # n
         IbkrSession(cfg)
 
 
+def test_the_executions_reader_constructor_refuses_a_hand_built_live_style_id(tws):  # noqa: F811
+    # ibkr/executions_read.py ExecutionsReadSession.__init__: the PASSING counterpart, for the
+    # executions reader, of the expected failure just above. The same hand-built config is refused
+    # before anything else: the constructor validates the config again over its own fields. The
+    # control: the same fields with the paper account are accepted (and nothing is connected).
+    from tradingbot.ibkr.executions_read import ExecutionsReadSession
+
+    fields = {"host": "127.0.0.1", "port": 7497, "client_id": 17,
+              "tws_profile_ini": "/nonexistent/jts.ini", "tws_os_user": "nobody",
+              "read_only_check": "config-read", "mode": "paper"}
+    assert ExecutionsReadSession(PaperConnectionConfig(account=PAPER, **fields)).state is \
+        SessionState.DISCONNECTED
+    with pytest.raises(E.SessionStateError, match="NonPaperAccount"):
+        ExecutionsReadSession(PaperConnectionConfig(account=LIVE_ID, **fields))
+
+
 @pytest.mark.parametrize("expected", ["control", "live_style"])
 def test_paper_mode_with_a_live_style_expected_account_refuses_and_locks_out(tmp_path,
                                                                              monkeypatch,
@@ -324,3 +367,156 @@ def test_paper_mode_with_a_live_style_expected_account_refuses_and_locks_out(tmp
             assert state["state"] == LOCKED_OUT and state["reason"] == "ACCOUNT_MISMATCH"
             assert run.frames() == []
             assert not [d for d in run.decisions() if d["status"] == "EXECUTED"]
+
+
+# ---- the paper portfolio session's routes (#111, paper-portfolio-1), the part that needs the
+# broker SDK: the wire account check under that experiment's caps, the binding's paper identity,
+# its reconnect refusal, and the service's portfolio branch. Each drives the portfolio's session as
+# its service assembles it (tests/pf_harness.py: runtime.app.build_service -> runtime.paper.
+# build_broker -> PortfolioPaperBroker over PaperOrderSession, on the fake TWS).
+PORTFOLIO_POLICY = (PAPER, TLT_CON_ID, C.PAPER_PORTFOLIO_1)
+
+
+def _portfolio_entry(account: str | None):
+    # A portfolio opening as the session builds it: a LMT DAY BUY of whole shares, transmitted,
+    # regular hours only, its reference under the experiment's prefix (invented values).
+    c = Contract()
+    c.conId, c.symbol, c.secType, c.currency = TLT_CON_ID, "TLT", "STK", "USD"
+    c.exchange, c.primaryExchange = "SMART", "NASDAQ"
+    o = Order()
+    o.action, o.totalQuantity, o.orderType, o.tif = "BUY", Decimal(12), "LMT", "DAY"
+    o.orderRef, o.parentId, o.lmtPrice = "paper-portfolio-1:TB-CENSUS", 0, 88.12
+    if account is not None:
+        o.account = account
+    req = createPlaceOrderRequestProto(101, c, o)
+    req.order.transmit, req.order.outsideRth = True, False
+    return req
+
+
+def test_the_portfolio_caps_the_wire_reads_are_these():
+    # ibkr_orders/caps.py PAPER_PORTFOLIO_1, pinned by value where the wire check reads it.
+    caps = C.PAPER_PORTFOLIO_1
+    assert (caps.name, caps.symbol, caps.sec_type, caps.currency, caps.ref_prefix) == (
+        "paper-portfolio-1", "TLT", "STK", "USD", "paper-portfolio-1:")
+    assert caps.order_types == {"LMT", "STP"} and caps.tifs == {"DAY", "GTC"}
+    assert caps.outside_rth_allowed is False and caps.long_only is True
+    assert caps.oca_type == 1 and caps.index_condition is None
+    assert caps.portfolio.entry_tif == "DAY" and caps.portfolio.routes == ("TLT",)
+
+
+def test_the_wire_check_refuses_a_portfolio_frame_for_a_live_account():
+    # ibkr_orders/session.py _wire_check under paper-portfolio-1's caps: the control passes; a
+    # live-style account, or none at all, is the problem "account" and nothing else.
+    assert S._wire_check(_portfolio_entry(PAPER), PORTFOLIO_POLICY) == []
+    assert S._wire_check(_portfolio_entry(LIVE_ID), PORTFOLIO_POLICY) == ["account"]
+    assert S._wire_check(_portfolio_entry(None), PORTFOLIO_POLICY) == ["account"]
+
+
+def test_a_permitted_portfolio_frame_for_a_live_account_never_reaches_the_wire(tmp_path):
+    # On the portfolio's session as its service assembled it: the wire policy is the paper
+    # account, the contract and the portfolio's caps; a frame permitted after a builder bug wrote
+    # a live-style account into it is refused at the wire, naming the account, and the fake TWS
+    # receives no PLACE_ORDER.
+    import pf_harness as H
+    from ibapi import comm
+    from ibapi.common import PROTOBUF_MSG_ID
+    from ibapi.message import OUT
+
+    with H.PortfolioRun(tmp_path / "run") as run:
+        conn = run.session._client.conn
+        assert S._POLICY[conn._token][:3] == PORTFOLIO_POLICY
+        placed_before = len(run.tws.placed())
+        body = _portfolio_entry(LIVE_ID).SerializeToString()
+        S._issue_permit(conn, OUT.PLACE_ORDER, body)
+        with pytest.raises(OrderModeViolation) as ei:
+            conn.sendMsg(comm.make_msg_proto(OUT.PLACE_ORDER + PROTOBUF_MSG_ID, body))
+        assert ei.value.args == ("PLACE_ORDER refused at the wire: ['account']",)
+        assert len(run.tws.placed()) == placed_before
+
+
+def _lockouts(run) -> list[dict]:
+    return [e["detail"] for e in run.service.store.events()
+            if e["event"] == "BROKER_IDENTITY_LOCKOUT"]
+
+
+def test_the_portfolio_binding_s_identity_is_its_paper_session(tmp_path):
+    # ibkr_orders/portfolio_binding.py PortfolioPaperBroker: it declares PAPER and reports its
+    # session's own account; the service compares that with the configured account every cycle.
+    # The control: the entry is sent. A session reporting a live-style account: the service locks
+    # itself out with ACCOUNT_MISMATCH and no frame reaches the fake.
+    import pf_harness as H
+
+    from tradingbot.execution.broker import BrokerEnvironment, broker_environment
+
+    with H.PortfolioRun(tmp_path / "control") as run:
+        assert broker_environment(run.broker) is BrokerEnvironment.PAPER
+        assert run.broker.session_identity() == {"account": PAPER, "environment": "PAPER"}
+        run.post(H.OPEN_A)
+        run.cycles(2)
+        assert session_state(run.service.store)["state"] != LOCKED_OUT
+        assert run.tws.placed() and _lockouts(run) == []
+    with H.PortfolioRun(tmp_path / "live") as run:
+        real = run.broker.session_identity
+        run.broker.session_identity = lambda: {**real(), "account": LIVE_ID}
+        run.post(H.OPEN_A)
+        run.cycles(2)
+        state = session_state(run.service.store)
+        assert state["state"] == LOCKED_OUT and state["reason"] == "ACCOUNT_MISMATCH"
+        assert [lock["reason"] for lock in _lockouts(run)] == ["ACCOUNT_MISMATCH"]
+        assert run.tws.placed() == []
+
+
+def test_a_portfolio_reconnect_to_a_live_login_locks_the_service_out(tmp_path):
+    # PortfolioPaperBroker.reconnect: a lost session is replaced by a new one of the same order
+    # config through every check again. The control reconnects. When the login behind the port
+    # now reports a live-style account, the new session's identity gate refuses it, the binding
+    # raises BrokerIdentityError, the service locks itself out (IDENTITY_CHECK_FAILED) and makes no
+    # further broker call and no retry.
+    import pf_harness as H
+
+    with H.PortfolioRun(tmp_path / "control") as run:
+        run.cycles(1)
+        run.drop()
+        run.cycles(2)
+        assert run.broker.reconnects == 1 and _lockouts(run) == []
+        assert session_state(run.service.store)["state"] != LOCKED_OUT
+    with H.PortfolioRun(tmp_path / "live") as run:
+        run.cycles(1)
+        run.tws.managed_accounts = LIVE_ID
+        run.drop()
+        run.cycles(2)
+        (lock,) = _lockouts(run)
+        assert lock["reason"] == "IDENTITY_CHECK_FAILED" and LIVE_ID not in str(lock)
+        assert run.broker.reconnects == 0
+        calls = len(run.tws.requests)
+        run.cycles(3)
+        assert len(run.tws.requests) == calls and len(_lockouts(run)) == 1
+
+
+def test_paper_mode_runs_the_portfolio_binding_only_while_it_declares_paper(tmp_path):
+    # runtime/paper.py service_problem, the portfolio branch: paper mode runs the portfolio's
+    # binding only while it is the portfolio experiment's and declares PAPER. The control passes;
+    # a binding declaring LIVE, nothing, or an unknown environment is refused by the binding rule.
+    # service_problem returns a sentence, no code: the row asserts A REFUSAL that is none of the
+    # service's other three (all held off by the control's inputs), not the sentence's wording,
+    # so a fix of that wording (it names paper-runtime-1 to an operator) needs no census edit.
+    import pf_harness as H
+
+    from tradingbot.execution.broker import BrokerEnvironment
+    from tradingbot.runtime import paper as P
+
+    with H.PortfolioRun(tmp_path / "run") as run:
+        broker, source = run.broker, run.service.source
+
+        def problem():
+            return P.service_problem(broker=broker, source=source, allow_what_if_mapping=False,
+                                     allow_candidate_lexicon=False)
+
+        assert problem() is None
+        others = ("what-if", "candidate", "replay file")  # the service's other refusals
+        for declared in (BrokerEnvironment.LIVE, None, "FUNDED"):
+            broker.environment = lambda d=declared: d
+            refused = problem()
+            assert refused is not None and not any(w in refused for w in others), declared
+        del broker.environment
+        assert problem() is None

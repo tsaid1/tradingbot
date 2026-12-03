@@ -30,10 +30,11 @@ set as the campaign will run and not changed for the read alone. The one excepti
 API, which is ON for the read (see THE CONFIG). Record the settings at the read: Read-Only API, the
 Master API client ID, and the TWS version.
 
-WHAT IT SHOWS: the request path only, the day's executions as TWS answers an executions request
-under that client id. It does not show live pushes (executions TWS sends to a connected client).
-If a sale by hand relies on live pushes during a session, this proof is necessary but not
-sufficient; the portfolio review decides which path matters.
+WHAT IT SHOWS: the request path, the day's executions as TWS answers an executions request under
+that client id. It does not show live pushes (executions TWS sends to a connected client). The
+request path is what the proof needs: the settlement of a sale by hand relies on a restart of the
+service in the same session, which asks for the day's executions again (TWS reports the current
+day's executions only).
 
 ROWS IT DID NOT ASK FOR. A master client receives every client's order and execution traffic live.
 The tool ignores all of it, an execution naming another account included (the order session, by

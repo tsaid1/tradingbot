@@ -865,6 +865,6 @@ PYTHONPATH="$PWD/src" ~/.venvs/tradingbot/bin/python scripts/ibkr_paper_executio
   with a hint to stop the service instead of the 326 words. It exits 1 either way.
 - The reader shows the **request** path only: the day's executions as they are answered to an
   executions request. It does not show live pushes (`execDetails` arriving while connected).
-  - If a sale by hand relies on live pushes during a session, this proof is **necessary but not
-    sufficient**.
-  - The portfolio review confirms which path matters.
+  - **The request path is what the proof needs.** The settlement of a sale by hand relies on a
+    restart of the service in the same session, which asks for the day's executions again (TWS
+    reports the current day's executions only). This is the portfolio review's decision.

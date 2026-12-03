@@ -181,6 +181,11 @@ def test_only_connection_keys_are_used_no_order_value_is_read(tmp_path, offline,
 # connection from those keys alone. A NEW KEY IN THE ORDER CONFIG (an override of any connection
 # value, say) REQUIRES RE-CHECKING THE READER (scripts/ibkr_paper_executions.py, order_connection)
 # BEFORE THIS SET IS CHANGED.
+# Re-checked on main 44391b3 (#111 and its follow-ups, paper-portfolio-1): the loader's key set is
+# UNCHANGED. A portfolio order config carries these same eleven keys, with orders =
+# "paper-portfolio-1" (file "e" below); nothing was added, so nothing new reaches the reader, whose
+# connection still comes from the eight connection keys alone. The only new value is the
+# experiment's name, which the reader never reads.
 CONNECTION_KEYS = frozenset({"mode", "host", "port", "client_id", "account", "tws_profile_ini",
                              "tws_os_user", "read_only_check"})
 ORDER_CONFIG_KEYS = frozenset({"mode", "host", "port", "client_id", "account", "tws_profile_ini",
@@ -223,7 +228,13 @@ ORDER_FILES = {
     "d": {"host": "127.0.0.1", "port": 4002, "client_id": 9001, "account": "D0000",
           "tws_profile_ini": "/Users/paperuser/Jts/jts.ini", "tws_os_user": "paperuser",
           "orders": "paper-runtime-1", "stage3_entry_allowance_ticks": 1},
+    # the PORTFOLIO campaign's order config (invented): every key the loader accepts for it, named
+    # (state_dir by write_cfg; mode and read_only_check have one legal value each)
+    "e": {"host": "127.0.0.1", "port": 7497, "client_id": 4242, "account": "DU7770001",
+          "tws_profile_ini": "/Users/portfolio.user/Jts/jts.ini", "tws_os_user": "portfolio.user",
+          "orders": "paper-portfolio-1", "stage3_entry_allowance_ticks": 2},
 }
+PORTFOLIO_FILE = "e"
 
 
 def test_the_invented_files_vary_every_connection_key_and_name_every_experiment():
@@ -244,6 +255,25 @@ def test_the_connection_equals_the_order_loaders_over_several_files(tmp_path, na
     conn = script.order_connection(path)
     assert conn == loaded.connection
     assert {k: getattr(conn, k) for k in CONNECTION_KEYS} == {k: raw[k] for k in CONNECTION_KEYS}
+
+
+def test_the_portfolio_order_config_is_the_portfolio_experiment(tmp_path):
+    path = write_cfg(tmp_path, **ORDER_FILES[PORTFOLIO_FILE])
+    loaded = load_order_config(path)
+    assert loaded.experiment.name == "paper-portfolio-1"
+    assert loaded.experiment.portfolio is not None  # the portfolio's rules bind in that mode
+
+
+def test_the_script_reads_the_portfolio_order_config(tmp_path, offline, capsys):
+    # The script as built accepts the portfolio campaign's order config: the loader's file-safety
+    # read, the orders entry present, the connection keys validated; nothing else is read.
+    path = write_cfg(tmp_path, **ORDER_FILES[PORTFOLIO_FILE])
+    conn = script.order_connection(path)
+    assert conn == load_order_config(path).connection and conn.client_id == 4242
+    code, out, err = _main(capsys, "--order-config", str(path))
+    assert code == 0 and err == "" and len(offline) == 1
+    assert offline[0][0] == conn  # read_executions(cfg, timeout) got exactly that connection
+    assert "paper-portfolio-1" not in out + err  # the experiment's name is never read or printed
 
 
 # --- arguments -----------------------------------------------------------------------------------
@@ -295,14 +325,19 @@ def test_the_help_says_what_the_owner_does_and_the_usage_rule(capsys):
             "THE PROOF COUNTS ONLY UNDER THE CAMPAIGN'S OWN TWS SETTINGS",
             "Record the settings at the read: Read-Only API, the Master API client ID",
             "and the TWS version",
-            "WHAT IT SHOWS: the request path only", "It does not show live pushes",
-            "necessary but not sufficient",
+            "WHAT IT SHOWS: the request path", "It does not show live pushes",
+            # decided (integration item D): the request path is what the proof needs
+            "The request path is what the proof needs",
+            "the settlement of a sale by hand relies on a restart of the",
+            "service in the same session, which asks for the day's executions again",
             "an execution naming another account included",
             "poisons itself on such a row",
             "makes a foreign row impossible on a single-account login"):
         assert phrase in text, phrase
     for gone in ("must then be the order config's client id",  # the master id is not a remedy
-                 "its executions show client_id=0 and order_id=0"):  # expected, not known
+                 "its executions show client_id=0 and order_id=0",  # expected, not known
+                 "necessary but not sufficient",  # decided: the request path is what it needs
+                 "the portfolio review decides which path matters"):
         assert gone not in text, gone
 
 

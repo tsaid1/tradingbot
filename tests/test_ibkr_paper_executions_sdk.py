@@ -594,7 +594,9 @@ LIVE_ID = "U9990002"  # invented, live-style: not of the paper form
 def test_the_reader_constructor_refuses_a_hand_built_live_style_id():
     # The passing counterpart, for the reader, of the census's known expected failure
     # tests/test_funded_lock_census_sdk.py::test_the_read_only_constructor_refuses_a_hand_built_
-    # live_style_id (IbkrSession, strict xfail): the same hand-built config, refused here.
+    # live_style_id (IbkrSession, strict xfail): the same hand-built config, refused here. The
+    # census now carries this row too, beside that expected failure:
+    # test_the_executions_reader_constructor_refuses_a_hand_built_live_style_id.
     cfg = PaperConnectionConfig(host="127.0.0.1", port=7497, client_id=17, account=LIVE_ID,
                                 tws_profile_ini="/nonexistent/jts.ini", tws_os_user="nobody",
                                 read_only_check="config-read", mode="paper")
@@ -708,6 +710,51 @@ def test_the_request_frame_and_client_id_equal_the_order_sessions(tws, cfg_path)
     starts = [r.clientId for n, r in tws.requests if n == "START_API"]
     assert starts == [CLIENT_ID, CLIENT_ID] == [order_cfg.connection.client_id] * 2
     assert [n for n, _ in tws.requests[n_req:]] == ["START_API", "REQ_CONFIG", "REQ_EXECUTIONS"]
+
+
+def test_the_portfolio_service_and_the_reader_select_the_same_connection_and_request(tmp_path):
+    # The PORTFOLIO campaign's order session exactly as its service assembles it: runtime mode
+    # "paper", runtime.app.build_service -> runtime.paper.build_broker -> PortfolioPaperBroker over
+    # PaperOrderSession, through the portfolio's own harness (tests/pf_harness.py: its two seams
+    # are the test session over the fake TWS and a passing build-record check). Then, the service
+    # stopped (the usage rule), the reader on the SAME order file the service loaded.
+    import pf_harness as H
+
+    from tradingbot.ibkr_orders.portfolio_binding import PortfolioPaperBroker
+
+    assert_network_blocked()  # the autouse block holds before the harness adds its own
+    with H.PortfolioRun(tmp_path / "run") as run:
+        assert isinstance(run.broker, PortfolioPaperBroker)
+        session, fake = run.session, run.tws
+        order_config = run.config.paper.order_config  # the file the service loaded
+        loaded = load_order_config(order_config)
+        assert loaded.experiment.name == "paper-portfolio-1"
+        assert session._cfg == loaded.connection  # what the service's session connected with
+        session.executions()  # the order session's own executions request
+        run.service.close()
+        run.service = None
+        n_wire = len(fake.wire)
+        fake.api_settings["readOnlyApi"] = True  # the reader's gate: Read-Only API ON for the read
+        s = reader(order_config)
+        assert s._cfg == loaded.connection == session._cfg  # the same connection, field by field
+        s.connect()
+        try:
+            s.executions()
+        finally:
+            s.disconnect()
+        assert_closed(s)
+    (mid_a, a), (mid_b, b) = _execution_frames(fake.wire[:n_wire])[-1], \
+        _execution_frames(fake.wire[n_wire:])[0]
+    assert mid_a == mid_b == OUT.REQ_EXECUTIONS + PROTOBUF_MSG_ID
+    assert [(f.name, v) for f, v in a.executionFilter.ListFields()] \
+        == [(f.name, v) for f, v in b.executionFilter.ListFields()] \
+        == [("clientId", 0), ("acctCode", PAPER)]
+    assert a.reqId != b.reqId
+    a.ClearField("reqId")
+    b.ClearField("reqId")
+    assert a.SerializeToString() == b.SerializeToString()  # the same request, the id apart
+    starts = [r.clientId for n, r in fake.requests if n == "START_API"]
+    assert starts == [loaded.connection.client_id] * 2  # the service's session, then the reader
 
 
 @pytest.mark.parametrize("name", sorted(ORDER_FILES))
