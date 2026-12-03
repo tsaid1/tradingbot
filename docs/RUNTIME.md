@@ -85,6 +85,9 @@ note-less ellipsis-terminated body incomplete, maps edits to revision N of the o
 marks posts by any other author unverified, and backs off on 429 until the reset. The service also
 records its first-start time and never acts on a live post published before it
 (`POST_BEFORE_FIRST_START`: consumed and journaled by identity, not processed).
+`DeliveryFileSource` (`[source] format = "sp500_delivery"`, paper mode only) is a replay-file
+source that follows the private delivery file of the S&P 500 record's collector (paper mode,
+below).
 
 ## Mapping policy
 
@@ -542,6 +545,10 @@ order_config = "~/.config/tradingbot/ibkr/paper_orders.toml"  # private; orders 
 [source]
 kind = "replay"
 file = "<private folder>/session-posts.jsonl"                  # the owner's own file, mode 0600
+# or the collector's handoff (DECIDED 76, 78), instead of the owner's own file:
+# file = "<the collector's private root>/delivery.jsonl"
+# format = "sp500_delivery"
+# expected_author_id = "<the publisher's numeric id>"
 [execution]
 expected_account = "<the paper account>"
 ```
@@ -638,6 +645,36 @@ evidence of what the publisher said. Timeline spend stays at $0: nothing is read
   a line in the writer's format, with any stamp it chooses, or rewrite every line the service has
   not yet read; such a line passes the chain and the lock and is acted on as the owner's. Hence
   the session's precondition: nothing but the owner's writer writes the file (the runbook).
+
+**The collector's delivery file as the replay file** (`format = "sp500_delivery"`,
+`runtime.sources.DeliveryFileSource`; the owner's decisions above the config). The S&P 500
+record's collector
+(`eval_tools/sp500/collect.py`, outside this repository) is the ONE reader of the publisher's
+timeline, under the owner's allowance for paid reads. It writes each delivered post version once
+to its private delivery file, the input of the owner's sealed review. Paper mode may follow that
+file instead of the owner's own replay file:
+
+- Who writes it: the collector, never the owner and never the runtime. The runtime makes no
+  request of any kind; it reads that one file, never the review's record or any other file of the
+  collector's private root, and writes nothing there.
+- What the runtime takes: only `POST` lines; the collector's event lines (`START_POINT`, `START`,
+  `STOP`, `GAP`, `GAP_END`) are skipped; an unterminated last line is a write in progress and is
+  read once complete; a version whose post id is already on an earlier line is skipped (the
+  collector's own rule), also across a restart of either side; any other line stops the source.
+- What travels unchanged: the version's post id, the root's source id, the revision, the
+  publication time (the original one, also for an edit), the edit time and the collector's
+  receipt time, which the journal keeps as its own value. The author is the collector's check.
+- Every post is LIVE (`LIVE_API_USER_CONTEXT`): decided at the runtime's clock, with the signal-age
+  rule and the opening's send deadline counted from the post's publication, never from the
+  collector's receipt. A post read too late is retained and refused as stale
+  (`SOURCE_STALE_OR_FUTURE`), never sent late. The source sets that provenance itself (a line
+  carries none, and anything a line names is ignored), so the provenance lock above never refuses
+  a delivered post. Nothing rebases or re-dates a delivered post: no compression (paper mode
+  refuses it, `PAPER_SOURCE_COMPRESSION_REFUSED`).
+- An edit is its own entry, as the collector writes it; the gateway holds it
+  (`SOURCE_EDIT_REQUIRES_REVIEW`), as it holds any edited post.
+- The replay file's rules hold unchanged: the owner-only rule at start and at every poll, its
+  digest at start, `kind = "replay"`. Every other mode refuses this format.
 
 **The build record.** Before any order session is built, `runtime.paper.build_broker` runs the
 adapter's check (`scripts/ibkr_paper_build_record.py`, `check_record`) on this checkout's record in
@@ -951,6 +988,30 @@ What you do:
   one poll may find no file (a source failure, retried at the next cycle; nothing is decided).
 - The results are evidence about execution, never about the publisher: the session's records say
   so (above).
+
+**A session that follows the collector's delivery file** (`format = "sp500_delivery"`, above)
+instead of the owner's own replay file:
+
+- The collector writes every line. The session's runtime reads the timeline never: its paid reads
+  stay the collector's alone, under the owner's allowance.
+- The delivery file's digest at start (`PAPER_SESSION_INPUTS`) covers only the posts delivered
+  before the session; every post delivered afterwards is the session's input. The approval names
+  that digest knowing this.
+- The file holds the whole record window. Every post published before the runtime's first start
+  is consumed and journaled by identity (`POST_BEFORE_FIRST_START`) and never acted on. With a new
+  state directory per session, the first start is the session's start.
+- The runtime's state directory and the order config's state directory live outside the S&P 500
+  record's private root: the owner's review reads that folder, and the runtime opens nothing there
+  but the delivery file, read only.
+- The latency chain: the collector's poll (its configured cadence), then the runtime's next cycle
+  (every five seconds), then the decision. Lateness counts from the post's publication: a post that
+  reaches the runtime too late is refused as stale (`SOURCE_STALE_OR_FUTURE`), never sent late. A
+  slow cadence or a low read quota shows as such refusals in the journal.
+- A duplicate row in the signal journal (`duplicate = 1`) means the runtime was handed a post it
+  had already decided: it stopped after its decision and before its cursor moved past the post,
+  and the restarted process read it again. The row carries the recorded outcome, the gateway is
+  not asked again (no `gate_decided_at`) and nothing is sent. A post the collector delivered twice
+  is passed on once and leaves no such row.
 
 **Liveness, for the whole session.** There is no background thread: the exits are watched (a sold
 exit's sibling secured, an entry cancelled at its deadline, the reconciliation rule, the HALT and

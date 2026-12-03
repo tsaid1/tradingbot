@@ -17,12 +17,18 @@ from tradingbot.execution.shadow_broker import ShadowStartRefused, build_shadow_
 from tradingbot.execution.sim_broker import SimBroker
 from tradingbot.models import AssetClass, Instrument
 from tradingbot.runtime import paper
-from tradingbot.runtime.config import ConfigError, ReplaySourceConfig, RuntimeConfig
+from tradingbot.runtime.config import (
+    DELIVERY_FORMAT,
+    ConfigError,
+    ReplaySourceConfig,
+    RuntimeConfig,
+)
 from tradingbot.runtime.mapping import FamilyMapping, MappingPolicy
 from tradingbot.runtime.notify import ChannelContext, Notifier, build_channels
 from tradingbot.runtime.operator_lines import OperatorLineSource
 from tradingbot.runtime.service import SHADOW_CANDIDATE_REFUSED, RuntimeService
 from tradingbot.runtime.sources import (
+    DeliveryFileSource,
     FileTokenStore,
     HttpTransport,
     ReplayFileSource,
@@ -62,6 +68,11 @@ def build_source(
     if isinstance(src, ReplaySourceConfig):
         if not src.file.exists():
             raise ConfigError(f"replay file not found: {src.file}")
+        if src.format == DELIVERY_FORMAT:  # the collector's handoff (DECIDED 76): always private
+            if config.mode != paper.PAPER_MODE:  # paper mode only (DECIDED 78)
+                raise ConfigError(f"the {DELIVERY_FORMAT} source runs in paper mode only")
+            return DeliveryFileSource(src.file, store, clock=clock,
+                                      expected_author_id=src.expected_author_id)
         if config.mode == paper.PAPER_MODE \
                 and paper.instructions(config) == paper.INSTRUCTIONS_OPERATOR:
             # an operator session: the one writer's chain, read private (runtime.operator_lines)
