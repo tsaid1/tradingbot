@@ -72,7 +72,8 @@ class CapReached(CounterError):
 # Caps fields added after paper-test-1 and paper-test-2 were defined, with their defaults. A field
 # at its default is left out of the digest, so the digest (and the journal header) of an
 # experiment that does not use it is exactly what it was before the field existed.
-_LATER_CAPS_FIELDS = {"index_condition": None, "oca_type": 0, "market_quote_max_age_seconds": 0}
+_LATER_CAPS_FIELDS = {"index_condition": None, "oca_type": 0, "market_quote_max_age_seconds": 0,
+                      "portfolio": None}
 
 
 def caps_digest(caps: ExperimentCaps) -> str:
@@ -81,6 +82,8 @@ def caps_digest(caps: ExperimentCaps) -> str:
             return sorted(v)
         if isinstance(v, Decimal):
             return str(v)
+        if isinstance(v, dict):  # a nested rule set (paper-portfolio-1); index_condition's values
+            return {k: norm(x) for k, x in v.items()}  # are str and int: unchanged by this
         return v
 
     body = {k: norm(v) for k, v in asdict(caps).items()

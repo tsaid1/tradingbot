@@ -6,7 +6,7 @@ owner's explicit, separate authorization of one bounded experiment and an indepe
 
 | Module | SDK? | Purpose |
 |---|---|---|
-| `caps.py` | no | `PAPER_TEST_1`, `PAPER_TEST_2`, `PAPER_TEST_3`, `PAPER_RUNTIME_1`: the experiment caps, as code constants |
+| `caps.py` | no | `PAPER_TEST_1`, `PAPER_TEST_2`, `PAPER_TEST_3`, `PAPER_RUNTIME_1`, `PAPER_PORTFOLIO_1` (with its `PortfolioRules`): the experiment caps, as code constants |
 | `conditions.py` | no | paper-test-3: the index trigger, the wire condition and the echo as plain records; `index_exit_spec`, `echo_differences` |
 | `config.py` | no | `load_order_config`: the read-only config plus the hand-written `orders` entry |
 | `guard.py` | no | `order_guard(order, ctx) -> ALLOW / Refusal(reason)`: pure, no I/O |
@@ -14,6 +14,8 @@ owner's explicit, separate authorization of one bounded experiment and an indepe
 | `mapping.py`, `timefmt.py`, `records.py` | no | status mapping, broker times, plain records and errors |
 | `broker.py` | no | `IbkrPaperBroker`: the execution core's `Broker` protocol |
 | `runtime_binding.py` | no | `IndexExitPaperBroker`: the runtime's binding, `paper-runtime-1` only (see its section) |
+| `portfolio.py` | no | `paper-portfolio-1`: the campaign journal (`PortfolioJournal`, `init_portfolio_journal`), the sizing, balance and runaway rules |
+| `portfolio_binding.py` | no | `PortfolioPaperBroker`: the runtime's binding of `paper-portfolio-1` (see its section) |
 | `session.py` | **yes** | `PaperOrderSession(IbkrSession)`, `_OrderClient`, `_OrderGuardedConnection` |
 | `experiment.py` | **yes** | the staged experiments and their stage plans (`scripts/ibkr_paper_experiment.py`) |
 | `index_orders.py` | **yes** | paper-test-3: the SDK order with its price condition and group (`sdk_order`, `place_request`); the echo read back (`read_echo`) |
@@ -31,7 +33,7 @@ below can send one**.
 
 | Way an order frame could reach the wire | Shipped default | What must ALL be true to send one | Tests that pin it |
 |---|---|---|---|
-| The runtime service (`scripts/run_service.py`, `tb_operator.py`, the watchdog, the dashboard) | No order path in `mode = "mock"` or `"shadow"` (shadow reads real quotes through the read-only adapter; orders and fills stay simulated), the SimBroker; `tb_operator.py` refuses a paper config and any state directory a paper session used | In `mode = "paper"` only (docs/RUNTIME.md, "Paper mode"), for `paper-runtime-1` only: a `[paper]` table naming a private order config that names `paper-runtime-1`; a private replay file as the source, every line of it written live (the provenance lock); the committed paper mapping with its pinned digest; a state directory no other mode used; the experiment's journal; a passing build record of this checkout in its own evidence directory; then every item of the `_send_place` row below from item 2 on, the runtime's binding (`runtime_binding.IndexExitPaperBroker`) being the only caller. Every other mode refuses this binding, any order-capable paper binding and any broker declaring PAPER or LIVE | `test_the_runtime_accepts_its_simulated_modes_and_paper_only`, `test_the_runtime_config_has_no_key_that_selects_another_broker`, `test_the_runtime_builds_the_simulated_broker_or_the_paper_binding_only`, `test_runtime_execution_core_and_read_only_adapter_do_not_load_the_order_package` |
+| The runtime service (`scripts/run_service.py`, `tb_operator.py`, the watchdog, the dashboard) | No order path in `mode = "mock"` or `"shadow"` (shadow reads real quotes through the read-only adapter; orders and fills stay simulated), the SimBroker; `tb_operator.py` refuses a paper config and any state directory a paper session used | In `mode = "paper"` only (docs/RUNTIME.md, "Paper mode"), for `paper-runtime-1` only: a `[paper]` table naming a private order config that names `paper-runtime-1`; a private replay file as the source, every line of it of the one kind the session declares (`[paper] instructions`: written live, or written by the owner through the one writer, `scripts/paper_operator_line.py`; the provenance lock); the committed paper mapping with its pinned digest; a state directory no other mode used; the experiment's journal; a passing build record of this checkout in its own evidence directory; then every item of the `_send_place` row below from item 2 on, the runtime's binding (`runtime_binding.IndexExitPaperBroker`) being the only caller. Every other mode refuses this binding, any order-capable paper binding and any broker declaring PAPER or LIVE | `test_the_runtime_accepts_its_simulated_modes_and_paper_only`, `test_the_runtime_config_has_no_key_that_selects_another_broker`, `test_the_runtime_builds_the_simulated_broker_or_the_paper_binding_only`, `test_runtime_execution_core_and_read_only_adapter_do_not_load_the_order_package` |
 | The read-only adapter (`IbkrSession`, `ibkr_paper_check.py`, `ibkr_contract_discovery.py`, dashboard page 7) | Cannot: ids 3 and 4 are not in its deny-by-default allowlist, the order methods are denied | Impossible: the allowlist is exactly the 12 reviewed reads, unchanged by the merge | `test_read_only_allowlist_is_exactly_the_reviewed_read_set`, `test_read_only_allowlist_by_message_id_with_the_sdk`, `test_read_only_session_still_cannot_send_any_order_message` |
 | Any other module importing the order package | One runtime module, in paper mode only | Only `tradingbot.ibkr_orders`, the two `scripts/ibkr_paper_*` scripts and `runtime/paper.py` (inside its functions, paper mode only) import it; no shipped file names it otherwise | `test_only_the_order_package_its_two_scripts_and_the_runtime_paper_module_import_it`, `test_no_shipped_non_test_file_names_the_order_package_dynamically` |
 | `scripts/ibkr_paper_init_journal.py` | Never sends | Offline: opens no socket | `test_init_script_is_offline_and_runs_once` |
@@ -1242,3 +1244,53 @@ Facts only (paper account, TWS server version 226, ibapi 1052.1):
   stage 3).
 - Execution corrections (a new execId for the same fill) would count twice in the session's own
   figure; the result is a disagreement, so a refusal.
+
+## `paper-portfolio-1` (DECIDED 80): the runtime's paper portfolio session, defined in code, NOT authorized
+
+**Nothing here may run.** `paper-portfolio-1` is the experiment of the runtime's paper PORTFOLIO
+session (docs/RUNTIME.md, "Paper portfolio mode", which also holds its runbook): mode "paper" runs it
+instead of `paper-runtime-1` when the private order config names it. The owner merges it and
+approves the paper campaign.
+
+**Its caps** (`caps.PAPER_PORTFOLIO_1`): phase 1's one route is the ETF family of `paper-test-1`
+(its symbol, primary exchange and contract resolution), LMT and STP orders, long only, regular hours
+only, entries DAY and protection GTC. The one-share limits, one opening per journal and the count of
+submissions do NOT exist in this experiment: `max_order_quantity`, `max_net_position`,
+`max_order_notional` and `max_submissions` are 0 and not read; its `portfolio` rules
+(`PortfolioRules`) bind instead. The field is left out of the caps digest like the other later
+fields, so the four other experiments' digests are unchanged. It has no stage plan: the experiment
+script refuses it.
+
+**What the guard checks instead** (only when `caps.portfolio` is set; every other experiment's path
+is unchanged): the contract recorded as confirmed in the campaign journal
+(`CONTRACT_NOT_CONFIRMED`); for every BUY, the balance read for it (`BALANCE_UNKNOWN`) within the
+tolerance of the campaign's (`BALANCE_OUT_OF_TOLERANCE`), its notional (`NOTIONAL_CAP`), the
+contract's long notional after it (`FAMILY_NOTIONAL_CAP`), everything held after it
+(`GROSS_EXPOSURE_CAP`) and a bracket's entry-to-stop risk (`RISK_CAP`), each against its share of
+that balance; a BUY is DAY (`ENTRY_NOT_DAY`) and GTC is only for protection (`TIF_NOT_ALLOWED`). A
+SELL has no notional cap in this mode: it only reduces what is held, bounded by it. The count
+unknown and the broker showing more orders than the journal still refuse.
+
+**The session in this experiment** (each line gated on the caps): the campaign journal
+(`PortfolioJournal`: the counter's chain with contract, fill and start records, no cap; created with
+`scripts/ibkr_paper_init_journal.py --campaign-balance`); at connect, the contract confirmed against
+the journal and one start line; every execution of the experiment journaled (in each order's fresh
+state, between cycles through the binding's `watch`, and at disconnect); the implied position from
+every fill the journal holds plus this session's, so a position held overnight agrees with the
+broker's; the balance read for every order (`balance()`, the account summary, account-checked); the
+wire: whole units, no one-share limit, an entry DAY; the exit dry check sized to what the order
+being cancelled covers; `connection_problem` (reads only). Added reads: `campaign()`,
+`journal_fills()`.
+
+**Its binding, `PortfolioPaperBroker`** (`portfolio_binding.py`, SDK-free), a subclass of
+`IndexExitPaperBroker` for this experiment only: every protection of that binding is inherited
+(the exits looked at first, the sibling secured or the HALT, the send deadline and the unfilled
+entry's cancel, the reconciliation rule's block, the frame check, strict quotes); no index and no
+condition. It removes ONE OPENING PER JOURNAL; refuses a BUY whose size the runtime's sizer did not
+decide for its reference; HALTS on the runaway rate; treats the stop and target of one entry as one
+pair (secured, dry-checked and cancelled target first); counts an own order the broker did not list
+as UNKNOWN; reconnects a lost session through every check.
+
+**Who imports the order package for it.** `runtime/paper.py` only, inside its functions (it now
+also names `portfolio_binding`); `runtime/portfolio.py` never names the package and reads what it
+needs from the binding.

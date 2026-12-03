@@ -52,17 +52,20 @@ def _journal_request_ids(config) -> set[str]:
     return {str(i) for i in ids if i}
 
 
-def _paper_problem(config) -> str | None:
+def _paper_problem(config, command: str) -> str | None:
     """Paper mode (paper-runtime-1) has no operator tool: refused for a paper config, and for any
     config whose state directory a paper session used (a paper-marked store), before a queue is
     created, a request is queued or anything is applied (the runtime would apply a queued
-    request to the paper session's state). Reads the marker read-only."""
+    request to the paper session's state). Reads the marker read-only. The one exception
+    (DECIDED 94): a paper config whose private order config names paper-portfolio-1 may
+    ``init``, ``list``, ``history`` and queue an ``attribute``, nothing else
+    (``runtime.paper.operator_cli_problem``); the paper service applies the request."""
     from tradingbot.runtime.app import PAPER_MARKER
     from tradingbot.runtime.lifecycle import _ro, _rows
+    from tradingbot.runtime.paper import operator_cli_problem
 
     if config.mode == "paper":
-        return ("tb_operator does not run in paper mode: act in TWS and see docs/RUNTIME.md "
-                "(paper mode)")
+        return operator_cli_problem(config, command)
     with _ro(config.runtime_db) as rt:
         marked = _rows(rt, "SELECT 1 FROM kv WHERE key=?", (PAPER_MARKER,))
     if marked:
@@ -173,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"refusing: {exc}", file=sys.stderr)
         return 2
-    problem = _paper_problem(config)
+    problem = _paper_problem(config, args.cmd)
     if problem:
         print(f"refusing: {problem}", file=sys.stderr)
         return 2
@@ -217,6 +220,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"not queued: {exc}", file=sys.stderr)
             return 2
         print(f"queued as request {request_id}")
+    if config.mode == "paper":  # paper-portfolio-1: only the paper service applies it, never here
+        print("the paper service applies it on its next cycle (after the HALT is removed); see "
+              "`history`")
+        return 0
     try:
         results = _apply_now(config)
     except Q.OperatorQueueUnavailable as exc:
