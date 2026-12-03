@@ -348,9 +348,13 @@ def lockout_reason(service, exc) -> str:
 
 
 def _contract_changed(service, reason) -> bool:
+    """paper-portfolio-1's binding locked out on a changed contract id. Any other binding, in any
+    mode, returns before anything is imported (the review's round 5: these run at every lockout,
+    the alert's every cycle while it lasts, and a shadow process never loads the order package)."""
+    if getattr(service.broker, "portfolio_rules", None) is None:
+        return False
     from tradingbot.ibkr_orders.portfolio_binding import CONTRACT_CHANGED
-    return (getattr(service.broker, "portfolio_rules", None) is not None
-            and reason == CONTRACT_CHANGED)
+    return reason == CONTRACT_CHANGED
 
 
 CONTRACT_CHANGED_KEY = "paper_portfolio_contract_changed"  # the C12 lockout's detail, for its alert
@@ -369,10 +373,11 @@ def lockout_record_text(service, reason: str, detail: str, now) -> str:
 def lockout_alert(service, session: dict) -> tuple[str, str, str, str] | None:
     """The owner's C12 alert (key, kind ``PORTFOLIO_CONTRACT_CHANGED``, title, text) for a lockout
     on a changed contract id, or None (every other lockout alerts as it always did). Names the
-    contract and both ids, as the lockout recorded them (``lockout_record_text``)."""
-    from tradingbot.ibkr_orders.portfolio_binding import CONTRACT_CHANGED
+    contract and both ids, as the lockout recorded them (``lockout_record_text``). Nothing is
+    imported unless the binding is paper-portfolio-1's (``_contract_changed`` first)."""
     if not _contract_changed(service, session.get("reason")):
         return None
+    from tradingbot.ibkr_orders.portfolio_binding import CONTRACT_CHANGED
     detail = (service.store.get(CONTRACT_CHANGED_KEY) or {}).get("detail", CONTRACT_CHANGED)
     text = (f"{detail}. The service makes no further broker call and no retry: nothing is read, "
             "placed, amended or cancelled from now on. Inspect that contract's positions and "

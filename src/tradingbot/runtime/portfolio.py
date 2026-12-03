@@ -381,8 +381,14 @@ def record_reconciliation(service, rec, now: datetime) -> None:
 
 # ---------------------------------------------------------------------------- the exposure halt
 def protection_gaps(service, listed: dict | None = None) -> tuple[list[str], list[str]]:
+    """THE OWNER'S POINT 4 (DECIDED 89): the stops' and the targets' texts of ``_protection``."""
+    stops, targets = _protection(service, listed)
+    return [text for _, text in stops], targets
+
+
+def _protection(service, listed: dict | None = None) -> tuple[list[tuple], list[str]]:
     """THE OWNER'S POINT 4 (DECIDED 89), each held idea as what it holds and what is missing, in two
-    lists. STOPS: every held idea whose stop is not confirmed: not WORKING at the broker as the
+    lists (the stops' as (the idea's ledger row, the text): the owner's C7 names the idea). STOPS: every held idea whose stop is not confirmed: not WORKING at the broker as the
     broker lists it now (an order the broker did not list is unknown to the core,
     ``PortfolioPaperBroker._order``) for what the idea holds less what is committed to its exits in
     flight (its exits the broker lists working), or an open ``PROTECTION_EXCEPTIONS`` of the core
@@ -410,10 +416,10 @@ def protection_gaps(service, listed: dict | None = None) -> tuple[list[str], lis
         # an idea held with no stop price is UNPROTECTED (the review's C4: never taken as protected)
         stop_ok = cover <= 0 or (p.stop_price is not None and _listed(listed, p.stop_ref, cover))
         if not stop_ok or kinds:
-            stops.append(f"idea {p.idea_id} holds {p.quantity}: "
-                         + ("no stop price: unprotected" if cover > 0 and p.stop_price is None
-                            else "missing its stop" if not stop_ok else "its stop listed")
-                         + (f" (open: {', '.join(kinds)})" if kinds else ""))
+            stops.append((p, f"idea {p.idea_id} holds {p.quantity}: "
+                          + ("no stop price: unprotected" if cover > 0 and p.stop_price is None
+                             else "missing its stop" if not stop_ok else "its stop listed")
+                          + (f" (open: {', '.join(kinds)})" if kinds else "")))
         if cover > 0 and p.target_price is not None and not _listed(listed, p.target_ref, cover):
             why = ("cancelled for an exit that ended without flattening the idea and not placed "
                    "again (apart from its stop, outside their one-cancels-other group, the two "
@@ -537,52 +543,98 @@ RUNAWAY_PROTECTION = "PAPER_PORTFOLIO_RUNAWAY_REFUSED_PROTECTION"
 RUNAWAY_PROTECTION_ALERT = "PORTFOLIO:RUNAWAY_PROTECTION"  # outside "PAPER:" (its own sweep)
 
 
+def _last_listed(listed: dict | None, entry: str) -> str:
+    """What the broker last listed of the idea opened by ``entry``: its sales working, or why not."""
+    if listed is None:
+        return "the broker's listing could not be read"
+    mine = [o for ref, o in listed.items() if ref.startswith(f"{entry}.")
+            and o.side == OrderSide.SELL]
+    return ("; ".join(f"{o.order_ref} {o.order_type.value} for {o.remaining} "
+                      f"({o.status.value})" for o in mine)
+            or "no sale of it working")
+
+
+def _con_id(p) -> int | None:
+    try:
+        return json.loads(p.contract).get("con_id") if p.contract else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _c7_line(k: dict) -> str:
+    head = (f"idea {k['idea_id'] or '(unknown)'} in {k['symbol']} (contract id {k['con_id']}), "
+            f"holding {k['holds']}: ")
+    if k["kind"] == "GAP":  # state-based: no stop listed working for what it holds
+        what = (f"no stop is listed working for what it holds ({k['gap']}; its stop "
+                f"{k['order_ref']} at {k['stop_price']}): the HALT refuses any stop placed again")
+    else:
+        what = (f"its stop {k['order_ref']} for {k['quantity']} at {k['stop_price']} was NOT sent "
+                f"({'an amendment' if k['kind'] == 'MODIFY' else 'a placement'})")
+    return f"{head}{what}; the broker last listed for it: {k['last_listed']}"
+
+
 def alert_protection_refused(service, now: datetime) -> None:
-    """THE OWNER'S C7 (3 December). The runaway stop stays absolute; when it refused a PROTECTIVE
-    order (a SELL stop: the floor's stop placed again, a bracket's stop, a stop's amendment; an
-    exit or a target is not protection), an alert of its own, in the same cycle (each cycle's
-    refresh runs after the cycle's orders; a read still answers while halted): the held shares
-    may lack protection; the idea and the contract by name; what the broker last listed for that
-    idea; verify the position and the working stops in TWS. It stays open while the session is
-    halted (no refresh runs then) and is resolved, journaled, at the first refresh after the HALT
-    is removed."""
+    """THE OWNER'S C7 (3 December). The runaway stop stays absolute; an alert of its own, in the
+    same cycle (each cycle's refresh runs after the cycle's orders; a read still answers while
+    halted), when the held shares may lack protection: the idea and the contract by name; what is
+    held; what the broker last listed for that idea; verify the position and the working stops in
+    TWS. Two triggers:
+    - a PROTECTIVE frame the runaway stop refused (a SELL stop: the floor's stop placed again, a
+      bracket's stop, a stop's amendment; an exit or a target is not protection);
+    - STATE-BASED (the review's round 5): in the cycle the runaway stop engaged the HALT, every
+      held idea whose stop is not listed working for what it holds (``_protection``'s rule): a
+      close's sale refused after its netting cancelled the stop and the target leaves the shares
+      without a stop, and the floor's stop is then refused by the HALT itself. Fails closed: a
+      listing that cannot be read names every held idea.
+    It stays open while the session is halted (no refresh runs then) and is resolved, journaled,
+    at the first refresh after the HALT is removed."""
     take = getattr(service.broker, "take_protection_refused_reports", None)
     reports = take() if callable(take) else []
+    take = getattr(service.broker, "take_runaway_engaged", None)
+    engaged = take() if callable(take) else None
     known = list(service.store.get(RUNAWAY_PROTECTION_KEY) or [])
-    if reports:
+    if reports or engaged:
         try:
             listed = {o.order_ref: o for o in service.broker.open_orders()}
         except Exception:  # noqa: BLE001 - unreadable: said so in the alert
             listed = None
         positions = service.coordinator.store.positions()
+        found = []
         for r in reports:
             entry = r["order_ref"].split(".STP")[0]
             pos = next((p for p in positions if (p.stop_ref or "").startswith(f"{entry}.")
                         or (p.target_ref or "").startswith(f"{entry}.")), None)
+            found.append({**r, "idea_id": pos.idea_id if pos is not None else None,
+                          "holds": int(pos.quantity) if pos is not None else None,
+                          "last_listed": _last_listed(listed, entry)})
+        if engaged:
             if listed is None:
-                seen = "the broker's listing could not be read"
+                gaps = [(p, f"idea {p.idea_id} holds {p.quantity}: its stop cannot be confirmed")
+                        for p in positions if p.quantity > 0]
             else:
-                mine = [o for ref, o in listed.items() if ref.startswith(f"{entry}.")
-                        and o.side == OrderSide.SELL]
-                seen = ("; ".join(f"{o.order_ref} {o.order_type.value} for {o.remaining} "
-                                  f"({o.status.value})" for o in mine)
-                        or "no sale of it working")
-            rec = {**r, "idea_id": pos.idea_id if pos is not None else None,
-                   "holds": int(pos.quantity) if pos is not None else None,
-                   "last_listed": seen}
+                gaps, _ = _protection(service, listed)
+            named = {f["idea_id"] for f in found}
+            for p, text in gaps:
+                if p.idea_id in named:  # its refused stop is already named
+                    continue
+                entry = (p.stop_ref or p.target_ref or "").split(".STP")[0].split(".TGT")[0]
+                found.append({"kind": "GAP", "order_ref": p.stop_ref, "symbol": p.symbol,
+                              "con_id": _con_id(p), "quantity": None,
+                              "stop_price": p.stop_price, "gap": text,
+                              "why": engaged["why"], "noted_at": engaged["noted_at"],
+                              "idea_id": p.idea_id, "holds": int(p.quantity),
+                              "last_listed": _last_listed(listed, entry)})
+        for rec in found:
             service.store.event(now, RUNAWAY_PROTECTION, **rec)
             known.append(rec)
-        service.store.put(RUNAWAY_PROTECTION_KEY, known, now)
+        if found:
+            service.store.put(RUNAWAY_PROTECTION_KEY, known, now)
     keep = set()
     if known and service.broker.halted() is not None:
         keep.add(RUNAWAY_PROTECTION_ALERT)
-        lines = "; ".join(
-            f"idea {k['idea_id'] or '(unknown)'} in {k['symbol']} (contract id {k['con_id']}), "
-            f"holding {k['holds']}: its stop {k['order_ref']} for {k['quantity']} at "
-            f"{k['stop_price']} was NOT sent ({'an amendment' if k['kind'] == 'MODIFY' else 'a placement'}); "
-            f"the broker last listed for it: {k['last_listed']}" for k in known)
+        lines = "; ".join(_c7_line(k) for k in known)
         service.alerter.raise_(RUNAWAY_PROTECTION_ALERT, N.UNPROTECTED_POSITION,
-                               "RUNAWAY HALT REFUSED A STOP: the held shares may lack protection",
+                               "RUNAWAY HALT: the held shares may lack protection",
                                f"{lines}. Verify the position and the working stops in TWS now; "
                                "the session stays halted (the runaway stop is absolute).", now)
     elif known:

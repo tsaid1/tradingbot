@@ -1173,11 +1173,14 @@ a code constant in `caps.PAPER_PORTFOLIO_1.portfolio`, the owner's to accept or 
   submission that would make more than twenty in any sixty seconds or more than two hundred in any
   twenty-four hours HALTS the session (the HALT marker and alert of paper mode; nothing more is
   sent). The journal's own times decide; cancels are never counted. It is ABSOLUTE (the owner's C7,
-  3 December): it refuses a protective stop too. When the frame it refuses is a stop (the floor's
-  stop placed again, a stop of a bracket, a stop's amendment; an exit or a target is not
-  protection), an alert of its own, in the same cycle (`PORTFOLIO:RUNAWAY_PROTECTION`): the held
-  shares may lack protection; the idea and the contract by name; what the broker last listed for
-  that idea. Verify the position and the working stops in TWS at once; the session stays halted.
+  3 December): it refuses a protective stop too. An alert of its own, in the same cycle
+  (`PORTFOLIO:RUNAWAY_PROTECTION`), names each idea whose shares may lack protection: when the
+  frame it refuses is a stop (the floor's stop placed again, a stop of a bracket, a stop's
+  amendment; an exit or a target is not protection), and, in the cycle it halts the session, every
+  held idea whose stop is not listed working for what it holds (a close's sale refused after its
+  cancels: the HALT then refuses the stop placed again). It gives the idea and the contract by
+  name, what is held and what the broker last listed for that idea. Verify the position and the
+  working stops in TWS at once; the session stays halted.
 - *Entries are DAY orders; GTC only on protection* (a stop, or a child of an entry):
   `ENTRY_NOT_DAY`, `TIF_NOT_ALLOWED`. Nothing outside regular hours.
 - *The halt of new exposure* (DECIDED 89, point 4). While any held idea's STOP is not confirmed

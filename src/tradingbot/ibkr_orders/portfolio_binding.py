@@ -150,8 +150,11 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         # is flat in the core's ledger (its cancel is housekeeping, not for an exit)
         self.idea_flat: Callable[[str], bool] | None = None
         self.stop_kept_reports: list[dict] = []  # each stop kept for a stale quote (evidence)
-        # the owner's C7 (3 December): each PROTECTIVE frame the runaway stop refused
+        # the owner's C7 (3 December): each PROTECTIVE frame the runaway stop refused, and the
+        # moment the runaway stop engaged the HALT (the review's round 5: the cycle's refresh then
+        # looks at every held idea's stop, whatever frame the HALT refuses after it)
         self.protection_refused_reports: list[dict] = []
+        self.runaway_engaged: dict | None = None
 
     def _index_contract(self, session: Any) -> ContractRef | None:
         return None  # no index, no condition: the route's protection is a stop at the broker
@@ -320,6 +323,9 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
                     "con_id": p.con_id, "quantity": str(p.quantity),
                     "stop_price": None if p.stop_price is None else str(p.stop_price),
                     "noted_at": datetime.now(UTC).isoformat()})
+            self.runaway_engaged = {"why": runaway, "frame": f"{p.action} {p.order_type} "
+                                    f"{p.order_ref} ({kind})",
+                                    "noted_at": datetime.now(UTC).isoformat()}
             self._engage_halt(f"{runaway}: the paper portfolio session HALTED; nothing more is "
                               "sent. Check every order of the experiment in TWS; the session "
                               "stays halted until you remove its HALT marker with the service "
@@ -329,6 +335,11 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
 
     def take_protection_refused_reports(self) -> list[dict]:
         out, self.protection_refused_reports = self.protection_refused_reports, []
+        return out
+
+    def take_runaway_engaged(self) -> dict | None:
+        """The runaway stop's engagement of the HALT since the last call (the owner's C7), or None."""
+        out, self.runaway_engaged = self.runaway_engaged, None
         return out
 
     def submit(self, order: OrderIntent, children: Sequence[OrderIntent] = ()) -> list[BrokerOrder]:

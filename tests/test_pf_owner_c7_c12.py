@@ -5,7 +5,9 @@
 # PROTECTIVE order (a SELL stop: the floor's stop placed again, a stop's amendment), an alert of its
 # own in the same cycle names the idea and the contract, what the broker last listed for it, and
 # says to verify the position and the working stops in TWS; a refused BUY raises the ordinary halt
-# alert only. C12: a changed contract id at a reconnect locks the service out
+# alert only. Since the review's round 5 the trigger is also STATE-BASED: in the cycle the runaway
+# stop engaged the HALT, every held idea whose stop is not listed working for what it holds (a
+# close's sale refused after its netting, the floor's stop then refused by the HALT). C12: a changed contract id at a reconnect locks the service out
 # (PORTFOLIO_CONTRACT_CHANGED): one lockout, no reconnect attempt and no broker call after it, an
 # alert naming the contract and both ids and never an account identity; a restart is refused as
 # before. Tests' timings; invented data only.
@@ -17,7 +19,18 @@ pytest.importorskip("ibapi")
 
 import _ibkr_fake_tws_orders as F
 import pf_harness as H
-from test_pf_refused_close import BadQuotes, alerts, close_cycle, events, held, step, two_ideas
+from test_pf_refused_close import (
+    BadQuotes,
+    alerts,
+    close_cycle,
+    events,
+    held,
+    idea_of,
+    protective,
+    sells,
+    step,
+    two_ideas,
+)
 
 from tradingbot.ibkr_orders import portfolio_binding as PB
 from tradingbot.runtime import portfolio as RP
@@ -95,6 +108,35 @@ def test_a_stop_s_amendment_refused_by_the_runaway_halt_raises_its_own_alert(tmp
         assert "Verify the position and the working stops in TWS" in text
         (ev,) = events(run, RP.RUNAWAY_PROTECTION)
         assert ev["idea_id"] == idea and ev["kind"] == "MODIFY"
+
+
+def test_a_close_s_sale_refused_after_its_netting_raises_the_alert_for_the_idea(tmp_path,
+                                                                            monkeypatch):
+    # The review's round 5: the case the owner named. The netting cancels the idea's target and
+    # stop (cancels are never counted), the runaway stop refuses the close's SALE (the 21st
+    # submission) and engages the HALT, and the floor's stop is then refused by the HALT itself,
+    # not by the runaway check: the shares are held with no stop. The alert is state-based.
+    with H.PortfolioRun(tmp_path / "run") as run:
+        ref, other = held(run, "target", second=True)
+        qty = idea_of(run, ref)[0]
+        other_before = protective(run, other)
+        _runaway_full(run, monkeypatch)
+        sent = _placed(run)
+        d = close_cycle(run, "tests")
+        assert d["status"] != "EXECUTED", d
+        assert _placed(run) == sent and sells(run) == []  # no sale, no stop placed again
+        assert run.broker.halted() is not None
+        assert idea_of(run, ref)[0] == qty and protective(run, ref) == []  # held, no stop
+        text = alerts(run)[RP.RUNAWAY_PROTECTION_ALERT]
+        idea = next(p.idea_id for p in run.service.coordinator.store.positions()
+                    if (p.stop_ref or "").startswith(f"{ref}."))
+        assert (f"idea {idea} in TLT (contract id {F.TLT_CON_ID}), holding {qty}: no stop is "
+                "listed working for what it holds") in text
+        assert "the broker last listed for it: no sale of it working" in text
+        assert "Verify the position and the working stops in TWS" in text
+        (ev,) = events(run, RP.RUNAWAY_PROTECTION)  # the other idea, protected, is not named
+        assert ev["idea_id"] == idea and ev["kind"] == "GAP"
+        assert protective(run, other) == other_before
 
 
 def test_a_refused_buy_raises_the_ordinary_halt_alert_only(tmp_path, monkeypatch):
