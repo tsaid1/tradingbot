@@ -33,6 +33,12 @@ the order session with every timing the product's own (``PRODUCT_TIMINGS``: the 
 defaults, as ``runtime.paper.build_broker`` builds it) and keeps the binding's own index window;
 with ``pin_decisions=False`` the clock flows through every decision
 (``tests/test_r2p_production_timings.py``).
+
+OPERATOR-AUTHORED LINES (the owner's DECIDED 89 and 91). ``PaperRun(instructions="operator")`` runs
+an operator session (``[paper] instructions = "operator"``; the default "live" is as before), and
+``write`` appends a line with the ONE writer itself (``runtime.operator_lines.append_line``, the
+function ``scripts/paper_operator_line.py`` runs), in this process, so its stamp is the run's
+clock (``_clock`` points that module's ``datetime`` at it, as every product module's).
 """
 from __future__ import annotations
 
@@ -63,6 +69,7 @@ from tradingbot.ibkr_orders.config import load_order_config
 from tradingbot.ibkr_orders.counter import init_journal
 from tradingbot.ibkr_orders.session import PaperOrderSession
 from tradingbot.runtime import mock_multi_asset as M
+from tradingbot.runtime import operator_lines as O
 from tradingbot.runtime import paper as P
 from tradingbot.runtime.app import build_service
 from tradingbot.runtime.config import parse_config
@@ -99,7 +106,7 @@ class PaperRun:
 
     def __init__(self, root: str | Path, *, start: datetime = START, autofill: bool = True,
                  tws: FakeSpxTws | None = None, pin_decisions: bool = True,
-                 product_timings: bool = False) -> None:
+                 product_timings: bool = False, instructions: str = "live") -> None:
         self.root = Path(root)
         self.pin_decisions = pin_decisions
         # correction round 3: every order-session timing the product's own (PRODUCT_TIMINGS) and
@@ -141,6 +148,8 @@ class PaperRun:
                         "service": dict(M.SERVICE), "policy": dict(POLICY),
                         "execution": {**M.EXECUTION, "expected_account": PAPER},
                         "paper": {"order_config": str(self.order_config())}}
+            if instructions != "live":  # the default config is exactly as before
+                self.raw["paper"]["instructions"] = instructions
             self.config = parse_config(self.raw, base=self.root)
             cfg = load_order_config(self.config.paper.order_config)
             # what scripts/ibkr_paper_init_journal.py does once, by hand, for the experiment
@@ -205,6 +214,13 @@ class PaperRun:
             fh.write(post.model_dump_json() + "\n")
         self._posted = True
         return sid
+
+    def write(self, text: str) -> dict:
+        """The owner writes an instruction with the ONE writer (an operator session): the line is
+        stamped now, on the run's clock, and chained to the line before it."""
+        written = O.append_line(self.posts, text)
+        self._posted = True
+        return written
 
     def cycle(self):
         """One cycle; a cycle that decides a post is pinned (see the module doc)."""

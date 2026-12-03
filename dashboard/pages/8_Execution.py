@@ -73,6 +73,8 @@ if config is None:
 
 view = load(config)
 halt_file = config.paths.halt_file
+if view.get("evidence"):  # an operator paper session: the owner's own lines (DECIDED 89)
+    st.warning(view["evidence"])
 
 # ------------------------------------------------------------------ halt control
 st.subheader("Emergency halt")

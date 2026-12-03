@@ -91,10 +91,15 @@ from tradingbot.execution.sim_broker import SimBroker
 from tradingbot.execution.store import LEDGER_REVERSAL, UNRESOLVED_STATES, IntentState
 from tradingbot.models import Action, ExecutionPlan, Instrument, LegQuote, MappedQuote, Quote
 from tradingbot.runtime import notify as N
+from tradingbot.runtime import operator_lines as OL
 from tradingbot.runtime import paper as P
 from tradingbot.runtime import vocab_review
 from tradingbot.runtime.alerts import Alerter
-from tradingbot.runtime.config import ConfigError, RuntimeConfig
+from tradingbot.runtime.config import (
+    OPERATOR_REVIEW_LOG_REFUSED_TEXT,
+    ConfigError,
+    RuntimeConfig,
+)
 from tradingbot.runtime.instruction_terms import (
     _MONTH_NAMES,
     MONTH_YEAR_RE,
@@ -127,7 +132,7 @@ from tradingbot.runtime.vocab_review import (
     ReviewLog,
     review_record,
 )
-from tradingbot.source_events import SourcePost
+from tradingbot.source_events import Provenance, SourcePost
 from tradingbot.tkl_interpreter import (
     ConfirmedIdea,
     LexiconExtension,
@@ -440,7 +445,8 @@ class RuntimeService:
             # binding, a local replay file, the committed mapping; nothing else.
             problem = P.service_problem(broker=broker, source=source,
                                         allow_what_if_mapping=allow_what_if_mapping,
-                                        allow_candidate_lexicon=allow_candidate_lexicon)
+                                        allow_candidate_lexicon=allow_candidate_lexicon,
+                                        instructions=P.instructions(config))
             if problem:
                 raise ValueError(problem)
         # Every other mode: never the paper binding nor a broker declaring PAPER or LIVE, so a
@@ -471,6 +477,10 @@ class RuntimeService:
         # The owner's PRIVATE vocabulary review log (default off). Refused at start inside the
         # repository or a git work tree, or when others may read it.
         self.review_log: ReviewLog | None = None
+        if self.operator and config.interpreter.review_log_path is not None:
+            # KEPT APART: an operator line is never vocabulary evidence (a config built in code
+            # skips the config check: refused here too, before the log is opened)
+            raise ConfigError(OPERATOR_REVIEW_LOG_REFUSED_TEXT)
         if config.interpreter.review_log_path is not None:
             try:
                 self.review_log = ReviewLog(config.interpreter.review_log_path)
@@ -548,6 +558,8 @@ class RuntimeService:
             restart=self.cycles > 0,
             what_if_mapping=self.mapping.what_if is not None,
             **({"mode": "shadow", "fills": FILL_LABEL} if self.shadow else {}),
+            **({"instructions": P.INSTRUCTIONS_OPERATOR, "evidence": P.OPERATOR_EVIDENCE}
+               if self.operator else {}),
         )
         if self.shadow:
             # Review S3: every shadow record is journaled the moment it happens; fills a crash
@@ -580,6 +592,16 @@ class RuntimeService:
     @property
     def paper(self) -> bool:
         return self.config.mode == P.PAPER_MODE
+
+    @property
+    def operator(self) -> bool:
+        """A paper session of operator-authored lines (``[paper] instructions = "operator"``)."""
+        return self.paper and P.instructions(self.config) == P.INSTRUCTIONS_OPERATOR
+
+    def _operator_line(self, post: SourcePost) -> bool:
+        """An OPERATOR_AUTHORED line in an operator session (the only one its lock admits): decided
+        as a live line is, at the clock's now, and never before the first start."""
+        return self.operator and post.provenance == Provenance.OPERATOR_AUTHORED
 
     def close(self) -> None:
         """Release the execution store lock (one live coordinator per store). Shadow mode: close
@@ -1134,6 +1156,8 @@ class RuntimeService:
             report.faults.append(_safe_error(exc))
             return
         self._success("source", now)
+        if self.operator:  # what the chain reader found beyond one line's refusal
+            self._operator_notices()
         for post in posts:
             try:
                 held, duplicate = self._handle(post)
@@ -1159,11 +1183,12 @@ class RuntimeService:
     def _handle(self, post: SourcePost) -> tuple[int, bool]:
         """One post through the whole pipeline. Returns (held action count, duplicate)."""
         if self.paper:  # THE PROVENANCE LOCK: before anything acts on the line
-            refused = P.line_problem(post)
+            refused = (P.line_problem(post, P.INSTRUCTIONS_OPERATOR, self.source.verdict(post))
+                       if self.operator else P.line_problem(post))
             if refused:
                 self._paper_line_refused(post, refused)
                 return 0, False
-        if post.is_live and post.published_at < self.first_start_at:
+        if (post.is_live or self._operator_line(post)) and post.published_at < self.first_start_at:
             # Existed before the first run: consumed and journaled by identity, never acted on.
             self.store.event(
                 self.clock(),
@@ -1175,7 +1200,7 @@ class RuntimeService:
                 first_start_at=self.first_start_at.isoformat(),
             )
             return 0, False
-        if self.source.realtime or post.is_live:
+        if self.source.realtime or post.is_live or self._operator_line(post):
             decision_now = self.clock()
         else:
             # Historical replay: decide as of the moment the post became available, exactly as
@@ -1324,6 +1349,9 @@ class RuntimeService:
         (never its text)."""
         now = self.clock()
         provenance = getattr(post.provenance, "value", str(post.provenance))
+        if self.operator:
+            self._operator_line_refused(post, why, provenance, now)
+            return
         self.store.event(now, P.LINE_NOT_LIVE, reason=why, source_id=post.source_id,
                          post_id=post.post_id, revision=post.revision, provenance=provenance,
                          published_at=post.published_at.isoformat(),
@@ -1338,6 +1366,54 @@ class RuntimeService:
             "on it (not interpreted, decided or sent; not in the publisher's book). Paper mode "
             "acts only on a line written live, published_at the moment it is written "
             "(docs/RUNTIME.md, paper mode)", now)
+
+    def _operator_line_refused(self, post: SourcePost, why: str, provenance: str,
+                               now: datetime) -> None:
+        """THE LOCK of an operator session (the owner's DECIDED 91): a line that is not an
+        OPERATOR_AUTHORED line as the one writer writes it, at an unbroken place in its file's
+        chain, is consumed and refused before anything acts on it, exactly as a refused line of a
+        live session is (``_paper_line_refused``). Journaled (``PAPER_OPERATOR_LINE_REFUSED``,
+        the reason naming the rule) and alerted once, by identifiers and times only."""
+        self.store.event(now, P.OPERATOR_LINE_REFUSED, reason=why, source_id=post.source_id,
+                         post_id=post.post_id, revision=post.revision, provenance=provenance,
+                         published_at=post.published_at.isoformat(),
+                         received_at=post.received_at.isoformat(),
+                         rule="an operator session acts only on a line the owner wrote through "
+                              "the one writer (OPERATOR_AUTHORED, stamped and chained); nothing "
+                              "of this one was acted on")
+        self.alerter.event(
+            f"EVENT:PAPER:OPERATOR_LINE_REFUSED:{post.source_id}:{post.revision}",
+            N.PAPER_OPERATOR_LINE_REFUSED, "Operator line refused: nothing acted on",
+            f"replay line {post.source_id} (revision {post.revision}, provenance {provenance}, "
+            f"stamped {post.published_at.isoformat()}) refused before anything acted on it: "
+            f"{why}. Write the instruction again with scripts/paper_operator_line.py if it still "
+            "stands (docs/RUNTIME.md, paper mode)", now)
+
+    def _operator_notices(self) -> None:
+        """What the operator reader found that is not one line's refusal: a broken chain (that
+        line and every later line of the file are refused until a new file) and a new file. Each
+        journaled and alerted once, by identifiers only."""
+        now = self.clock()
+        for event, detail in self.source.take_notices():
+            self.store.event(now, event, **detail)
+            if event == OL.CHAIN_BROKEN:
+                self.alerter.event(  # the file by its id, or its first line's hash if it has none
+                    f"EVENT:PAPER:OPERATOR_CHAIN_BROKEN:{detail.get('file') or detail.get('first')}"
+                    f":{detail['line']}",
+                    N.PAPER_OPERATOR_CHAIN_BROKEN, "Operator file broken: its lines are refused",
+                    f"the operator file {detail.get('file')} is broken at line {detail['line']}: "
+                    f"{detail['reason']}. That line and every later line of this file are "
+                    "refused, nothing of them acted on. Start a new file "
+                    "(scripts/paper_operator_line.py --config <config> --new-file; the old one is "
+                    "kept as evidence) and write the instruction again", now)
+            elif event == OL.NEW_FILE:
+                self.alerter.event(
+                    f"EVENT:PAPER:OPERATOR_NEW_FILE:{detail['file'] or detail['first']}",
+                    N.PAPER_OPERATOR_NEW_FILE,
+                    "Operator file: a new file is read",
+                    f"the operator file is now {detail['file']} (read from its first line); the "
+                    f"old file {detail.get('old_file')} was read through line "
+                    f"{detail.get('old_lines_read')}", now)
 
     def _journal_shadow_fills(self) -> None:
         """Records buffered before a journal was attached, and the stream-cap alert."""

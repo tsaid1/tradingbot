@@ -18,7 +18,8 @@ approves each session), runs the same service on ONE named paper experiment's or
 binding (``paper-runtime-1``, ``tradingbot.runtime.paper``): ``[paper] order_config`` names the
 private order config (which can only name the experiment), the source is a local replay file
 read without compression (``PAPER_COMPRESSION_REFUSED``), and there is no invented market and no
-simulated account.
+simulated account. ``[paper] instructions`` names the one kind of instruction line the session
+acts on: "live" (the default) or "operator" (the owner's own lines, ``runtime.operator_lines``).
 """
 
 from __future__ import annotations
@@ -41,6 +42,17 @@ ACCEPTED_MODES = ("mock", "shadow", "paper")
 # reading would look just written and pass the signal-age rule (the lead's addition to correction
 # round 3, finding F1; the owner's to accept). Refused with this code before anything is built.
 PAPER_COMPRESSION_REFUSED = "PAPER_SOURCE_COMPRESSION_REFUSED"
+# The kinds of instruction line a paper session may declare (``[paper] instructions``), one per
+# session; any other value is refused with this code before anything is built.
+PAPER_INSTRUCTION_KINDS = ("live", "operator")
+PAPER_INSTRUCTIONS_REFUSED = "PAPER_INSTRUCTIONS_REFUSED"
+# Kept apart (DECIDED 89): the owner's vocabulary review log reads held lines as the publisher's
+# vocabulary; an operator session (lines the owner wrote) never writes one.
+PAPER_OPERATOR_REVIEW_LOG_REFUSED = "PAPER_OPERATOR_REVIEW_LOG_REFUSED"
+OPERATOR_REVIEW_LOG_REFUSED_TEXT = (
+    f"{PAPER_OPERATOR_REVIEW_LOG_REFUSED}: a paper session of operator-authored lines ([paper] "
+    "instructions = \"operator\") takes no [interpreter] review_log_path: its lines are the "
+    "owner's, never evidence of the publisher's vocabulary")
 
 
 class ConfigError(ValueError):
@@ -182,6 +194,11 @@ class PaperRuntimeConfig(StrictModel):
     experiment defined in code, and paper mode accepts only ``paper-runtime-1``)."""
 
     order_config: Path
+    # ONE KIND of instruction line per session (the owner's DECIDED 91): "live" (the default:
+    # today's behaviour, every line LIVE_API_USER_CONTEXT) or "operator" (every line written by the
+    # owner himself through the one writer, scripts/paper_operator_line.py: OPERATOR_AUTHORED).
+    # Accepted in paper mode only (the [paper] table is), with these two values only.
+    instructions: Literal["live", "operator"] = "live"
 
 
 class RuntimeConfig(StrictModel):
@@ -387,6 +404,16 @@ def _check_paper_tables(raw: dict) -> None:
         raise ConfigError("mode = \"paper\" needs [paper] order_config (the private order config "
                           "naming the one paper experiment); otherwise only 'mock' or 'shadow' "
                           "may run; refusing to start")
+    kind = raw["paper"].get("instructions", "live")
+    if not (isinstance(kind, str) and kind in PAPER_INSTRUCTION_KINDS):
+        raise ConfigError(f"{PAPER_INSTRUCTIONS_REFUSED}: [paper] instructions is \"live\" (the "
+                          "default: lines written live) or \"operator\" (lines the owner writes "
+                          f"through scripts/paper_operator_line.py), one kind per session; not "
+                          f"{kind!r}")
+    interpreter = raw.get("interpreter")
+    if kind == "operator" and isinstance(interpreter, dict) \
+            and interpreter.get("review_log_path") is not None:
+        raise ConfigError(OPERATOR_REVIEW_LOG_REFUSED_TEXT)
     for table in ("mock", "shadow"):
         if table in raw:
             raise ConfigError(f"mode = \"paper\" has no [{table}] table: no invented market, no "
