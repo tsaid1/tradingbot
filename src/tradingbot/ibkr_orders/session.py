@@ -839,7 +839,83 @@ class PaperOrderSession(IbkrSession):
                         return None
                     total += sign[t.action] * max(t.filled - by_order.get(t.order_id, 0),
                                                   Decimal(0))
+            # PF3: the owner's sales by hand allocated to the experiment's ideas (journaled)
+            total -= sum((Decimal(a["shares"]) for a in self._counter.allocations
+                          if a["con_id"] == con_id), Decimal(0))
             return total
+
+    def confirmed_groups(self) -> dict[str, str]:
+        """paper-portfolio-1 (the review's C3): {order reference: group} for each own order whose
+        one-cancels-all group the broker's listing echoed with the pinned type (the guard's
+        netting reads the same filter, ``_fresh_state``). Memory only."""
+        if self._caps.portfolio is None:
+            raise OrderModeViolation("confirmed groups are read in paper-portfolio-1 only")
+        with self._cond:
+            return {t.order_ref: t.oca_group for t in self._tracks.values()
+                    if t.own and t.oca_group and t.oca_type == self._caps.oca_type}
+
+    def hand_executions(self) -> list[dict]:
+        """paper-portfolio-1 (PF3): every execution in the session's contract this session has
+        seen (today's, from ``reqExecutions``, and every one received live) that is NOT the
+        experiment's own (``_experiment_exec``): a sale or a purchase by hand. Memory only."""
+        if self._caps.portfolio is None:
+            raise OrderModeViolation("hand executions are read in paper-portfolio-1 only")
+        with self._cond:
+            con_id = self.contract.con_id
+            return [{"exec_id": r.exec_id, "side": r.side, "shares": r.shares,
+                     "time": r.time, "order_id": r.order_id}
+                    for r in self._execs.values()
+                    if r.con_id == con_id and not self._experiment_exec(r)]
+
+    def record_allocation(self, *, exec_id: str, idea_id: str, shares: int,
+                          request_id: str) -> str:
+        """paper-portfolio-1 (PF3, DECIDED 94): journal the owner's allocation of a sale by hand,
+        AFTER the execution core applied it. "ALREADY" when this (execution, idea) is journaled.
+        An execution this session has seen (the broker's executions of the account: today's, and
+        every one received live) must be NOT the experiment's own, in the session's contract, a
+        SELL, and the allocations of it within its shares; one it has not seen (a later day) is
+        recorded from the core's own row, which the core wrote after checking it at the broker.
+        "RECORDED" otherwise. Sends nothing."""
+        if self._caps.portfolio is None:
+            raise OrderModeViolation("an allocation exists in paper-portfolio-1 only")
+        with self._cond:
+            # the journal first (the review's round 4, B-2): an allocation already journaled is
+            # ALREADY, also on a later day when the broker no longer reports its execution
+            if any(a["exec_id"] == exec_id and a["idea_id"] == idea_id
+                   for a in self._counter.allocations):
+                return "ALREADY"
+            rec = next((r for r in self._execs.values() if r.exec_id == exec_id), None)
+            if rec is not None:  # seen by this session: checked again against the broker's own
+                if self._experiment_exec(rec) or rec.con_id != self.contract.con_id \
+                        or rec.side != "SELL":
+                    raise IbkrError(f"execution {exec_id} is not a sale by hand of this contract")
+                done = sum((Decimal(a["shares"]) for a in self._counter.allocations
+                            if a["exec_id"] == exec_id and a["idea_id"] != idea_id), Decimal(0))
+                if done + Decimal(shares) > rec.shares:
+                    raise IbkrError(f"execution {exec_id}: allocations beyond its {rec.shares} "
+                                    "shares")
+            # not seen (a later day): built from the execution core's own row, which the core
+            # wrote only after it checked the execution at the broker (its day, not the
+            # experiment's own, this contract, a sale): the review's round 4
+            written = self._counter.record_allocation(
+                exec_id=exec_id, idea_id=idea_id, con_id=self.contract.con_id, side="SELL",
+                shares=Decimal(shares), request_id=request_id)
+        return "RECORDED" if written else "ALREADY"
+
+    def position_agreement(self, *, read: bool = True) -> dict:
+        """paper-portfolio-1 (PF3): the session's contract (``symbol``, ``con_id``), the position the
+        campaign journal implies (``implied``: memory only) and, with ``read``, the broker's
+        position read now (``broker``; else None). The guard refuses every order while the two
+        differ."""
+        if self._caps.portfolio is None:
+            raise OrderModeViolation("the campaign's position agreement is paper-portfolio-1's")
+        c = self.contract
+        at_broker = None
+        if read:
+            at_broker = sum((r.quantity for r in self.positions() if r.con_id == c.con_id),
+                            Decimal(0))
+        return {"symbol": c.symbol, "con_id": c.con_id, "broker": at_broker,
+                "implied": self._portfolio_implied(c.con_id)}
 
     def historical_bars(self, request, *, timeout=None):
         """Not available on the order session: refused before the pacer or anything else is

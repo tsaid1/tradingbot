@@ -535,7 +535,9 @@ class RuntimeService:
                 self.store.event(now, "SHADOW_SIMULATED_FILL", **record)
         if self.paper:
             self._paper_block_openings()  # an open exception of the rule survives a restart
-            self.broker.anchor_limits = P.anchor_limits(self.mapping)  # the send deadline
+            # the binding's limits, once at start: the opening's send deadline (every paper
+            # binding, as before); paper-portfolio-1's binding also the close's quote-age limit
+            P.hand_limits(self)
             # what the session's approval names (the review's section 1), recorded at start
             self.paper_inputs = P.session_inputs(config, lexicon_sha256=lexicon_sha256,
                                                  replay_sha256=replay_sha256,
@@ -833,8 +835,8 @@ class RuntimeService:
                                  after_failures=self.health["broker"].consecutive_failures)
                 reconnect()  # the adapter's own identity checks run again here
             identity = session_identity(self.broker)
-        except BrokerIdentityError as exc:
-            self._lockout(now, "IDENTITY_CHECK_FAILED", _safe_error(exc))
+        except BrokerIdentityError as exc:  # (the owner's C12: its own reason, portfolio only)
+            self._lockout(now, P.lockout_reason(self, exc), _safe_error(exc))
             return False
         except Exception as exc:  # noqa: BLE001 - any broker fault is a broker failure
             self._failure("broker", exc, now)
@@ -971,7 +973,7 @@ class RuntimeService:
             halt.parent.mkdir(parents=True, exist_ok=True)
             halt.write_text(f"engaged by the service at {now.isoformat()}: {reason}\n")
         self.coordinator.store.raise_exception(
-            now, BROKER_RECONNECT_PENDING, f"broker identity lockout: {reason}"
+            now, BROKER_RECONNECT_PENDING, P.lockout_record_text(self, reason, detail, now)
         )
         self.store.event(now, "BROKER_IDENTITY_LOCKOUT", reason=reason, detail=detail)
         self._check_halt(now)
@@ -1039,6 +1041,10 @@ class RuntimeService:
         queue = self._open_queue()
         if queue is None:
             return
+        # paper mode (DECIDED 94): only paper-portfolio-1's queue of attributions is applied, then
+        # recorded in its campaign journal (runtime.paper; every other mode: nothing here)
+        if self.paper and P.operator_queue_refused(self, queue):
+            return
         try:
             results = apply_pending(
                 coordinator=self.coordinator, runtime_store=self.store, queue=queue,
@@ -1050,6 +1056,8 @@ class RuntimeService:
         except (OperatorQueueUnavailable, sqlite3.DatabaseError, OSError):
             self._queue_unavailable("QUEUE_UNREADABLE")
             return
+        if self.paper:
+            P.operator_requests_applied(self, results)
         if self.queue_problem is not None:
             self.store.event(self.clock(), "OPERATOR_QUEUE_RESTORED", was=self.queue_problem)
             self.queue_problem = None
@@ -1927,7 +1935,11 @@ class RuntimeService:
                 "; ".join(f"{e.kind}: {e.detail[:200]}" for e in state), now,
             )
         session = session_state(self.store)
-        if session["state"] == LOCKED_OUT:
+        changed = P.lockout_alert(self, session) if session["state"] == LOCKED_OUT else None
+        if changed is not None:  # the owner's C12 (paper-portfolio-1): a changed contract id
+            keep.add(changed[0])
+            self.alerter.raise_(*changed, now)
+        elif session["state"] == LOCKED_OUT:
             keep.add("BROKER:IDENTITY")
             self.alerter.raise_(
                 "BROKER:IDENTITY", N.BROKER_IDENTITY_MISMATCH, "Broker identity lockout",

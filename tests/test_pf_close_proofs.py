@@ -201,21 +201,13 @@ def test_a_quote_gone_bad_after_the_cancels_gives_the_stop_back(tmp_path, timing
                                               ("product", "stale")])
 @SECOND
 def test_a_quote_gone_bad_between_the_two_cancels(tmp_path, timings, bad, second, capsys):
-    """The quote goes bad AFTER the target's cancel and BEFORE the stop's. What the product does
-    depends on how it is bad, because the stop's own dry check before its cancel
-    (``IbkrPaperBroker.cancel`` -> ``_dry_check_exit`` -> ``exit_limit``) asks whether the exit
-    could be PRICED and would pass the guard, not how old the quote is:
-
-    * NOT LIVE (delayed data): the exit cannot be priced, the dry check refuses, the STOP IS KEPT.
-      The close is refused (PROTECTIVE_CANCEL_UNCONFIRMED). Nothing is placed: never a second stop
-      beside one still working, never the target alone beside the stop (outside one group the two
-      could sell more than is held). The missing target is alerted, nothing halts.
-    * LIVE BUT STALE (each side older than the policy's limit; only with the product's eight-second
-      stream window): the dry check prices it and passes, so the STOP IS CANCELLED too; the
-      re-price after the netting then refuses the stale quote (AFTER_NETTING) and THE FLOOR gives
-      the stop back for every share. The time without a stop is measured. The owner's first point
-      (the check while the stop and the target work) was made and passed before the target's
-      cancel; this is his second point, a failure after the cancels."""
+    """The quote goes bad AFTER the target's cancel and BEFORE the stop's. Since DECIDED 94 the
+    stop's dry check inside a cancel judges the quote's age with the close's own rule as well as
+    whether the exit could be priced: NOT LIVE (delayed data) or LIVE BUT STALE (each side older
+    than the policy's limit; only with the product's eight-second stream window), the STOP IS KEPT
+    and works. The close is refused (PROTECTIVE_CANCEL_UNCONFIRMED). Nothing is placed: no sale,
+    never a second stop beside one still working, never the target alone beside the stop. The
+    missing target is alerted, nothing halts, and no share was ever without its stop."""
     with portfolio_run(tmp_path, timings) as run:
         ref, other = held(run, "target", second)
         qty = idea_of(run, ref)[0]
@@ -239,23 +231,19 @@ def test_a_quote_gone_bad_between_the_two_cancels(tmp_path, timings, bad, second
         run.cycles(2)
         assert d["action"] == "CLOSE" and d["status"] != "EXECUTED", d
         assert sells(run) == []
-        if bad == "not live":
-            assert any(r.startswith("PROTECTIVE_CANCEL_UNCONFIRMED") for r in d["reasons"]), d
-            assert len(run.tws.placed()) == frames_before  # nothing placed at all
-            assert protective(run, ref) == [stop]  # the same stop, for every share
-            assert idea_of(run, ref) == (qty, "CONFIRMED")
-            text = alerts(run)[RP.TARGET_ALERT]
-            assert f"holds {qty}; its stop " in text and "its target at 92.00 is not working" in text
-            assert run.broker.exposure_halt is None
-            assert protective(run, other) == other_before
-        else:
-            assert d["reasons"][-3:-1] == ["EXIT_WITHOUT_QUOTE", "AFTER_NETTING"], d
-            assert [w for k, w, _ in frames.rows if k == "cancel"] == [target_id, stop[3]]
-            assert_floor(run, ref, qty, other, other_before)
-            gap = frames.no_stop_seconds(stop[3])
+        assert any(r.startswith("PROTECTIVE_CANCEL_UNCONFIRMED") for r in d["reasons"]), d
+        assert len(run.tws.placed()) == frames_before  # nothing placed at all
+        assert [w for k, w, _ in frames.rows if k == "cancel"] == [target_id]  # never the stop
+        assert protective(run, ref) == [stop]  # the same stop, for every share
+        assert idea_of(run, ref) == (qty, "CONFIRMED")
+        text = alerts(run)[RP.TARGET_ALERT]
+        assert f"holds {qty}; its stop " in text and "its target at 92.00 is not working" in text
+        assert run.broker.exposure_halt is None
+        assert protective(run, other) == other_before
+        if bad == "stale":
             measured(capsys, f"stale between the two cancels ({timings}, second idea {second}): "
-                     f"the stop's dry check passed, the stop was cancelled; no stop at the broker "
-                     f"for {gap * 1000:.0f} ms (its cancel to the stop placed again)")
+                     "the stop's dry check judged the quote stale and kept the stop: 0 ms "
+                     "without a stop")
 
 
 @pytest.mark.parametrize("timings", TIMINGS)

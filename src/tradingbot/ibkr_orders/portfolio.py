@@ -63,8 +63,13 @@ _FILL_FIELDS = {"seq": int, "type": str, "experiment": str, "exec_id": str, "ord
                 "hash": str}
 _START_FIELDS = {"seq": int, "type": str, "experiment": str, "positions": dict, "implied": dict,
                  "balance_check": str, "at": str, "prev": str, "hash": str}
+# PF3 (DECIDED 94): the owner's allocation of a sale by hand (a broker-reported execution that is
+# not the experiment's own) to one idea, as the execution core applied it; once per (execution, idea).
+_ALLOCATION_FIELDS = {"seq": int, "type": str, "experiment": str, "exec_id": str, "idea_id": str,
+                      "con_id": int, "side": str, "shares": str, "request_id": str, "at": str,
+                      "prev": str, "hash": str}
 _FIELDS = {"submission": _SUBMISSION_FIELDS, "contract": _CONTRACT_FIELDS, "fill": _FILL_FIELDS,
-           "start": _START_FIELDS}
+           "start": _START_FIELDS, "allocation": _ALLOCATION_FIELDS}
 
 # The refusal codes of this mode's rules (the guard's own are in guard.RefusalReason).
 BALANCE_UNKNOWN = "PORTFOLIO_BALANCE_UNKNOWN"
@@ -137,6 +142,7 @@ class PortfolioJournal(SubmissionCounter):
         self._contracts: dict[str, dict] = {}
         self._fills: dict[str, dict] = {}
         self._starts: list[dict] = []
+        self._allocations: dict[tuple[str, str], dict] = {}
 
     # ------------------------------------------------------------------ reading
     def _parse(self, fd: int) -> None:
@@ -146,6 +152,7 @@ class PortfolioJournal(SubmissionCounter):
             raise CounterCorrupt(f"{self.path}: empty or last line torn; the count is unknown")
         prev, recs = GENESIS, []
         entries, contracts, fills, starts, max_id = [], {}, {}, [], 0
+        allocations: dict[tuple[str, str], dict] = {}
         for n, line in enumerate(raw.splitlines()):
             try:
                 rec = json.loads(line)
@@ -186,6 +193,12 @@ class PortfolioJournal(SubmissionCounter):
                             or _positive(rec["shares"]) is None:
                         raise self._bad(n, "a repeated or malformed fill")
                     fills[rec["exec_id"]] = rec
+                elif kind == "allocation":
+                    pair = (rec["exec_id"], rec["idea_id"])
+                    if pair in allocations or rec["side"] != "SELL" \
+                            or _positive(rec["shares"]) is None or rec["exec_id"] in fills:
+                        raise self._bad(n, "a repeated or malformed allocation")
+                    allocations[pair] = rec
                 else:
                     starts.append(rec)
             recs.append(rec)
@@ -204,6 +217,7 @@ class PortfolioJournal(SubmissionCounter):
                                  "unknown")
         self._entries, self._max_order_id = entries, max_id
         self._contracts, self._fills, self._starts = contracts, fills, starts
+        self._allocations = allocations
         self._used, self._seq, self._last_hash = len(entries), last_seq, prev
 
     @property
@@ -221,6 +235,10 @@ class PortfolioJournal(SubmissionCounter):
     @property
     def starts(self) -> tuple[dict, ...]:
         return tuple(self._starts)
+
+    @property
+    def allocations(self) -> tuple[dict, ...]:
+        return tuple(self._allocations.values())
 
     def confirmed_con_ids(self) -> frozenset[int]:
         return frozenset(r["con_id"] for r in self._contracts.values())
@@ -285,6 +303,22 @@ class PortfolioJournal(SubmissionCounter):
                             "con_id": int(con_id), "side": side, "shares": str(shares),
                             "time": time or "", "at": _now()})
         self._fills[exec_id] = rec
+        return True
+
+    def record_allocation(self, *, exec_id: str, idea_id: str, con_id: int, side: str,
+                          shares: Decimal, request_id: str) -> bool:
+        """The owner's allocation of a sale by hand to one idea, as the execution core applied it
+        (written AFTER the core's own write). Once per (execution, idea): False when already
+        written, so a repair after a crash, or the same request processed again, writes nothing."""
+        pair = (exec_id, idea_id)
+        if pair in self._allocations:
+            return False
+        if side != "SELL" or _positive(shares) is None or exec_id in self._fills:
+            raise CounterError(f"allocation of {exec_id}: not a sale by hand of this contract")
+        rec = self._append({"type": "allocation", "exec_id": exec_id, "idea_id": idea_id,
+                            "con_id": int(con_id), "side": side, "shares": str(shares),
+                            "request_id": request_id, "at": _now()})
+        self._allocations[pair] = rec
         return True
 
     def record_start(self, *, positions: dict[int, Decimal], implied: dict[int, Decimal],

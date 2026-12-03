@@ -30,14 +30,16 @@ def test_the_false_statements_are_gone():
 def test_the_end_of_trading_in_a_contract_and_the_owner_s_order_of_steps():
     s = _section()
     part = s[s.index("**When trading in a contract has ended.**"):]
-    part = part[:part.index("**After the campaign.**")]
-    for words in ("A sale by hand, or a fill in a session the service missed",
+    part = " ".join(part[:part.index("**After the campaign.**")].split())  # lines unwrapped
+    for words in ("A sale by hand not attributed the same day",
+                  "or a fill in a session the service missed",
                   "A changed contract id", "start is refused (`ContractChanged`)",
                   "every placement and amendment in that contract is refused",
                   "nothing in TWS or in the product settles it",
                   "Of the cancels, only a stop's is judged",
                   "The stops already at the broker keep working",
-                  "the service's journal names `ContractChanged`",
+                  "it LOCKS ITSELF OUT (`PORTFOLIO_CONTRACT_CHANGED`",
+                  "Paper mode refuses `clear-lockout`",
                   "wait until TWS shows each of them Cancelled",
                   "Filled or partly filled instead, those shares are already sold",
                   "the bot's sells still working there for the other ideas",
