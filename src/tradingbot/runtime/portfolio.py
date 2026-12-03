@@ -109,6 +109,22 @@ def hand_close_limit(broker, coordinator) -> None:
     broker.close_policy = coordinator.policy
     broker.close_clock = coordinator.clock
     broker.idea_flat = lambda ref: idea_flat(coordinator, ref)
+    broker.reduction_pending = lambda ref: reduction_pending(coordinator, ref)
+
+
+def reduction_pending(coordinator, order_ref: str) -> bool:
+    """Whether the idea of the protective order ``order_ref`` has a publisher's REDUCTION recorded
+    and not yet sent (``IntentState.RECORDED``): the core then shrinks that idea's stop to make room
+    for it (the lead's decision on the review's section 5: the quote's age is judged there, as
+    before a stop's cancel). An order of no known idea: False."""
+    from tradingbot.execution.store import IntentState
+    from tradingbot.models import Action
+    idea = next((p.idea_id for p in coordinator.store.positions()
+                 if order_ref in (p.stop_ref, p.target_ref, p.backstop_ref)), None)
+    if idea is None:
+        return False
+    return any(i.idea_id == idea and i.action == Action.REDUCE
+               for i in coordinator.store.intents(frozenset({IntentState.RECORDED})))
 
 
 def idea_flat(coordinator, order_ref: str) -> bool:
@@ -939,5 +955,6 @@ __all__ = ["ALLOCATION_ALERT", "ALLOCATION_JOURNALED", "ALLOCATION_NOT_JOURNALED
            "alert_excess_sells", "anchor_limits", "attribute_command", "attributions_applied",
            "attributions_waiting", "count_round_trips", "excess_sells", "exposure_problem",
            "hand_close_limit", "hand_sales", "held_ideas", "idea_flat", "journal_allocations",
-           "protection_gaps", "record_reconciliation", "refresh_exposure_halt", "render_count",
-           "render_held", "settle_hand_sales", "size_openings"]
+           "protection_gaps", "record_reconciliation", "reduction_pending",
+           "refresh_exposure_halt", "render_count", "render_held", "settle_hand_sales",
+           "size_openings"]

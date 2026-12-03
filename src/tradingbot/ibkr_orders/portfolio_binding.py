@@ -85,6 +85,9 @@ BUY_AMENDMENT = "PORTFOLIO_BUY_AMENDMENT_REFUSED"
 # DECIDED 94: a stop is not cancelled when the quote read immediately before its cancel is older than
 # the close's configured limit (or that limit was never handed over: fail closed).
 STALE_AT_CANCEL = "PORTFOLIO_QUOTE_STALE_AT_STOP_CANCEL"
+# The lead's decision on the review's section 5: the same check immediately before a stop is
+# SHRUNK to make room for a reduction's exit (never on any other resize).
+STALE_AT_SHRINK = "PORTFOLIO_QUOTE_STALE_AT_STOP_SHRINK"
 LIMIT_UNKNOWN = "PORTFOLIO_CLOSE_QUOTE_LIMIT_UNKNOWN"
 FUTURE_TOLERANCE_SECONDS = 5  # the core's own: a quote dated more than this in the future is refused
 
@@ -128,6 +131,10 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         self.close_clock: Callable[[], datetime] | None = None
         self.last_quote: BrokerQuote | None = None  # the quote of the last read (for its age)
         self._at_cancel = False  # inside ``cancel``: the dry check judges the quote's age
+        self._at_shrink = False  # inside ``modify`` shrinking a stop for a reduction: the same
+        # the runtime's (``runtime.portfolio.hand_close_limit``): whether the idea of a protective
+        # order has a reduction recorded and not yet sent (a shrink of its stop makes room for it)
+        self.reduction_pending: Callable[[str], bool] | None = None
         # the runtime's (``runtime.portfolio.hand_close_limit``): whether a protective order's idea
         # is flat in the core's ledger (its cancel is housekeeping, not for an exit)
         self.idea_flat: Callable[[str], bool] | None = None
@@ -357,9 +364,24 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         finally:
             self._at_cancel = False
 
+    def modify(self, order_ref: str, *, limit_price: Decimal | None = None,
+               stop_price: Decimal | None = None, quantity: int | None = None) -> BrokerOrder:
+        """``IndexExitPaperBroker.modify``. A stop shrunk to make room for a reduction's exit (its
+        idea has a reduction recorded and not yet sent): its dry check ALSO judges the age of the
+        quote it reads, as before a stop's cancel (``STALE_AT_SHRINK``). Every other resize, the
+        core's upkeep among them, is not judged for the quote's age."""
+        self._at_shrink = bool(quantity is not None and self.reduction_pending is not None
+                               and self.reduction_pending(order_ref))
+        try:
+            return super().modify(order_ref, limit_price=limit_price, stop_price=stop_price,
+                                  quantity=quantity)
+        finally:
+            self._at_shrink = False
+
     def _stale_problem(self) -> str | None:
-        """Inside a cancel: why the quote just read is too old for the close (``STALE_AT_CANCEL``),
-        or why it cannot be judged (``LIMIT_UNKNOWN``: fail closed), or None."""
+        """Inside a cancel (or a shrink for a reduction): why the quote just read is too old for the
+        close (``STALE_AT_CANCEL``, ``STALE_AT_SHRINK``), or why it cannot be judged
+        (``LIMIT_UNKNOWN``: fail closed), or None."""
         policy, clock, q = self.close_policy, self.close_clock, self.last_quote
         if policy is None or clock is None:
             return (f"{LIMIT_UNKNOWN}: the close's quote-age limit was not handed to the binding "
@@ -367,7 +389,8 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         if q is None:
             return None  # no quote was read: the exit cannot be priced, refused as before
         why = quote_age_problem(q.received_at, clock(), float(policy.max_quote_age_seconds))
-        return f"{STALE_AT_CANCEL}: the quote read immediately before it was {why}" if why else None
+        code = STALE_AT_SHRINK if self._at_shrink and not self._at_cancel else STALE_AT_CANCEL
+        return f"{code}: the quote read immediately before it was {why}" if why else None
 
     def _dry_check_exit(self, snap: OrderSnapshot) -> bool:
         """A protective STOP is cancelled or shrunk only when the exit it makes room for would pass
@@ -386,7 +409,7 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
         pair = tuple(self._members(group, but=snap.order_id)) if group else ()
         self.last_quote = None
         price = self.exit_limit()  # ONE read of the quote, as before
-        stale = self._stale_problem() if self._at_cancel else None
+        stale = self._stale_problem() if (self._at_cancel or self._at_shrink) else None
         try:
             # a stale quote is judged as no price at all: refused while anything is held (the
             # session's own rule), never when nothing is held (a stop of a flat idea may go)
@@ -397,7 +420,8 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
                 self.stop_kept_reports.append({"stop_ref": snap.order_ref, "why": stale,
                                                "noted_at": datetime.now(UTC).isoformat()})
                 raise BrokerError(f"{stale}; the protective stop {snap.order_ref} was NOT "
-                                  "cancelled and works") from exc
+                                  + ("cancelled and works" if self._at_cancel else
+                                     "resized and works for its whole size")) from exc
             raise BrokerError(f"EXIT_WOULD_BE_REFUSED: {exc}; the protective stop "
                               f"{snap.order_ref} was NOT cancelled or resized") from exc
         except IbkrError as exc:
@@ -443,5 +467,6 @@ class PortfolioPaperBroker(IndexExitPaperBroker):
 
 
 __all__ = ["BUY_AMENDMENT", "ENTRY_SEND_DEADLINE", "FUTURE_TOLERANCE_SECONDS", "LIMIT_UNKNOWN",
-           "NOT_LISTED", "RUNAWAY", "SIZE_NOT_DECIDED", "STALE_AT_CANCEL", "PortfolioPaperBroker",
+           "NOT_LISTED", "RUNAWAY", "SIZE_NOT_DECIDED", "STALE_AT_CANCEL", "STALE_AT_SHRINK",
+           "PortfolioPaperBroker",
            "quote_age_problem"]

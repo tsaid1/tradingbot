@@ -314,12 +314,18 @@ def _other_working_sells(ctx: GuardContext, order: ProposedOrder) -> Decimal:
     caps' type, so its stop and target net once only on that confirmed group. The earlier
     experiments' caps define none: the same parent, exactly as before."""
     grouped = bool(ctx.caps.oca_type)
+    mine = order.oca_group
+    if ctx.caps.portfolio is not None:
+        # paper-portfolio-1 (the review's round 2): this order's own group only as the broker's
+        # listing confirmed it (an amendment's group otherwise comes from its track, unfiltered)
+        own = next((w for w in ctx.working if w.order_id == order.order_id), None)
+        mine = own.oca_group if own is not None else order.oca_group
     groups: dict[object, Decimal] = {}
     for w in ctx.working:
         if w.order_id == order.order_id or w.action != "SELL" or w.con_id != order.con_id:
             continue
         if order.parent_id and w.parent_id == order.parent_id and (
-                not grouped or (order.oca_group and w.oca_group == order.oca_group)):
+                not grouped or (mine and w.oca_group == mine)):
             continue  # an OCA sibling of this order
         if w.parent_id and (not grouped or w.oca_group):
             key = ("p", w.parent_id, w.oca_group if grouped else "")
