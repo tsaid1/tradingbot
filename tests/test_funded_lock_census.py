@@ -18,7 +18,12 @@
 #      runtime modes named live or funded, a risk table naming LIVE or carrying a funded key, the
 #      service locking itself out of a session that reports a live-style account (at the first
 #      cycle, in a later one, after a reconnect), a live-style expected account per mode, and an
-#      AST scan of where the connection and order configs are built. Two known gaps are recorded
+#      AST scan of where the connection and order configs are built, of the wire paths (exactly
+#      three: read-only, order mode, the executions reader) and of who imports the executions
+#      reader's session (only its script); the paper portfolio session's routes (#111): the two
+#      experiments paper mode runs and their mapping digests, the campaign journal's header, the
+#      balance rule, the contract confirmation and the build record's folder (its binding, wire
+#      and reconnect routes are in the SDK module). Two known gaps are recorded
 #      as STRICT expected failures with their reasons (one here, one in the SDK module).
 #   C. THE REFERENCE TABLE: locks already pinned by existing tests, listed by node id. It proves
 #      that each named test still exists, not what it asserts: it never counts as a pin.
@@ -27,11 +32,13 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import pwd
 import socket
 import string
 import typing
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -223,13 +230,42 @@ def test_only_trading_mode_p_passes_the_profile_check(tmp_path):
     assert accepted == {"p"}
 
 
-def test_the_experiments_are_exactly_the_four_on_main():
-    # ibkr_orders/caps.py EXPERIMENTS and the runtime's one experiment, pinned here by value. A
-    # TRIPWIRE as well: the pull request that adds an experiment (the paper portfolio session, or
-    # any later one) fails here and must extend this census for its routes.
+def test_the_experiments_are_exactly_the_five_on_the_combined_tree():
+    # ibkr_orders/caps.py EXPERIMENTS and the runtime's two experiments, pinned here by value. A
+    # TRIPWIRE as well: the pull request that adds an experiment fails here and must extend this
+    # census for its routes. The fifth, paper-portfolio-1 (#111, the paper portfolio session), has
+    # its routes in this census: see "the paper portfolio session's routes" below and in the SDK
+    # module.
     assert set(EXPERIMENTS) == {"paper-test-1", "paper-test-2", "paper-test-3",
-                                "paper-runtime-1"}
+                                "paper-runtime-1", "paper-portfolio-1"}
     assert RP.EXPERIMENT_NAME == "paper-runtime-1"
+    assert RP.PORTFOLIO_EXPERIMENT == "paper-portfolio-1"
+
+
+def test_paper_mode_runs_two_experiments_each_on_its_committed_mapping():
+    # runtime/paper.py RUNTIME_EXPERIMENTS by value: the experiments paper mode can run, each bound
+    # by content to its committed mapping. By behaviour: each file is its digest, one experiment's
+    # digest never admits the other's file, and no other experiment (a one-share test, or a name
+    # of the live form) is run by paper mode at all.
+    from types import SimpleNamespace
+
+    from tradingbot.runtime.mapping import WhatIfMappingRefused
+
+    assert RP.RUNTIME_EXPERIMENTS == {
+        "paper-runtime-1": "aa182c3881099de84b16cfa839b579c4a18aaa43806c0ec6822cd1d1e816faf5",
+        "paper-portfolio-1": "6d24148292b3fe770d5ea760d84767517718612440ee1f91fb120d772e7b5316"}
+    files = {"paper-runtime-1": RP.MAPPING_FILE, "paper-portfolio-1": RP.PORTFOLIO_MAPPING_FILE}
+    for name, path in files.items():
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == RP.RUNTIME_EXPERIMENTS[name]
+        RP.load_mapping(path, broker=SimpleNamespace(experiment=EXPERIMENTS[name]))  # control
+    for name, other in (("paper-runtime-1", "paper-portfolio-1"),
+                        ("paper-portfolio-1", "paper-runtime-1")):
+        with pytest.raises(WhatIfMappingRefused, match="is not the committed paper mapping"):
+            RP.load_mapping(files[other], broker=SimpleNamespace(experiment=EXPERIMENTS[name]))
+    for name in ("paper-test-1", "paper-test-3", "live-portfolio-1"):
+        with pytest.raises(RP.PaperStartRefused, match="paper mode runs"):
+            RP.load_mapping(RP.PORTFOLIO_MAPPING_FILE,
+                            broker=SimpleNamespace(experiment=SimpleNamespace(name=name)))
 
 
 # ============================================================ B. routes with live-style values
@@ -463,6 +499,198 @@ def test_the_connection_and_order_configs_are_built_only_by_their_validators():
     assert seen == CONSTRUCTORS
 
 
+# Every shipped Python directory (the wire-path and importer rows scan the same roots).
+SHIPPED_ROOTS = ("src", "scripts", "dashboard", "ops")
+# The WIRE PATHS: every way a frame reaches TWS goes through an EClient subclass and the guarded
+# stand-in for the SDK's Connection that it installs. Exactly three exist in the shipped code:
+# the read-only adapter, order mode, and the executions reader (used by
+# scripts/ibkr_paper_executions.py). A FOURTH, in src/ or in a script, the dashboard or ops, must
+# extend this census (its allow-lists by value, its identity and wire rows). Keyed by the path
+# from the repository root.
+WIRE_CLIENTS = {("src/tradingbot/ibkr/session.py", "_ReadOnlyClient"),
+                ("src/tradingbot/ibkr_orders/session.py", "_OrderClient"),
+                ("src/tradingbot/ibkr/executions_read.py", "_ExecutionsReadClient")}
+WIRE_GUARDS = {("src/tradingbot/ibkr/session.py", "_GuardedConnection"),
+               ("src/tradingbot/ibkr_orders/session.py", "_OrderGuardedConnection"),
+               ("src/tradingbot/ibkr/executions_read.py", "_ExecutionsGuardedConnection")}
+
+
+def _shipped_classes() -> tuple[list[tuple[str, str, set[str], set[str]]], set[str]]:
+    """(path from the repository root, class, base names, method names) for every class in every
+    shipped Python directory, by the syntax tree; and the roots that held Python files."""
+    out, scanned = [], set()
+    for top in SHIPPED_ROOTS:
+        base = ROOT / top
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            scanned.add(top)
+            rel = path.relative_to(ROOT).as_posix()
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.ClassDef):
+                    bases = {b.id if isinstance(b, ast.Name) else getattr(b, "attr", "")
+                             for b in node.bases}
+                    methods = {n.name for n in node.body
+                               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+                    out.append((rel, node.name, bases, methods))
+    return out, scanned
+
+
+def test_the_wire_paths_are_exactly_three():
+    # By the syntax tree, over every shipped Python directory: a client is a subclass of EClient,
+    # or of a client found so far; a guard is a class with the SDK Connection's sendMsg and
+    # recvMsg, a subclass of Connection, or of a guard found so far (to a fixpoint, so an indirect
+    # subclass counts as a path of its own). NOT SEEN, acceptable for a tripwire: a base imported
+    # under another name ("from ibapi.client import EClient as X"), or a class made at run time.
+    classes, scanned = _shipped_classes()
+    assert {"src", "scripts"} <= scanned  # the scan read the code it guards
+    clients: set[tuple[str, str]] = set()
+    guards: set[tuple[str, str]] = set()
+    changed = True
+    while changed:
+        before = (len(clients), len(guards))
+        client_names = {"EClient"} | {name for _, name in clients}
+        guard_names = {"Connection"} | {name for _, name in guards}
+        for rel, name, bases, methods in classes:
+            if bases & client_names:
+                clients.add((rel, name))
+            elif bases & guard_names or {"sendMsg", "recvMsg"} <= methods:
+                guards.add((rel, name))
+        changed = (len(clients), len(guards)) != before
+    assert clients == WIRE_CLIENTS
+    assert guards == WIRE_GUARDS
+
+
+def test_only_the_executions_readers_script_imports_its_session():
+    # tradingbot.ibkr.executions_read (the session that may send the executions request) is
+    # imported by exactly one shipped file, the reader's script, and named by no other.
+    reader = "tradingbot.ibkr.executions_read"
+    importers, named = set(), set()
+    for top in SHIPPED_ROOTS:
+        base = ROOT / top
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            rel = path.relative_to(ROOT).as_posix()
+            text = path.read_text(encoding="utf-8")
+            for node in ast.walk(ast.parse(text)):
+                mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                        else [node.module or ""] + [f"{node.module}.{a.name}" for a in node.names]
+                        if isinstance(node, ast.ImportFrom) else [])
+                if reader in mods:
+                    importers.add(rel)
+            if "executions_read" in text and rel != "src/tradingbot/ibkr/executions_read.py":
+                named.add(rel)
+    assert importers == {"scripts/ibkr_paper_executions.py"}
+    assert named == {"scripts/ibkr_paper_executions.py"}
+
+
+# ---- the paper portfolio session's routes (#111, paper-portfolio-1), SDK-free part. Its binding's
+# paper identity and reconnect refusal, the service's portfolio branch and the wire account check
+# are in the SDK module; the routes covered by existing tests are listed in section C.
+def _portfolio_journal(tmp_path, masked: str):
+    from tradingbot.ibkr_orders.caps import PAPER_PORTFOLIO_1
+    from tradingbot.ibkr_orders.portfolio import init_portfolio_journal
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    init_portfolio_journal(state, PAPER_PORTFOLIO_1, masked, Decimal(1000000))
+    return state
+
+
+def test_the_campaign_journal_header_names_the_paper_account_and_the_portfolio(tmp_path):
+    # ibkr_orders/portfolio.py PortfolioJournal: its header (line 0) must name this experiment,
+    # this session's masked account, the caps digest, the currency and a positive campaign
+    # balance; otherwise the count is unknown and nothing can be placed. The header's fields are
+    # pinned by value. A journal created under a live-form account is refused to the paper session
+    # (CounterCorrupt, by its own message); the control, created under the paper account, opens.
+    import json
+
+    from tradingbot.ibkr.redact import mask_account
+    from tradingbot.ibkr_orders.caps import PAPER_PORTFOLIO_1
+    from tradingbot.ibkr_orders.counter import CounterCorrupt, journal_paths
+    from tradingbot.ibkr_orders.portfolio import PortfolioJournal
+
+    paper = _portfolio_journal(tmp_path / "control", mask_account(PAPER))
+    journal = PortfolioJournal(paper, PAPER_PORTFOLIO_1, mask_account(PAPER))
+    journal.open()
+    journal.close()
+    path, _ = journal_paths(paper, "paper-portfolio-1")
+    header = json.loads(path.read_text().splitlines()[0])
+    assert set(header) == {"seq", "type", "version", "experiment", "account_masked", "created_at",
+                           "caps_digest", "campaign_balance", "balance_currency", "prev", "hash"}
+    assert (header["experiment"], header["account_masked"], header["balance_currency"]) == (
+        "paper-portfolio-1", mask_account(PAPER), "USD")
+    live = _portfolio_journal(tmp_path / "live", mask_account(LIVE_ID))
+    with pytest.raises(CounterCorrupt, match="header does not match this experiment, account"):
+        PortfolioJournal(live, PAPER_PORTFOLIO_1, mask_account(PAPER)).open()
+
+
+def test_the_balance_rule_refuses_a_balance_that_is_not_the_campaign_s():
+    # ibkr_orders/portfolio.py balance_problem, the rules pinned by value where it reads them: an
+    # opening is sized only on the broker's own NetLiquidation in USD within 10 % of the campaign's
+    # balance. A funded account's balance (here 25 times the campaign's) or none at all is refused
+    # by its own code; the control (5 % away) passes.
+    from tradingbot.ibkr_orders.caps import PAPER_PORTFOLIO_1
+    from tradingbot.ibkr_orders.portfolio import (
+        BALANCE_OUT_OF_TOLERANCE,
+        BALANCE_UNKNOWN,
+        balance_problem,
+    )
+
+    rules = PAPER_PORTFOLIO_1.portfolio
+    assert (rules.balance_tag, rules.balance_currency, rules.balance_tolerance) == (
+        "NetLiquidation", "USD", Decimal("0.10"))
+    campaign = Decimal(1000000)
+    assert balance_problem(rules, Decimal(1050000), campaign) is None
+    assert balance_problem(rules, campaign * 25, campaign).startswith(BALANCE_OUT_OF_TOLERANCE)
+    assert balance_problem(rules, None, campaign).startswith(BALANCE_UNKNOWN)
+    assert balance_problem(rules, campaign, None).startswith(BALANCE_UNKNOWN)
+
+
+def test_a_changed_contract_is_refused_by_the_campaign_journal(tmp_path):
+    # ibkr_orders/portfolio.py PortfolioJournal.confirm_contract: a contract is confirmed once per
+    # symbol; another contract id for the same symbol is refused (ContractChanged, the lockout of
+    # the owner's C12), and so is a contract without an id. The control confirms the same id.
+    from tradingbot.ibkr.redact import mask_account
+    from tradingbot.ibkr_orders.caps import PAPER_PORTFOLIO_1
+    from tradingbot.ibkr_orders.portfolio import ContractChanged, PortfolioJournal
+
+    state = _portfolio_journal(tmp_path, mask_account(PAPER))
+    journal = PortfolioJournal(state, PAPER_PORTFOLIO_1, mask_account(PAPER))
+    journal.open()
+    try:
+        tlt = {"symbol": "TLT", "sec_type": "STK", "currency": "USD", "primary_exchange": "NASDAQ",
+               "min_tick": Decimal("0.01")}
+        assert journal.confirm_contract(**tlt, con_id=15547841) == "RECORDED"
+        assert journal.confirm_contract(**tlt, con_id=15547841) == "CONFIRMED"  # the control
+        with pytest.raises(ContractChanged, match="the broker now resolves contract id 15547842"):
+            journal.confirm_contract(**tlt, con_id=15547842)
+        with pytest.raises(ContractChanged, match="no contract id"):
+            journal.confirm_contract(**{**tlt, "symbol": "IEF"}, con_id=0)
+    finally:
+        journal.close()
+
+
+def test_the_portfolio_s_build_record_lives_in_its_own_folder():
+    # runtime/paper.py build_record_path: paper mode checks a build's record before any order
+    # session, in the folder of the experiment it runs. The SAFETY PROPERTY only: the portfolio's
+    # record is in its own folder, paper-runtime-1's in its own, and neither folder is the
+    # other's. What a name paper mode does not run maps to is not pinned (build_broker refuses
+    # such an experiment before any record is read): a later hardening there must not fail here.
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    def folder(name: str) -> Path:
+        return RP.build_record_path(SimpleNamespace(state_dir=Path("/s"),
+                                                    experiment=EXPERIMENTS[name]), "c0ffee").parent
+
+    portfolio, runtime = folder("paper-portfolio-1"), folder("paper-runtime-1")
+    assert portfolio.name == "paper-portfolio-1.evidence"
+    assert runtime.name == "paper-runtime-1.evidence"
+    assert portfolio != runtime
+
+
 # ============================================================ C. locks already pinned elsewhere
 # lock (as it exists on this tree) -> the existing tests that pin it, by module. The census's own
 # tests for each lock are in sections A and B above and in the SDK module.
@@ -647,6 +875,29 @@ EXISTING = {
             "test_only_the_order_package_its_two_scripts_and_the_runtime_paper_module_import_it",
             "test_runtime_execution_core_and_read_only_adapter_do_not_load_the_order_package",
             "test_no_shipped_non_test_file_names_the_order_package_dynamically",
+        ),
+    },
+    # paper-portfolio-1 (#111): routes whose locks the portfolio stack's own tests prove at the
+    # session's or the service's level, beside this census's own rows for each route
+    "portfolio-routes": {
+        "test_pf_rules.py": (
+            "test_the_portfolio_experiment_is_registered_and_the_four_others_keep_their_digests",
+            "test_an_opening_without_a_usable_balance_is_refused",
+            # the guard's CONTRACT_NOT_CONFIRMED: an order for a contract the campaign journal
+            # has not confirmed (the other half of the contract confirmation; not an account lock)
+            "test_an_unconfirmed_contract_is_refused",
+            "test_the_campaign_journal_needs_its_header_s_balance",
+            "test_a_header_without_a_positive_campaign_balance_is_refused",
+        ),
+        "test_pf_route_sdk.py": (
+            "test_an_opening_on_a_balance_out_of_tolerance_or_unread_is_held",
+        ),
+        "test_pf_owner_c7_c12.py": (
+            "test_a_changed_contract_at_a_reconnect_locks_the_service_out",
+        ),
+        "test_pf_binding.py": (
+            "test_every_lock_of_paper_mode_still_binds_the_portfolio_binding",
+            "test_the_build_record_of_the_portfolio_lives_in_its_own_evidence_directory",
         ),
     },
 }

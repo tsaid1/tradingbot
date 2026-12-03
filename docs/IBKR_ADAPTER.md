@@ -20,6 +20,7 @@ positions, and samples a quote.
 | `historical.py` | no | historical-bars request model, closed sets, pacing, bar parsing |
 | `historical_batch.py` | no (lazy) | request file, batch runner and private report behind `scripts/ibkr_historical_bars.py` |
 | `session.py` | **yes** | `IbkrSession` over a deny-by-default `_ReadOnlyClient(EClient)` |
+| `executions_read.py` | **yes** | `ExecutionsReadSession`: the day's executions under one client id, nothing else (section 10) |
 
 ## 1. Install the SDK (not on PyPI, never committed)
 
@@ -706,3 +707,164 @@ PYTHONPATH="$PWD/src" ~/.venvs/tradingbot/bin/python scripts/ibkr_historical_bar
   MIDPOINT, BID and ASK bars, in particular whether -1 ever appears in a price field.
 - Whether TWS answers on the protobuf path only (a text-framed answer fails as `MALFORMED`), and
   whether durations in seconds are calendar or trading time (the window check tolerates both).
+
+## 10. Executions reader (read-only; the first-session package's Part B1)
+
+`scripts/ibkr_paper_executions.py` reads the day's executions of the paper account under the
+**order session's client id**. It exists for one proof, before any paper campaign: that TWS reports
+the owner's **manual** executions to the bot's order client (a sale by hand relies on it). The owner
+runs it himself, on a day he chooses. Nobody else runs it against TWS.
+
+### What it can send, and what it cannot
+
+- `ExecutionsReadSession` (`executions_read.py`) is a separate subclass of `IbkrSession`.
+  `session.py` is unchanged: `ALLOWED_OUT_MESSAGES` and `ALLOWED_CLIENT_METHODS` still refuse the
+  executions request, so the check, the quote-stream check, the bars and the discovery tools cannot
+  send it.
+- The reader has its **own** two sets, written out by value. They are not derived from the base
+  sets, so a later addition to the read-only adapter does not reach the reader.
+  - Outgoing ids, `EXECUTIONS_READ_OUT_MESSAGES`: `START_API` (71) and `REQ_CONFIG` (108), which are
+    exactly what the connect path sends (the SDK's connect, then the read-only check), plus
+    `REQ_EXECUTIONS` (7). Nothing else.
+  - Client methods, `EXECUTIONS_READ_CLIENT_METHODS`: the twenty lifecycle names of the read-only
+    adapter (connect, run, disconnect and the send path), `reqConfigProtoBuf` and
+    `reqExecutionsProtoBuf`. Every other `EClient` method raises `ReadOnlyViolation`.
+  - The wire guard is its own: `_ExecutionsGuardedConnection`. It passes one `API\0` handshake
+    only if it is exactly what the SDK's connect builds: the four prefix bytes, then one
+    length-prefixed frame whose length matches and whose body is the SDK's version range
+    (`v100..226` for ibapi 1052.1). There are no connect options; `setConnectOptions` is denied.
+    A second frame, a framed request, options, another range or a length that does not match is
+    refused. After the handshake it passes only frames whose id is in the reader's set.
+- **It cannot** place, cancel or modify an order. It sends no contract, market-data, account,
+  position or historical request.
+  - The base session's read and quote-stream methods (`resolve_contract`, `quote`, `positions`,
+    `historical_bars`, `open_quote_stream`, `quote_streams`, `close_quote_stream`, …) are refused
+    before anything is sent.
+  - The reader's whole public surface is pinned by value in its tests. Its only allowed methods
+    are `connect`, `disconnect`, `executions` and `threads_alive`, so a public method the base
+    gains later must be classified there.
+- **Every gate of section 4 applies unchanged**: the preflight, the server version, the identity
+  gate (every `managedAccounts` must be exactly the configured account) and the read-only
+  verification.
+  - The last one means **TWS's Read-Only API must be ON while the reader runs.** Order mode needs it
+    OFF, so the owner switches it ON before running the reader and OFF again before the service's
+    next start. Either mistake fails closed: the reader refuses, or the order session's start
+    refuses.
+- **Its constructor validates the connection config again.** It runs `validate_config` over the
+  config's own fields, before anything else. The base constructor checks only the type and the
+  mode. A config built by hand in-process (a live-style account, a live port, a non-loopback host,
+  any other rule broken, or another class) is refused with `SessionStateError`.
+- **The request is the order session's.** The filter is an `ExecutionFilter` with the account code
+  and nothing else, built through the SDK's `createExecutionRequestProto` (on the wire: `clientId` 0
+  and `acctCode`). The reader uses the same client id. A test drives both sessions on the fake and
+  compares the two frames field by field, the request id apart. Request ids start at 1,900,000,000,
+  as in the order session, so no order id can be mistaken for one.
+- **What it keeps.** It keeps only the rows of its own request, each reduced to seven fields: the
+  execution id, its time, the contract id, the side (`BOT` / `SLD`), the quantity, and the
+  execution's own client id and order id. It never keeps a price, an order reference, a symbol or
+  the account. A repeated execution id is kept once. A row of its request naming another account
+  poisons the session.
+  - The execution's own client id and order id go beyond the fields the review's pin 3 lists
+    (execution id, time, contract id, side, quantity). They are the proof's evidence: they show
+    whether an execution was placed by hand.
+- **What it ignores.** A master client receives every client's order and execution traffic live.
+  The reader ignores all of it: open orders, order statuses, completed orders, commission reports,
+  bound orders, and executions it did not ask for (live ones, or another request id). They are not
+  stored, not printed and not an error.
+  - **An unasked row naming another account is ignored here, not poisoning.** The order session
+    poisons itself on such a row; the reader does not.
+  - That is right for this tool. The review's pin 5 asks for every unasked callback to be ignored,
+    and the reader reports only the rows of its own request, each checked against the account (a
+    foreign row there fails the read). The identity gate (exactly one managed account, the
+    configured one) also makes a foreign row impossible on a single-account login.
+
+### Its one config
+
+`--order-config` (required) names the **order session's** private config: the file the service's
+paper mode names, for example `~/.config/tradingbot/ibkr/paper_orders.toml`. The file goes through
+the two checks the order loader itself applies to its connection part:
+
+1. `read_private_toml`: owner-only, mode 0600, a regular file, not a symlink.
+2. `validate_config` on the connection keys: mode `"paper"`, a loopback host, a paper port, client id
+   1..2^31-1, a paper-style account, `read_only_check = "config-read"`.
+
+A file with no `orders` entry is refused, so the read-only `paper.toml` cannot stand in for it.
+Nothing but the connection keys is read from the file: no order key's value is used, printed or
+stored.
+
+The script does not import the order package. The lock tests in
+`test_ibkr_paper_disabled_by_default.py` pin who may import it, and they are unchanged. It therefore
+does not make the order loader's order-only checks:
+- the experiment's name;
+- the state directory;
+- unknown keys;
+- the stage-3 allowance.
+
+None of them bears on the client id or on the read. A test pins that, for the same file, the
+reader's connection equals the order loader's `connection`, the client id included.
+
+### Run it (only the owner, on a day with no campaign session, the service stopped)
+
+```sh
+cd <worktree>
+PYTHONPATH="$PWD/src" ~/.venvs/tradingbot/bin/python scripts/ibkr_paper_executions.py \
+    --order-config ~/.config/tradingbot/ibkr/paper_orders.toml [--timeout 10]
+```
+
+- **Usage rule:**
+  - Run it only on a day with no campaign session.
+  - Stop the service first: two clients cannot hold one client id.
+  - Never start the service while the reader is connected. A connected reader makes the
+    service's start, or its reconnect, fail on the duplicate client id.
+- **Client id already in use** (TWS error 326): the reader exits 1 with "the service is running: stop
+  it". It never retries with another id, because another id shows another client's view.
+- **Output** (invented values; the account is masked; never a price):
+
+  ```text
+  executions reader: account DU…01, client id 23 (the order config's: the order session's client id)
+  execution 1: exec_id=0000aaaa.00000001.01.01 time="20261203 10:00:01 US/Eastern" con_id=100000123 side=BOT quantity=1 client_id=0 order_id=0
+  execution 2: exec_id=0000aaaa.00000002.01.01 time="20261203 10:02:13 US/Eastern" con_id=100000123 side=SLD quantity=1 client_id=0 order_id=0
+  executions: 2 today, as TWS reports them to client id 23 (repeated execution ids ignored: 0)
+  ```
+
+  For an order placed by hand in TWS, `client_id=0 order_id=0` is what is **expected** (such an
+  order belongs to no API client), not what is known: the fake shows it, TWS has not yet. The owner
+  records whatever TWS shows. An execution the bot placed shows the order config's client id and
+  its order id.
+- **The proof's criterion:** both manual execution ids appear in the read.
+- **Check the client id.** The header prints the client id the reader connected with. Compare it
+  with the client id the service's paper mode uses. An older order config (an earlier
+  experiment's) reads correctly but proves the wrong thing.
+- **If the manual executions do not appear: stop.** Do not change TWS's "Master API client ID" to
+  make them appear. Making the order client the master changes what the order session receives in
+  production: every client's and every manual order's live traffic. That is the first-session
+  package's decision, taken before the proof.
+- **The proof counts only under the campaign's own TWS settings.** That means the Master API client
+  ID above all, set as the campaign will run and not changed for the read alone. The one exception
+  is Read-Only API, which is ON for the read (above).
+  - The owner records the settings at the read: Read-Only API, the Master API client ID, and the
+    TWS version.
+- **Exit codes:**
+  - 0: the read completed, also with zero executions.
+  - 1: the connection, the identity gate, the read-only check, the request or the cleanup failed
+    (error 326 included).
+  - 2: bad arguments or a refused config. Nothing is connected.
+- It writes nothing: no journal, state, report or counter, and it takes no output path.
+
+### What only a real TWS can show
+
+- Whether TWS's **Read-Only API** setting admits the executions request. It is a read, but no test
+  can show what TWS does. If TWS refuses it, the reader exits 1 with the broker's error code, and
+  Part B1 cannot be shown this way.
+- What a manual execution's **client id and order id** look like. The fake reports 0 and 0; TWS may
+  report other values for an order placed by hand. The owner records what TWS shows.
+- Whether a client that is not the master client receives manual executions in its executions
+  request at all. That is the question Part B1 answers.
+- How TWS refuses a client id in use. It is expected to send error 326 and then close the socket. If
+  the close reaches the adapter before the error is decoded, the reader reports a connection failure
+  with a hint to stop the service instead of the 326 words. It exits 1 either way.
+- The reader shows the **request** path only: the day's executions as they are answered to an
+  executions request. It does not show live pushes (`execDetails` arriving while connected).
+  - **The request path is what the proof needs.** The settlement of a sale by hand relies on a
+    restart of the service in the same session, which asks for the day's executions again (TWS
+    reports the current day's executions only). This is the portfolio review's decision.
