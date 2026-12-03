@@ -3,7 +3,8 @@
 ``mode = "mock"`` (an invented market) or ``mode = "shadow"`` (real read-only IBKR paper quotes;
 nothing is ever sent to a broker but the read-only adapter's market-data and read requests).
 ``mode = "paper"`` (NOT authorized to run; the owner approves each session) places the orders of
-ONE named paper experiment, paper-runtime-1, on the paper account (docs/RUNTIME.md).
+ONE named paper experiment on the paper account, paper-runtime-1 or paper-portfolio-1, as the
+private order config names it (docs/RUNTIME.md).
 
     PYTHONPATH=src python scripts/run_service.py --config path/to/runtime.toml
     PYTHONPATH=src python scripts/run_service.py --config runtime.toml --once  # not paper
@@ -29,6 +30,18 @@ sys.dont_write_bytecode = True
 from tradingbot.execution.coordinator import ExecutionStoreLocked
 from tradingbot.runtime.app import build_service, with_replay_source
 from tradingbot.runtime.config import DEFAULT_CONFIG_PATH, ConfigError, load_config
+
+
+def running_banner(config, service) -> str:
+    """The line printed when the service starts its cycles. In paper mode it names the experiment
+    the binding serves (``service.broker.experiment``, the caps of the session already built), so
+    a paper-portfolio-1 session never announces paper-runtime-1."""
+    if config.mode == "paper":
+        what = f"ORDERS on the paper account of experiment {service.broker.experiment.name}"
+    else:
+        what = {"shadow": "simulated fills at read-only real quotes"}.get(config.mode,
+                                                                          "simulated broker")
+    return f"service running ({config.mode} mode: {what}); heartbeat at {config.heartbeat_file}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -90,11 +103,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         else:
-            what = {"shadow": "simulated fills at read-only real quotes",
-                    "paper": "ORDERS on the paper account of experiment paper-runtime-1"}.get(
-                config.mode, "simulated broker")
-            print(f"service running ({config.mode} mode: {what}); heartbeat at "
-                  f"{config.heartbeat_file}", flush=True)
+            print(running_banner(config, service), flush=True)
             service.run_forever(stop=lambda: stopping["flag"])
     except Exception as exc:  # noqa: BLE001 - an unhandled fault exits non-zero
         print(f"unhandled fault: {type(exc).__name__}", file=sys.stderr)

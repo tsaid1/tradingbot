@@ -190,16 +190,18 @@ def test_a_listing_that_cannot_be_read_makes_the_attribution_wait(tmp_path, monk
         assert K.requests(run)[-1]["status"] == "APPLIED"
 
 
-# ---------------------------------------------------------------- 7: the flat skip on an agreed ledger
+# ---------------------------------------------------------------- 7: the flat skip (now fresh)
 @pytest.mark.parametrize("agreed", [True, False], ids=["agreed", "the ledger disagreed"])
-def test_a_flat_idea_s_stop_skips_the_checks_only_on_an_agreed_ledger(tmp_path, monkeypatch,
-                                                                     agreed):
+def test_a_flat_idea_s_stop_is_judged_whatever_the_last_record_says(tmp_path, monkeypatch,
+                                                                    agreed):
     # B is flat in the ledger (made so: a ledger that is flat and WRONG while the broker still
-    # holds B's shares) and every quote is stale. When the last reconciliation found the ledger
-    # and the broker agreeing, the stop's cancel skips the checks (it goes); when it did not, the
-    # cancel is judged as before and the stale quote keeps the stop.
+    # holds B's shares) and every quote is stale. Round 4 skipped the checks when the last
+    # reconciliation had found the ledger and the broker agreeing; since the review's round 5 the
+    # comparison is fresh, made at the cancel (tests/test_pf_before_campaign.py, item 2), so
+    # whatever the last record says the cancel is judged and the stale quote keeps the stop.
     from datetime import UTC, datetime
 
+    from test_pf_before_campaign import sync_reads
     from test_pf_stale_before_stop_cancel import _invented_ages
 
     from tradingbot.execution.broker import BrokerError
@@ -218,14 +220,11 @@ def test_a_flat_idea_s_stop_skips_the_checks_only_on_an_agreed_ledger(tmp_path, 
         if not agreed:
             run.service.store.put(RP.RECONCILED_KEY, {**last, "clean": False},
                                   datetime.now(UTC))
+        sync_reads(run)
         _invented_ages(run, [60.0])
-        if agreed:
+        with pytest.raises(BrokerError, match=PB.STALE_AT_CANCEL):
             run.broker.cancel(pos.stop_ref)
-            assert not run.tws.orders[stop].working
-        else:
-            with pytest.raises(BrokerError, match=PB.STALE_AT_CANCEL):
-                run.broker.cancel(pos.stop_ref)
-            assert run.tws.orders[stop].working
+        assert run.tws.orders[stop].working
 
 
 # ---------------------------------------------------------------- 8: no quote recorded refuses

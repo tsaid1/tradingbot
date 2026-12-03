@@ -129,12 +129,11 @@ def test_a_cancel_for_an_idea_already_flat_is_never_kept_by_the_check(tmp_path, 
         stop = next(p for p in protective(run, ref) if p[0] == "STP")
         store = run.service.coordinator.store
         pos = next(p for p in store.positions() if (p.stop_ref or "").startswith(f"{ref}."))
-        if flat:
-            real = store.positions
-            monkeypatch.setattr(store, "positions", lambda *a, **k: [
-                p.model_copy(update={"quantity": 0}) if p.idea_id == pos.idea_id else p
-                for p in real(*a, **k)])
-        assert RP.idea_flat(run.service.coordinator, pos.stop_ref, run.service.store) is flat
+        if flat:  # flat everywhere: the ledger, the broker's position and the campaign journal
+            from test_pf_before_campaign import make_flat, sync_reads
+            make_flat(run, monkeypatch, pos.idea_id, broker=True, journal=True)
+            sync_reads(run)
+        assert RP.idea_flat(run.service.coordinator, run.broker, pos.stop_ref) is flat
         _invented_ages(run, [60.0])
         if flat:
             run.broker.cancel(pos.stop_ref)

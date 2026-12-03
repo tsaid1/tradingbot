@@ -404,6 +404,41 @@ def size_idea(rules: PortfolioRules, *, balance: Decimal, entry: Decimal, stop: 
     return max(min(bounds.values()), 0), bounds
 
 
+FRAME_CEILING = "PORTFOLIO_FRAME_ABOVE_CEILING"
+
+
+def frame_ceiling(rules: PortfolioRules, campaign_balance: Decimal) -> Decimal:
+    """THE REVIEW'S C11, the hard ceiling of ONE frame at the wire: its notional (quantity times its
+    own price: a limit's limit, a stop's stop) at most the GROSS limit widened by the balance
+    tolerance, against the campaign's balance fixed in the journal's header at its start:
+    ``gross_fraction * (1 + balance_tolerance) * campaign_balance``. The rules bound every BUY far
+    below it: an opening or an addition at most ``idea_notional_fraction`` of a balance read within
+    ``balance_tolerance`` of the campaign's; a SELL never exceeds what is held, and what is held was
+    bought within ``family_notional_fraction`` of such a balance, so a SELL reaches it only at a
+    price that many times the entry (``(1 + tol) * gross / ((1 + tol) * family)``)."""
+    return rules.gross_fraction * (1 + rules.balance_tolerance) * campaign_balance
+
+
+def frame_ceiling_problem(order_type: str, quantity, price, rules: PortfolioRules,
+                          campaign_balance: Decimal | None) -> str | None:
+    """Why ONE frame may not leave (``FRAME_CEILING``), or None (``frame_ceiling``). Fails closed:
+    no campaign balance, or a quantity or price that cannot be read or is not positive."""
+    if campaign_balance is None or campaign_balance <= 0:
+        return f"{FRAME_CEILING}: the campaign's balance is not known, so no frame may leave"
+    try:
+        q, px = Decimal(str(quantity)), Decimal(str(price))
+    except (InvalidOperation, TypeError, ValueError):
+        return f"{FRAME_CEILING}: the frame's quantity or price cannot be read"
+    if q <= 0 or px <= 0:
+        return f"{FRAME_CEILING}: the frame has no positive quantity and price"
+    ceiling = frame_ceiling(rules, campaign_balance)
+    if q * px > ceiling:
+        return (f"{FRAME_CEILING}: {order_type} for {q} at {px} is a notional of {q * px}, above "
+                f"the frame's ceiling of {ceiling} (the gross limit with the balance tolerance, "
+                "against the campaign's balance)")
+    return None
+
+
 def runaway_problem(rules: PortfolioRules, submitted_at: Sequence[str],
                     at: datetime) -> str | None:
     """THE RUNAWAY STOP (not a submission cap): one more submission at ``at`` would make more than
@@ -429,6 +464,7 @@ def runaway_problem(rules: PortfolioRules, submitted_at: Sequence[str],
     return None
 
 
-__all__ = ["BALANCE_OUT_OF_TOLERANCE", "BALANCE_UNKNOWN", "RISK_UNDEFINED", "RUNAWAY", "SIZE_ZERO",
-           "ContractChanged", "PortfolioJournal", "balance_problem", "init_portfolio_journal",
-           "runaway_problem", "size_idea"]
+__all__ = ["BALANCE_OUT_OF_TOLERANCE", "BALANCE_UNKNOWN", "FRAME_CEILING", "RISK_UNDEFINED",
+           "RUNAWAY", "SIZE_ZERO", "ContractChanged", "PortfolioJournal", "balance_problem",
+           "frame_ceiling", "frame_ceiling_problem", "init_portfolio_journal", "runaway_problem",
+           "size_idea"]
