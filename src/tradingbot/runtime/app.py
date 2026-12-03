@@ -17,11 +17,19 @@ from tradingbot.execution.shadow_broker import ShadowStartRefused, build_shadow_
 from tradingbot.execution.sim_broker import SimBroker
 from tradingbot.models import AssetClass, Instrument
 from tradingbot.runtime import paper
-from tradingbot.runtime.config import ConfigError, ReplaySourceConfig, RuntimeConfig
+from tradingbot.runtime.config import (
+    DELIVERY_FORMAT,
+    ConfigError,
+    ReplaySourceConfig,
+    RuntimeConfig,
+    delivery_write_path_problem,
+)
 from tradingbot.runtime.mapping import FamilyMapping, MappingPolicy
 from tradingbot.runtime.notify import ChannelContext, Notifier, build_channels
+from tradingbot.runtime.operator_lines import OperatorLineSource
 from tradingbot.runtime.service import SHADOW_CANDIDATE_REFUSED, RuntimeService
 from tradingbot.runtime.sources import (
+    DeliveryFileSource,
     FileTokenStore,
     HttpTransport,
     ReplayFileSource,
@@ -61,6 +69,18 @@ def build_source(
     if isinstance(src, ReplaySourceConfig):
         if not src.file.exists():
             raise ConfigError(f"replay file not found: {src.file}")
+        if src.format == DELIVERY_FORMAT:  # the collector's handoff (DECIDED 76): always private
+            if config.mode != paper.PAPER_MODE:  # paper mode only (DECIDED 78)
+                raise ConfigError(f"the {DELIVERY_FORMAT} source runs in paper mode only")
+            problem = delivery_write_path_problem(config)  # again, for a config built around
+            if problem:  # the parser (C5)
+                raise ConfigError(problem)
+            return DeliveryFileSource(src.file, store, clock=clock,
+                                      expected_author_id=src.expected_author_id)
+        if config.mode == paper.PAPER_MODE \
+                and paper.instructions(config) == paper.INSTRUCTIONS_OPERATOR:
+            # an operator session: the one writer's chain, read private (runtime.operator_lines)
+            return OperatorLineSource(src.file, store, clock=clock)
         return ReplayFileSource(
             src.file,
             store,
@@ -111,6 +131,9 @@ def shadow_watch_list(config: RuntimeConfig) -> list[Instrument]:
 
 SHADOW_MARKER = "shadow_state_dir"
 PAPER_MARKER = "paper_state_dir"
+# One kind of instruction line per state directory (the interpreter's book, the cursor and the
+# journal of an operator session are never a live session's): set by an operator session.
+OPERATOR_MARKER = "paper_operator_state_dir"
 
 
 def _check_state_dir_mode(config: RuntimeConfig, store: RuntimeStore) -> None:
@@ -130,6 +153,15 @@ def _check_state_dir_mode(config: RuntimeConfig, store: RuntimeStore) -> None:
         raise ConfigError("this state_dir was used in mock mode; give shadow mode its own")
     if config.mode == "mock" and marked:
         raise ConfigError("this state_dir was used in shadow mode; give mock mode its own")
+    if config.mode == paper.PAPER_MODE:
+        operator = paper.instructions(config) == paper.INSTRUCTIONS_OPERATOR
+        operator_marked = store.get(OPERATOR_MARKER) is not None
+        if operator and paper_marked and not operator_marked:
+            raise ConfigError("this state_dir was used by a paper session acting on live lines; "
+                              "give a session of operator-authored lines its own")
+        if not operator and operator_marked:
+            raise ConfigError("this state_dir was used by a paper session acting on "
+                              "operator-authored lines; give a session of live lines its own")
 
 
 def build_service(
@@ -167,10 +199,13 @@ def build_service(
     if config.mode == "mock":
         broker = SimBroker(config.broker_db, account=config.mock.account, clock=clock)
     elif config.mode == paper.PAPER_MODE:
+        delivery = getattr(config.source, "format", None) == DELIVERY_FORMAT  # (C5)
         try:
             broker = paper.build_broker(config.paper.order_config,
                                         state_dir=config.paths.state_dir,
-                                        session_factory=session_factory)
+                                        session_factory=session_factory,
+                                        refuse_inside=config.source.file.parent if delivery
+                                        else None)
         except paper.PaperStartRefused as exc:
             raise ConfigError(f"paper mode: {exc}") from None
     else:
@@ -202,4 +237,6 @@ def build_service(
         store.put(SHADOW_MARKER, True, service.clock())
     if config.mode == paper.PAPER_MODE:
         store.put(PAPER_MARKER, True, service.clock())
+        if paper.instructions(config) == paper.INSTRUCTIONS_OPERATOR:
+            store.put(OPERATOR_MARKER, True, service.clock())
     return service

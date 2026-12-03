@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -41,7 +42,7 @@ from typing import Protocol, runtime_checkable
 from pydantic import ValidationError
 
 from tradingbot.runtime.store import RuntimeStore
-from tradingbot.source_events import Provenance, SourcePost
+from tradingbot.source_events import Provenance, SourcePost, snowflake_time
 
 Clock = Callable[[], datetime]
 
@@ -256,6 +257,452 @@ class ReplayFileSource:
         update = self._pending.pop(post)
         state = {**self._state(), **{k: v for k, v in update.items() if k == "next_line"}}
         self.store.put_source_state(self.name, state, self.clock())
+
+
+# ============================================================================= the collector's handoff
+
+# The S&P 500 record's collector (``eval_tools/sp500/collect.py`` in the workspace, outside this
+# repository) is the ONE reader of the publisher's timeline: through ``XTimelineSource`` it writes
+# each delivered post version ONCE, with this machine's receipt time, to its private delivery file
+# (JSONL, 0600 in a 0700 folder), the owner's sealed review's input. Its ordinary handoff: a
+# ``POST`` line per version, plus the event lines below. Paper mode may FOLLOW that file
+# (``format = "sp500_delivery"``, DECIDED 76) instead of a second reader of the timeline.
+DELIVERY_EVENT_KINDS = frozenset({"START_POINT", "START", "STOP", "GAP", "GAP_END"})
+# A delivery line carries no author id, only the collector's author check (``author_verified``).
+DELIVERY_AUTHOR_VERIFIED = "VERIFIED_BY_THE_DELIVERY"
+DELIVERY_AUTHOR_NOT_VERIFIED = "NOT_VERIFIED_BY_THE_DELIVERY"
+# The collector's three checks of a version, each written as JSON true or false (``post_line``).
+# Anything else (1, "true", null, a missing key) is not the collector's word: the line stops the
+# source (the review of 1a02580, F1 and C1: "true" or 1 must never read as "not a repost").
+DELIVERY_FLAGS = ("author_verified", "text_complete", "is_repost")
+
+
+# THE POST ID'S OWN TIME (C6; the review of 1a02580, F3). An X post id is a snowflake: it carries
+# the moment X created that version, to the millisecond (``snowflake_time``). Revision 1: its id's
+# time is its publication; an edit: its root's id is the publication and its own id the edit. X's
+# ``created_at``, from which the collector takes those times, is the id's time cut to the second,
+# so an honest line differs by less than 1 s. A line whose times differ from its ids' by more than
+# this tolerance is not trusted (a collector defect could write the receipt or the edit time into
+# ``published_at`` and make a late post look fresh): the source stops at it. Whatever the
+# tolerance, a re-dated post can look at most that much younger than it is, so 2 s bounds what the
+# 90-second rule can be misled by to 2.2%. PROPOSED by DLV2; the owner's number in the end.
+DELIVERY_ID_TIME_TOLERANCE_SECONDS = 2.0
+
+
+def id_time_problem(post: SourcePost) -> str | None:
+    """Why ``post``'s times disagree with its ids' own times (C6), as a code, or None."""
+    if post.revision == 1:
+        pairs = [("post_id", post.post_id, post.published_at)]
+    else:
+        pairs = [("source_id", post.source_id, post.published_at),
+                 ("post_id", post.post_id, post.revised_at)]
+    for name, pid, when in pairs:
+        if when is None:
+            return "EDIT_WITHOUT_REVISED_AT"
+        if not (pid.isascii() and pid.isdigit()):
+            return f"ID_NOT_A_SNOWFLAKE:{name}"
+        off = (snowflake_time(pid) - when).total_seconds()
+        if abs(off) > DELIVERY_ID_TIME_TOLERANCE_SECONDS:
+            return f"ID_TIME_MISMATCH:{name}:{off:+.3f}s"
+    return None
+
+
+class DeliveryLineError(ValueError):
+    """A delivery line that is not the collector's: ``code`` says why, by field name only (never
+    a value of the line)."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def delivery_post(record: dict, *, expected_author_id: str | None) -> SourcePost:
+    """One ``POST`` line of the collector's delivery file as the ``SourcePost`` its source built
+    before writing it: the version's ``post_id``, its root ``source_id``, the ``revision``,
+    ``published_at`` (the ORIGINAL publication, also for an edit), ``revised_at`` and the
+    collector's ``received_at`` travel unchanged. ``verified_author`` is the collector's author
+    check; a verified post carries ``expected_author_id`` (the publisher's), an unverified one a
+    fixed code (the gateway blocks it on ``verified_author``). The three checks
+    (``DELIVERY_FLAGS``) must be real booleans, and the times must agree with the ids' own
+    (``id_time_problem``). Raises on a missing or invalid field (the caller stops the source)."""
+    for key in DELIVERY_FLAGS:
+        if type(record.get(key)) is not bool:  # missing, null, 1, "true": not the collector's
+            raise DeliveryLineError(f"NOT_A_BOOLEAN:{key}")
+    post = _delivery_source_post(record, expected_author_id=expected_author_id)
+    problem = id_time_problem(post)
+    if problem is not None:
+        raise DeliveryLineError(problem)
+    return post
+
+
+def _delivery_source_post(record: dict, *, expected_author_id: str | None) -> SourcePost:
+    verified = record["author_verified"]
+    author = (expected_author_id or DELIVERY_AUTHOR_VERIFIED) if verified \
+        else DELIVERY_AUTHOR_NOT_VERIFIED
+    return SourcePost.model_validate({
+        "source_id": record["source_id"], "post_id": record["post_id"],
+        "revision": record["revision"], "author_id": author, "verified_author": verified,
+        "text": record["text"], "text_complete": record["text_complete"],
+        "is_repost": record["is_repost"], "published_at": record["published_at"],
+        "revised_at": record["revised_at"], "received_at": record["received_at"],
+        "provenance": Provenance.LIVE_API_USER_CONTEXT,
+        "conversation_id": record.get("conversation_id"),
+        "links": record.get("links") or [], "media": record.get("media") or []})
+
+
+# When the delivery source stops following its file (the before-session items of the review of
+# 1a02580): the alert kind of the plain-words condition (raised by the service, kept open while the
+# stop lasts), and the journal events of a stop and of its end (one each per stop, across restarts).
+DELIVERY_SOURCE_STOPPED = "DELIVERY_SOURCE_STOPPED"
+DELIVERY_SOURCE_RESUMED = "DELIVERY_SOURCE_RESUMED"
+DELIVERY_STOPPED_KEY = "DELIVERY:STOPPED"
+DELIVERY_STOPPED_TITLE = "Delivery file: the runtime stopped reading posts"
+# THE CAPS (C4). A line: the longest post the model accepts is 20,000 characters, at most about
+# 120,000 bytes once written as JSON (4 bytes a character in UTF-8, 6 for an escaped control
+# character), plus its other fields; 256 KiB leaves twice that. The file: it is read, hashed and
+# parsed whole at every poll; 16 MiB is about 9,700 lines of 1.7 KB, and a poll over a full 16 MiB
+# file of invented lines took about 60 ms on the owner's machine (DLV2, 3 December 2026).
+DELIVERY_MAX_LINE_BYTES = 256 * 1024
+DELIVERY_MAX_FILE_BYTES = 16 * 1024 * 1024
+# Every stop leaves the same facts true; the message names the file, the line and what happened.
+DELIVERY_UNCHANGED = ("The runtime stopped following the file: no further post is read from it, "
+                      "nothing already decided is undone, and positions and their exits at the "
+                      "broker are unchanged.")
+
+
+# THE COLLECTOR'S OWN LINES (C3): every event line is journaled once, by its line number, with its
+# codes, times and counts only (``DELIVERY_COLLECTOR_EVENT``); the collector's state they show is
+# named as a condition while it lasts: stopped (a STOP after its last START, or no START at all),
+# its reads failing (a GAP not yet followed by a GAP_END), or running in test mode (invented
+# posts). A stopped collector no longer looks like "no posts".
+DELIVERY_COLLECTOR_EVENT = "DELIVERY_COLLECTOR_EVENT"
+DELIVERY_COLLECTOR_STOPPED = "DELIVERY_COLLECTOR_STOPPED"
+DELIVERY_COLLECTOR_GAP = "DELIVERY_COLLECTOR_GAP"
+DELIVERY_COLLECTOR_TEST_MODE = "DELIVERY_COLLECTOR_TEST_MODE"
+# The fields of each event line that are journaled (the collector's ``set_start`` and ``run``).
+_COLLECTOR_FIELDS = ("at", "code", "from", "to", "retry_after", "test", "mode", "since_id_set",
+                     "cadence_regular_seconds", "cadence_outside_seconds", "tool_version")
+_CODE_LIKE = re.compile(r"^[A-Za-z0-9_:.+/-]{0,64}$")  # codes and times: no space, no sentence
+
+
+def _code_only(value):
+    """A journaled value: a number, a boolean, null, or a short code or time; anything else (a
+    line is not trusted to carry only codes) is replaced, never copied."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str) and _CODE_LIKE.match(value):
+        return value
+    return "<not a code>"
+
+
+def collector_fields(record: dict) -> dict:
+    """An event line's journaled fields (codes, times and counts only)."""
+    return {"kind": _code_only(record.get("kind")),
+            **{k: _code_only(record[k]) for k in _COLLECTOR_FIELDS if k in record}}
+
+
+def collector_conditions(events: list[tuple[int, dict]], path: Path) -> dict:
+    """The collector's state as its event lines show it, as plain-words conditions."""
+    out: dict[str, tuple[str, str, str]] = {}
+    runs = [(i, r) for i, r in events if r.get("kind") in ("START", "STOP")]
+    starts = [(i, r) for i, r in runs if r.get("kind") == "START"]
+    gaps = [(i, r) for i, r in events if r.get("kind") in ("GAP", "GAP_END")]
+    unchanged = ("The runtime keeps reading the file; positions and their exits at the broker are "
+                 "unchanged.")
+    if not runs:
+        out["DELIVERY:COLLECTOR_STOPPED"] = (
+            DELIVERY_COLLECTOR_STOPPED, "S&P 500 collector: not delivering",
+            (f"The delivery file {path} holds no START line: the S&P 500 collector has not "
+             "started delivering to it, so no post can reach this paper session. A collector "
+             f"that is not running is not \"no posts\". {unchanged} Start the collector, or end "
+             "the session."))
+    elif runs[-1][1].get("kind") == "STOP":
+        i, r = runs[-1]
+        f = collector_fields(r)
+        out["DELIVERY:COLLECTOR_STOPPED"] = (
+            DELIVERY_COLLECTOR_STOPPED, "S&P 500 collector: stopped",
+            (f"The S&P 500 collector stopped delivering at {f.get('at')} (code {f.get('code')}; "
+             f"line {i + 1} of the delivery file {path}). No post published since can reach this "
+             "paper session until the collector starts again: a stopped collector is not \"no "
+             f"posts\". {unchanged} Start the collector again, or end the session."))
+    if gaps and gaps[-1][1].get("kind") == "GAP":
+        i, r = gaps[-1]
+        f = collector_fields(r)
+        out["DELIVERY:COLLECTOR_GAP"] = (
+            DELIVERY_COLLECTOR_GAP, "S&P 500 collector: its reads are failing",
+            ("The S&P 500 collector's reads of the timeline have been failing since "
+             f"{f.get('at')} (code {f.get('code')}; its last good read {f.get('from')}; line "
+             f"{i + 1} of the delivery file {path}). Posts published meanwhile reach this paper "
+             "session late or not at all, and a post read more than 90 seconds after its "
+             f"publication is refused as stale. {unchanged} Check the collector (its allowance, "
+             "its credentials, the rate limit), or end the session."))
+    if starts and starts[-1][1].get("test") is True:
+        i, r = starts[-1]
+        f = collector_fields(r)
+        out["DELIVERY:COLLECTOR_TEST"] = (
+            DELIVERY_COLLECTOR_TEST_MODE, "S&P 500 collector: TEST MODE",
+            (f"The S&P 500 collector writing the delivery file {path} started in TEST MODE at "
+             f"{f.get('at')} (line {i + 1}): its posts are invented, not the publisher's, and "
+             "this paper session acts on them like any other. End the session unless it is a "
+             "rehearsal."))
+    return out
+
+
+class DeliveryStop(Exception):
+    """The delivery source stops at ``line`` (1-based) for ``code``; ``message`` says it in plain
+    words for the owner (the file, the line, what happened, what the runtime did, what to do;
+    never a value of a line)."""
+
+    def __init__(self, code: str, line: int, message: str):
+        super().__init__(f"{code} at line {line}")
+        self.code, self.line, self.message = code, line, message
+
+
+class DeliveryFileSource(ReplayFileSource):
+    """The collector's delivery file, followed as it grows (paper mode's handoff, DECIDED 76).
+
+    The replay file's rules, unchanged: read only while it is the user's own regular file, no
+    symlink, not readable by others (``read_private_file``, at every poll; refused otherwise and
+    nothing read), the cursor the number of lines consumed, committed post by post, a malformed
+    line stops the source. In addition: only ``POST`` lines are posts (the collector's event lines
+    are skipped); an unterminated last line is a write in progress and is not read yet; a version
+    whose ``post_id`` is already on an earlier line is skipped (the first line wins, the
+    collector's own rule), so a version delivered twice is passed on once. Posts are live
+    (``LIVE_API_USER_CONTEXT``): the service decides at its own clock, the 90-second rule on the
+    publication time. Reads that one file only.
+
+    THE CONSUMED PREFIX (C2): with each committed post the source's own state keeps the bytes
+    consumed so far (``consumed_bytes``: the file up to the end of that post's line) and their
+    SHA-256 (``consumed_sha256``). At every poll, before anything is read, the file must still
+    begin with exactly those bytes: a file shortened, rotated or replaced (``FILE_SHRUNK``,
+    ``FILE_REWRITTEN``) stops the source, as does a state that records lines read without their
+    bytes (``STATE_WITHOUT_PREFIX``). A STOP raises ``SourceError`` at every poll while it lasts
+    and names a plain-words condition (``alert_conditions``, alerted by the service at once); it is
+    journaled once (``DELIVERY_SOURCE_STOPPED``), and its end too (``DELIVERY_SOURCE_RESUMED``)."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        store: RuntimeStore,
+        *,
+        clock: Clock | None = None,
+        expected_author_id: str | None = None,
+        name: str = "sp500_delivery",
+    ):
+        super().__init__(path, store, clock=clock, expected_author_id=expected_author_id,
+                         provenance=Provenance.LIVE_API_USER_CONTEXT, name=name, private=True)
+        self.realtime = True
+        self._stopped: DeliveryStop | None = None  # the stop found at the last poll
+        self._collector: dict[str, tuple[str, str, str]] = {}  # as its lines showed it (C3)
+
+    # ------------------------------------------------------------------ conditions
+    def alert_conditions(self) -> dict[str, tuple[str, str, str]]:
+        """The conditions true at the last poll, in plain words (``RuntimeService`` alerts them):
+        the collector's state as its lines show it (C3) and this source's own stop."""
+        out = dict(self._collector)
+        if self._stopped is not None:
+            out[DELIVERY_STOPPED_KEY] = (DELIVERY_SOURCE_STOPPED, DELIVERY_STOPPED_TITLE,
+                                         self._stopped.message)
+        return out
+
+    def _note_collector(self, events: list[tuple[int, dict]], seen: int) -> None:
+        """C3: each of the collector's event lines journaled once (by its line number, also across
+        restarts: ``events_journaled`` in the source's state), and its state named."""
+        state = self._state()
+        done = int(state.get("events_journaled", 0))
+        now = self.clock()
+        for index, record in events:
+            if index >= done:
+                fields = collector_fields(record)
+                self.store.event(now, DELIVERY_COLLECTOR_EVENT, file=str(self.path),
+                                 line=index + 1, kind=fields.pop("kind"), fields=fields)
+        if seen > done:
+            self.store.put_source_state(self.name, {**state, "events_journaled": seen}, now)
+        self._collector = collector_conditions(events, self.path)
+
+    def _stop(self, stop: DeliveryStop) -> None:
+        self._stopped = stop
+        state = self._state()
+        recorded = {"code": stop.code, "line": stop.line}
+        if state.get("stopped") != recorded:  # journaled once per stop, also across restarts
+            now = self.clock()
+            self.store.event(now, DELIVERY_SOURCE_STOPPED, file=str(self.path), **recorded)
+            self.store.put_source_state(self.name, {**state, "stopped": recorded}, now)
+
+    def _resume(self) -> None:
+        self._stopped = None
+        state = self._state()
+        if state.get("stopped") is not None:
+            now = self.clock()
+            self.store.event(now, DELIVERY_SOURCE_RESUMED, file=str(self.path),
+                             was=state["stopped"])
+            self.store.put_source_state(
+                self.name, {k: v for k, v in state.items() if k != "stopped"}, now)
+
+    # ------------------------------------------------------------------ reading
+    def poll(self) -> list[SourcePost]:
+        """C4: a bad line hands out the valid posts before it, then stops the source (the next
+        poll raises); EVERY exception becomes this source's own ``SourceError`` and a stop."""
+        state = self._state()
+        try:
+            items, events, seen, bad = self._scan(state)
+        except SourceError:  # the owner-only rule, an unreadable file: refused, nothing read
+            self._pending.reset([])
+            raise
+        except DeliveryStop as stop:
+            self._halt_reading(stop)
+        except Exception as exc:  # noqa: BLE001 - every exception is this source's own (C4)
+            line = int(state.get("next_line", 0)) + 1
+            self._halt_reading(DeliveryStop(f"UNEXPECTED:{type(exc).__name__}", line, (
+                f"The runtime could not read the delivery file {self.path} "
+                f"({type(exc).__name__}; code UNEXPECTED). {DELIVERY_UNCHANGED} Engage the HALT "
+                "and end the session, and keep the file for the review.")))
+        self._note_collector(events, seen)
+        if bad is None:
+            self._resume()
+        elif not items:
+            self._halt_reading(bad)
+        else:
+            self._stop(bad)  # the posts before it now; the next poll raises
+        self._pending.reset(items)
+        return [p for p, _ in items]
+
+    def _halt_reading(self, stop: DeliveryStop) -> None:
+        self._pending.reset([])
+        self._stop(stop)
+        raise SourceError(f"delivery file stopped: {stop.code} at line {stop.line} "
+                          "(see the DELIVERY_SOURCE_STOPPED alert)") from None
+
+    def _bad_line(self, index: int, why: str) -> DeliveryStop:
+        code = why.split(":", 1)[0]
+        update = {
+            "UNKNOWN_KIND": " It is of a kind this runtime does not know: perhaps the collector "
+                            "was updated, and this runtime must be updated to read it.",
+            "ID_TIME_MISMATCH": " Its times differ from its post ids' own times by more than "
+                                f"{DELIVERY_ID_TIME_TOLERANCE_SECONDS:g} s, so they cannot be "
+                                "trusted for the 90-second rule (a late post could look fresh).",
+        }.get(code, "")
+        return DeliveryStop(why, index + 1, (
+            f"Line {index + 1} of the delivery file {self.path} is not a valid delivery line "
+            f"({why}).{update} Every valid post before it has been read; no post at or after "
+            f"line {index + 1} is read. {DELIVERY_UNCHANGED} Repair or remove line {index + 1} "
+            "of the collector's file, or engage the HALT and end the session."))
+
+    def commit(self, post: SourcePost) -> None:
+        update = self._pending.pop(post)
+        self.store.put_source_state(self.name, {**self._state(), **update}, self.clock())
+
+    def _prefix_problem(self, data: bytes, state: dict) -> DeliveryStop | None:
+        """THE CONSUMED PREFIX (C2): the file must begin with the bytes already consumed."""
+        lines = int(state.get("next_line", 0))
+        consumed = state.get("consumed_bytes")
+        if consumed is None:
+            if lines == 0:
+                return None
+            return DeliveryStop("STATE_WITHOUT_PREFIX", lines, (
+                f"This runtime's state records {lines} lines read from the delivery file "
+                f"{self.path} but not the bytes they held, so it cannot tell whether the file was "
+                f"replaced (code STATE_WITHOUT_PREFIX). {DELIVERY_UNCHANGED} Start the session "
+                "again with a new state directory."))
+        if len(data) < consumed:
+            code, what = "FILE_SHRUNK", "is now shorter than"
+        elif hashlib.sha256(data[:consumed]).hexdigest() != state.get("consumed_sha256"):
+            code, what = "FILE_REWRITTEN", "no longer begins with"
+        else:
+            return None
+        return DeliveryStop(code, lines, (
+            f"The delivery file {self.path} {what} the {lines} lines ({consumed} bytes) this "
+            f"runtime has already read: it was shortened, rotated or replaced (code {code}). "
+            f"{DELIVERY_UNCHANGED} Put the collector's original file back, or engage the HALT and "
+            "end the session; a new session needs a new state directory."))
+
+    def _size_problem(self, size: int, state: dict) -> DeliveryStop | None:
+        """C4: the whole file is read at every poll, so its size is bounded."""
+        if size <= DELIVERY_MAX_FILE_BYTES:
+            return None
+        return DeliveryStop("FILE_TOO_LARGE", int(state.get("next_line", 0)) + 1, (
+            f"The delivery file {self.path} holds {size} bytes, more than the "
+            f"{DELIVERY_MAX_FILE_BYTES} bytes this runtime reads (code FILE_TOO_LARGE); the "
+            "collector's record window holds far less. " + DELIVERY_UNCHANGED
+            + " Check the collector, then engage the HALT and end the session."))
+
+    def _scan(self, state: dict):
+        """(posts after the cursor, each with the source state its commit records; the collector's
+        event lines (index, line) before the first bad line; the lines examined; the first bad
+        line's stop at or after the cursor, or None). Raises ``DeliveryStop`` for a file too
+        large, a consumed prefix that changed, or a bad line before the cursor."""
+        try:
+            problem = self._size_problem(os.lstat(self.path).st_size, state)
+            if problem is not None:  # before reading it (and again below, as read)
+                raise problem
+            data = read_private_file(self.path)
+        except PrivateFileError as exc:
+            raise SourceError(f"delivery file refused: {exc}") from None
+        except OSError as exc:
+            raise SourceError(f"delivery file unreadable: {type(exc).__name__}") from None
+        problem = self._size_problem(len(data), state) or self._prefix_problem(data, state)
+        if problem is not None:
+            raise problem
+        start = int(state.get("next_line", 0))
+        first: dict[str, int] = {}
+        out, events = [], []
+        digest, offset = hashlib.sha256(), 0
+        lines = data.split(b"\n")
+        tail = lines.pop()  # after the last newline: a write in progress, read once complete
+        if len(tail) > DELIVERY_MAX_LINE_BYTES:
+            lines.append(tail)  # no write in progress is that long: judged as a line
+        for index, raw in enumerate(lines):
+            offset += len(raw) + 1
+            digest.update(raw + b"\n")
+            why = None
+            if len(raw) > DELIVERY_MAX_LINE_BYTES:
+                why = "LINE_TOO_LONG"
+            elif not raw.strip():
+                continue
+            else:
+                try:
+                    record = json.loads(raw)
+                    kind = record.get("kind") if isinstance(record, dict) else None
+                    if kind in DELIVERY_EVENT_KINDS:
+                        events.append((index, record))
+                        continue
+                    if kind != "POST":
+                        raise DeliveryLineError("UNKNOWN_KIND" if isinstance(record, dict)
+                                                else "NOT_AN_OBJECT")
+                    post = delivery_post(record, expected_author_id=self.expected_author_id)
+                except Exception as exc:  # noqa: BLE001 - every exception is this source's own
+                    why = _line_problem(exc)
+            if why is not None:
+                bad = self._bad_line(index, why)
+                if index < start:  # a line already consumed no longer reads: nothing is read
+                    raise bad
+                return out, events, index, bad
+            if first.setdefault(post.post_id, index) != index:
+                continue  # this version is on an earlier line: passed on once
+            if index >= start:
+                out.append((post, {"next_line": index + 1, "consumed_bytes": offset,
+                                   "consumed_sha256": digest.hexdigest()}))
+        return out, events, len(lines), None
+
+
+def _line_problem(exc: BaseException) -> str:
+    """Why a line is not a delivery line, by code and field names only (never a value)."""
+    if isinstance(exc, DeliveryLineError):
+        return exc.code
+    if isinstance(exc, UnicodeDecodeError):
+        return "NOT_UTF8"
+    if isinstance(exc, json.JSONDecodeError):
+        return "NOT_JSON"
+    if isinstance(exc, RecursionError):
+        return "NESTED_TOO_DEEP"
+    if isinstance(exc, ValidationError):
+        fields = sorted({str(e["loc"][0]) for e in exc.errors() if e.get("loc")}
+                        & set(SourcePost.model_fields))  # the model's own field names only
+        return "INVALID_FIELD:" + ",".join(fields) if fields else "INVALID_FIELD"
+    if isinstance(exc, KeyError):
+        return f"MISSING_FIELD:{exc.args[0]}" if exc.args and isinstance(exc.args[0], str) \
+            and _CODE_LIKE.match(exc.args[0]) else "MISSING_FIELD"
+    return f"UNREADABLE:{type(exc).__name__}"
 
 
 # ============================================================================= X user timeline

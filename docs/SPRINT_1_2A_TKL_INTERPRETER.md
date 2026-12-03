@@ -13,7 +13,7 @@
 | `published_at` | Original publication, UTC | API `created_at` for revision 1; snowflake time of the root ID otherwise |
 | `revised_at` | The edit's own time (revision > 1) | API `created_at` of the edited version |
 | `received_at` | Receipt by the poll, or archive time | Real receipt for live posts; archive time otherwise (not a latency) |
-| `provenance` | `LIVE_API_USER_CONTEXT`, `ARCHIVE_API_USER_CONTEXT`, `MANUAL`, `SYNTHETIC` | Live vs backfill decides how replay sets `now` |
+| `provenance` | `LIVE_API_USER_CONTEXT`, `ARCHIVE_API_USER_CONTEXT`, `MANUAL`, `SYNTHETIC`, `OPERATOR_AUTHORED` | Live vs backfill decides how replay sets `now`; `OPERATOR_AUTHORED` is an instruction the owner wrote himself, in a paper operator session only (docs/RUNTIME.md, paper mode): never paid, never live, its author `OPERATOR`, never the publisher |
 | `author_id`, `verified_author` | Author as returned; equality with the expected account **and** the pinned timeline endpoint | Not cryptographic proof; the adapter validates session and endpoint |
 | `text`, `text_complete` | Full body (long-post field when present); completeness per the archive rule | Retweets are never complete; non-retweet ellipsis without a long body is truncated |
 | `is_repost` | Retweet | From `referenced_tweets.type == retweeted` |

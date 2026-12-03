@@ -821,8 +821,10 @@ def attribute_executions(
     pos = coord.store.position(idea_id)
     if pos is None:
         return refuse([*problems, "IDEA_UNKNOWN"])
-    if coord.config.exit_validity_seconds is not None:
-        # The owner's decision 62, point 5: both releases are default-mode only.
+    if coord.config.exit_validity_seconds is not None \
+            and not coord.config.attribution_in_bounded_mode:
+        # The owner's decision 62, point 5: both releases are default-mode only. DECIDED 94: the
+        # attribution is admitted in the bounded mode where the switch says so (paper-portfolio-1).
         return refuse([*problems, "RELEASE_NOT_APPLICABLE:BOUNDED_MODE"])
     if problems:
         return refuse(problems)

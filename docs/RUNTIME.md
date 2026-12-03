@@ -13,7 +13,9 @@ by the strict `SimBroker`: `mode = "mock"` (a static invented market) and `mode 
 read-only IBKR paper quotes, see "Shadow mode" below); neither has any route to an order-capable
 broker. The third, `mode = "paper"`, runs the same service on ONE named paper experiment's
 order-capable binding (`paper-runtime-1`); it is NOT authorized to run: the owner approves each
-session (see "Paper mode" below).
+session (see "Paper mode" below). When the private order config names `paper-portfolio-1` instead,
+mode "paper" runs the paper PORTFOLIO session (see "Paper portfolio mode" at the end; NOT authorized
+either).
 
 ## Run it
 
@@ -62,7 +64,8 @@ mode"). Relative paths resolve against the config file.
   lockout_clear_requires_full_reconnect` (default `true`, see `docs/OPERATIONS.md`), `[mock]
   account, quotes` (a static simulated market).
 * `[paper]` (paper mode only, and required there): `order_config`, the private order config that
-  names the one experiment; see "Paper mode".
+  names the one experiment, and optional `instructions` (`"live"`, the default, or `"operator"`:
+  the one kind of instruction line the session acts on); see "Paper mode".
 * Optional `[risk]`: the owner's risk-gate table (`docs/RISK_GATES.md`). Absent (as shipped): the
   fixed cash baseline (long cash stock or ETF only; no borrowing, short sale, future, option or
   CFD). Present: complete or the service refuses to start (field paths only, never a value), and
@@ -82,6 +85,9 @@ note-less ellipsis-terminated body incomplete, maps edits to revision N of the o
 marks posts by any other author unverified, and backs off on 429 until the reset. The service also
 records its first-start time and never acts on a live post published before it
 (`POST_BEFORE_FIRST_START`: consumed and journaled by identity, not processed).
+`DeliveryFileSource` (`[source] format = "sp500_delivery"`, paper mode only) is a replay-file
+source that follows the private delivery file of the S&P 500 record's collector (paper mode,
+below).
 
 ## Mapping policy
 
@@ -505,7 +511,8 @@ the setup the owner approved for the index, with one share; an explicit entry pr
 it. The private order config can only name the experiment, and paper mode accepts only
 `paper-runtime-1` (checked before the broker SDK is imported, by the binding and by the service).
 Paper mode refuses a what-if mapping, a candidate lexicon, any source but a local replay file (and
-in it any line not written live: the provenance lock, below), and any broker but this binding;
+in it any line not of the session's one kind: the provenance lock, below), and any broker but this
+binding;
 every other mode refuses this binding, any order-capable paper
 binding and any broker that declares PAPER or LIVE. There is no second way to the wire, and the
 order session treats the three kinds of request differently:
@@ -534,9 +541,14 @@ order session treats the three kinds of request differently:
 mode = "paper"
 [paper]
 order_config = "~/.config/tradingbot/ibkr/paper_orders.toml"  # private; orders = "paper-runtime-1"
+# instructions = "operator"   # lines the owner writes himself (below); the default is "live"
 [source]
 kind = "replay"
 file = "<private folder>/session-posts.jsonl"                  # the owner's own file, mode 0600
+# or the collector's handoff (DECIDED 76, 78), instead of the owner's own file:
+# file = "<the collector's private root>/delivery.jsonl"
+# format = "sp500_delivery"
+# expected_author_id = "<the publisher's numeric id>"
 [execution]
 expected_account = "<the paper account>"
 ```
@@ -558,14 +570,152 @@ user's own regular file, no symlink, not readable by others (0600). It is refuse
 any session opens, and at every poll a file that is not private is not read (the source fails and
 backs off; nothing is decided).
 
-**The provenance lock** (the owner's decision of 2 December 2026). Paper mode acts only on a line
-written live: a line whose `provenance` is not `LIVE_API_USER_CONTEXT` is refused before anything
-acts on it (`PAPER_REPLAY_LINE_NOT_LIVE`, journaled and alerted at once, by its identifiers and
-its provenance, never its text). It is consumed and never read again. It is not interpreted,
-mapped, gated, decided or sent, no quote is read for it, and it never enters the publisher's book:
-the lines that follow are read against the book exactly as the live lines made it. Without the
-lock such a line would be decided as history (as of its own publication, every quote read stamped
-no later than that), outside the signal-age rule. Mock and shadow modes have no such lock.
+**The provenance lock** (the owner's decisions of 2 December 2026, DECIDED 82 and 91). A paper
+session acts on ONE kind of line, the kind its config declares (`[paper] instructions`). A live
+session (the default) acts only on a line written live: a line whose `provenance` is not
+`LIVE_API_USER_CONTEXT` is refused before anything acts on it (`PAPER_REPLAY_LINE_NOT_LIVE`,
+journaled and alerted at once, by its identifiers and its provenance, never its text). An operator
+session acts only on an `OPERATOR_AUTHORED` line written by the one writer (below); any other
+line, a live one included, is refused the same way (`PAPER_OPERATOR_LINE_REFUSED`, its reason
+`PAPER_REPLAY_LINE_NOT_OPERATOR` and the provenance). A refused line is consumed and never read
+again. It is not interpreted, mapped, gated, decided or sent, no quote is read for it, and it
+never enters the book: the lines that follow are read against the book exactly as the admitted
+lines made it. Without the lock such a line would be decided as history (as of its own
+publication, every quote read stamped no later than that), outside the signal-age rule. A state
+directory serves one kind: a live session refuses a directory an operator session used, and the
+reverse. Mock and shadow modes have no such lock.
+
+**Operator-authored instructions** (`[paper] instructions = "operator"`; the owner's DECIDED 89 and
+91; `runtime/operator_lines.py`, `scripts/paper_operator_line.py`). The owner writes each
+instruction himself, for the session, and the session acts on it as execution evidence, never as
+evidence of what the publisher said. Timeline spend stays at $0: nothing is read from X.
+
+- *Identity.* Every line carries `provenance = "OPERATOR_AUTHORED"`, a value of its own: not paid
+  content, not live. Its author is `OPERATOR` (never a publisher's numeric X id), so an operator
+  line never claims the publisher's identity or a verified publisher post. Its `verified_author`
+  is true because the gateway acts on no line without it; on an operator line that value is
+  asserted by the line itself (the writer writes it) and protected only by the file's permissions
+  (0600, the owner's user): nothing outside the line verifies it (for an X source, by contrast,
+  the adapter sets it from the session and the pinned endpoint). The lock checks only that a line
+  asserts it together with the author `OPERATOR`.
+- *The one writer.* `scripts/paper_operator_line.py --config <paper runtime config> '<text>'`
+  takes the instruction and NO time. It stamps `published_at` and `received_at` from the machine
+  clock in UTC at the moment it writes, and appends exactly one line, in one `O_APPEND` write
+  (then `fsync`), to the session's replay file (the config's `[source] file`, private, 0600). Each
+  line carries the file's id, a sequence number and the SHA-256 of the line before it, so the file
+  is a hash chain. The writer holds an exclusive lock while it reads and appends (two writers at
+  once are serialised, each chaining to the other's line). It refuses (nothing written) a config
+  that is not an operator session's, a file that is not the user's own 0600 file, a file whose
+  chain is broken or whose last line is incomplete, an empty instruction, and a machine clock that
+  reads earlier than the last line's stamp (the clock stepped back: write again once it has
+  passed). `--new-file` keeps the current file as evidence (renamed `<file>.<UTC time>.kept`
+  beside it, untouched) and starts an empty private one.
+- *At read* (the session's source, `OperatorLineSource`). Only complete lines are read: a line
+  still being written is waited for, never refused and never acted on. The chain is verified from
+  the first line at every poll, and the line before the cursor must still be the line read there
+  (its SHA-256 is kept with the cursor), so a line edited, inserted, reordered or removed, after a
+  later line was written or after the service read it, a restart included, breaks the chain. That
+  line and every later line of the file are refused, journaled and alerted
+  (`PAPER_OPERATOR_CHAIN_BROKEN`, once, at the poll that finds it; `PAPER_OPERATOR_LINE_REFUSED`
+  for each line), until a new file: the break is kept, so a file put back by hand stays refused.
+  Also refused, each alone: a line whose two times differ, a revision other than 1, an author that
+  is not `OPERATOR`, a line stamped before the line before it. A new file is another file at the
+  path (another inode: `--new-file` moves the old one aside) whose first line is not the first
+  line read so far; it is read from its first line and journaled (`PAPER_OPERATOR_NEW_FILE`);
+  while it is still empty, nothing is read and nothing is broken. The same file emptied or cut
+  short in place is a break ("lines were removed"): only `--new-file` starts a new file.
+- *The 90 seconds.* An admitted operator line is decided as a live line is: at the clock's now
+  when it is read, never as history, and never if stamped before the service's first start. The
+  gateway's signal-age rule (-5 s to +90 s) counts from its stamp, and the opening's send deadline
+  has the stamp plus 90 s as one of its terms; every other check, the close fix and the
+  compression lock are unchanged. A line read more than 90 s after it was written (written while
+  the service was stopped, for example) or stamped in the future is blocked
+  (`SOURCE_STALE_OR_FUTURE`) before anything is sent.
+- *Kept apart.* The session's start record (`PAPER_SESSION_INPUTS`, which the start message
+  prints, and `SERVICE_START`) carries `instructions = "operator"` and "operator-authored:
+  execution evidence, not publisher evidence"; so does the lifecycle view (the Execution page).
+  Every decision row carries `provenance = OPERATOR_AUTHORED`. An operator session takes no
+  `[interpreter] review_log_path` (`PAPER_OPERATOR_REVIEW_LOG_REFUSED`: its lines are never the
+  publisher's vocabulary), and the coverage report (the families the publisher names) skips its
+  rows.
+- *What the chain proves, and what it does not.* It proves the order and integrity of lines once
+  their hash is fixed: a line edited, inserted, reordered or removed after a later line was
+  written over it, or after the service's cursor passed it, breaks the chain. It does NOT prove
+  who wrote a line. Anything running as the owner's user (the file is his, mode 0600) can append
+  a line in the writer's format, with any stamp it chooses, or rewrite every line the service has
+  not yet read; such a line passes the chain and the lock and is acted on as the owner's. Hence
+  the session's precondition: nothing but the owner's writer writes the file (the runbook).
+
+**The collector's delivery file as the replay file** (`format = "sp500_delivery"`,
+`runtime.sources.DeliveryFileSource`; the owner's decisions above the config). The S&P 500
+record's collector
+(`eval_tools/sp500/collect.py`, outside this repository) is the ONE reader of the publisher's
+timeline, under the owner's allowance for paid reads. It writes each delivered post version once
+to its private delivery file, the input of the owner's sealed review. Paper mode may follow that
+file instead of the owner's own replay file:
+
+- Who writes it: the collector, never the owner and never the runtime. The runtime makes no
+  request of any kind; it reads that one file, never the review's record or any other file of the
+  collector's private root, and writes nothing there.
+- What the runtime takes: only `POST` lines are posts; the collector's event lines
+  (`START_POINT`, `START`, `STOP`, `GAP`, `GAP_END`) are never posts (below); an unterminated last
+  line is a write in progress and is read once complete; a version whose post id is already on an
+  earlier line is skipped (the collector's own rule), also across a restart of either side; any
+  other line stops the source (below).
+- A bad line (not UTF-8, not JSON, nested too deep, not an object, an unknown kind, a missing or
+  invalid field, a check that is not a boolean, a line longer than 256 KiB): the valid posts before
+  it are handed out first, then the source STOPS at that line, with the same plain-words alert and
+  journal as a replaced file (below). The message names the line and its code, never its content;
+  for an unknown kind it says the collector may have been updated (this runtime then needs the
+  same update). Nothing at or after the line is read until it is repaired. Every exception while
+  reading is this source's own error, never the cycle's (`UNEXPECTED:<type>` when it is not a
+  line's). A file larger than 16 MiB is not read at all (`FILE_TOO_LARGE`).
+- What travels unchanged: the version's post id, the root's source id, the revision, the
+  publication time (the original one, also for an edit), the edit time and the collector's
+  receipt time, which the journal keeps as its own value. The author is the collector's check.
+- The times against the post ids' own. An X post id carries the moment X created that version:
+  a first revision's id is checked against its publication, an edit's root id against its
+  publication and its own id against its edit time. A difference beyond 2 s
+  (`DELIVERY_ID_TIME_TOLERANCE_SECONDS`, proposed; the owner's number) stops the source at that
+  line like any bad line (`ID_TIME_MISMATCH:<which id>:<difference>`, `EDIT_WITHOUT_REVISED_AT`,
+  `ID_NOT_A_SNOWFLAKE:<which id>`): a collector defect writing its receipt or an edit's time as
+  the publication would otherwise make a late post look fresh. X's own `created_at` is the id's
+  time cut to the second, so an honest line differs by under 1 s; a re-dated post can look at most
+  2 s younger than it is.
+- The collector's three checks, `author_verified`, `text_complete` and `is_repost`, must each be
+  JSON `true` or `false`. Anything else (a missing key, `null`, `1`, `"true"`) is not the
+  collector's word and stops the source, as a malformed line does. The gateway then blocks an
+  unverified post, holds a cut-off one and never trades a repost (`REPOST_NOT_AUTHOR_INSTRUCTION`).
+- Every post is LIVE (`LIVE_API_USER_CONTEXT`): decided at the runtime's clock, with the signal-age
+  rule and the opening's send deadline counted from the post's publication, never from the
+  collector's receipt. A post read too late is retained and refused as stale
+  (`SOURCE_STALE_OR_FUTURE`), never sent late. The source sets that provenance itself (a line
+  carries none, and anything a line names is ignored), so the provenance lock above never refuses
+  a delivered post. Nothing rebases or re-dates a delivered post: no compression (paper mode
+  refuses it, `PAPER_SOURCE_COMPRESSION_REFUSED`).
+- An edit is its own entry, as the collector writes it; the gateway holds it
+  (`SOURCE_EDIT_REQUIRES_REVIEW`), as it holds any edited post.
+- The replay file's rules hold unchanged: the owner-only rule at start and at every poll, its
+  digest at start, `kind = "replay"`. Every other mode refuses this format.
+- A file shortened, rotated or replaced. With each committed post the source keeps, in its own
+  state, the bytes consumed so far (their length and SHA-256). At every poll, before anything is
+  read, the file must still begin with exactly those bytes. Otherwise (`FILE_SHRUNK`,
+  `FILE_REWRITTEN`, or a state that records lines read without their bytes,
+  `STATE_WITHOUT_PREFIX`) the source STOPS: nothing more is read, the owner is alerted at once in
+  plain words (`DELIVERY_SOURCE_STOPPED`, open while the stop lasts, then on the usual re-alert
+  schedule) and the stop is journaled once (`DELIVERY_SOURCE_STOPPED`; `DELIVERY_SOURCE_RESUMED`
+  when the original file is put back). Only the content counts: the same bytes under a new inode
+  are the same file.
+- The collector's own lines. Each event line is journaled once (`DELIVERY_COLLECTOR_EVENT`: its
+  line number, kind, codes and times; a value that is not a code is replaced, never copied), and
+  the collector's state they show is alerted in plain words while it lasts: STOPPED
+  (`DELIVERY_COLLECTOR_STOPPED`: a `STOP` after its last `START`, or no `START` at all; a stopped
+  collector is not "no posts"), its READS FAILING (`DELIVERY_COLLECTOR_GAP`: a `GAP` not yet
+  followed by a `GAP_END`; posts then arrive late and are refused as stale), or a run in TEST MODE
+  (`DELIVERY_COLLECTOR_TEST_MODE`: a `START` with `test = true`; its posts are invented, and the
+  session acts on them like any other). The source keeps reading meanwhile. A collector that dies
+  without writing its `STOP` (a crash, a kill, the machine asleep) still looks like a quiet
+  publisher: the file carries no heartbeat of the collector.
 
 **The build record.** Before any order session is built, `runtime.paper.build_broker` runs the
 adapter's check (`scripts/ibkr_paper_build_record.py`, `check_record`) on this checkout's record in
@@ -579,7 +729,9 @@ sets `sys.dont_write_bytecode`).
 **What the session's approval names.** At start the runtime records `PAPER_SESSION_INPUTS` (the
 journal, the store, and the start message of `run_service.py`): the SHA-256 of the runtime config
 as it was read and parsed, of the lexicon as parsed, of the replay file as it is at start, and of
-the committed mapping.
+the committed mapping; for an operator session also `instructions = "operator"` and the statement
+"operator-authored: execution evidence, not publisher evidence" (a live session's inputs are as
+before: they name no kind, and its config's digest pins it).
 
 **Exit mode.** The bounded one of the paper experiments (`runtime.paper.EXECUTION_OVERRIDES`): the
 protective exits are DAY orders (they lapse at the close, so a share still held then is unprotected
@@ -727,7 +879,9 @@ publisher's idea is recorded closed; nothing in the product will close that shar
 when it names the one order the narrow retry may cancel). In the order config's state directory:
 the experiment's submission journal (`scripts/ibkr_paper_init_journal.py`, once) and its evidence
 directory with the build record. `scripts/tb_operator.py` refuses a paper config and any state
-directory a paper session used: there is no operator tool in paper mode, TWS is the tool. The
+directory a paper session used: there is no operator tool in paper mode, TWS is the tool (the one
+exception is `paper-portfolio-1`'s attribution of a sale by hand: the paper portfolio mode, below;
+for `paper-runtime-1` every action stays refused). The
 lifecycle view and the dashboard's coverage views use the ordinary mapping loader, which refuses
 the paper mapping: in paper mode they are empty.
 
@@ -802,14 +956,23 @@ In it the owner also states that he accepts:
 - The replay file is empty or holds only this session's posts, private (mode 0600), the owner's
   own.
 - The alert channel is watched for the whole session: `PAPER_HALT`,
-  `PAPER_WORKING_ORDER_WHILE_FLAT`, `PAPER_SENT_RECORD_NOT_WRITTEN`, `PAPER_REPLAY_LINE_NOT_LIVE`,
-  `UNPROTECTED_POSITION`, the broker alerts and the watchdog's `HEARTBEAT_STALE`.
+  `PAPER_WORKING_ORDER_WHILE_FLAT`, `PAPER_SENT_RECORD_NOT_WRITTEN`, `PAPER_REPLAY_LINE_NOT_LIVE`
+  (a live session) or `PAPER_OPERATOR_LINE_REFUSED`, `PAPER_OPERATOR_CHAIN_BROKEN` and
+  `PAPER_OPERATOR_NEW_FILE` (an operator session), `UNPROTECTED_POSITION`, the broker alerts and
+  the watchdog's `HEARTBEAT_STALE`.
+- An operator session only: its three preconditions hold, for the whole session (the operator
+  session's paragraph below): nothing running as your user writes the instruction file but your
+  own writer (the agents and workers that run under your account are processes running as your
+  user: stop them, or keep them away from that file); the machine does not sleep; its clock is
+  not stepped.
 - Start the service (`scripts/run_service.py --config <paper runtime config>`). Its start message
   prints the session inputs; the approval names exactly those digests. Any `BUILD REFUSED` or
   replay-file refusal: do not start.
 - Start the heartbeat watchdog at once (below) and see its first check pass.
 
-**Who writes the replay file, and how** (the lead's reading, the owner's to accept). Every line of
+**Who writes the replay file, and how** (the lead's reading, the owner's to accept; for lines the
+owner writes himself the owner has since decided the operator session below, DECIDED 89 and 91,
+whose lines say truthfully that he wrote them). In a live session, every line of
 a session's replay file is written by the owner, for that session, at the moment he gives the
 instruction. It is the owner's instruction in the publisher's format (one `SourcePost` record per
 line), recorded as such in the session's evidence, and never evidence of what the publisher said.
@@ -822,6 +985,91 @@ other provenance is refused by the provenance lock (above) before anything acts 
 (`PAPER_REPLAY_LINE_NOT_LIVE`); if its instruction still stands, write it again as a live line at
 the moment it is given. A line published before the runtime's first start is never acted on.
 Append one line at a time at the end of the file; it stays private (mode 0600).
+
+**An operator session** (`[paper] instructions = "operator"`). The owner writes every line himself,
+on the session machine, with the one writer, and with nothing else.
+
+*Three preconditions, for the whole session* (the reviewer's round 5). Each is the owner's to keep;
+the product cannot check them:
+
+1. **Nothing but your writer writes the instruction file.** The chain proves the order and the
+   integrity of lines once they are fixed; it does not prove who wrote a line. Anything running as
+   your user (your macOS account) can add a line in the writer's format, with any time it likes, or
+   rewrite the lines the service has not read yet, and the service acts on such a line as yours.
+   The agents, workers and other automation that run under your account are processes running as
+   your user: for the session, stop them or make sure none of them touches that file.
+2. **The machine does not sleep.** A line written before a sleep is read after it, and is then too
+   old (refused), or the session's exits go unwatched meanwhile.
+3. **The clock is not stepped.** Your stamp and the service's clock are the same clock. If it steps
+   back between your writing a line and the service reading it, the line looks younger by the size
+   of the step and can be acted on more than 90 seconds after you wrote it (a step forward only
+   makes lines look older, which is safe). Keep network time on and do not set the clock by hand.
+
+What you do:
+
+- Before the start, create the session's file: `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python
+  scripts/paper_operator_line.py --config <paper runtime config> --new-file` (an earlier file at
+  that path is kept as evidence, renamed `<file>.<UTC time>.kept`). Use a state directory no live
+  session used (it is refused otherwise, and the reverse).
+- To give an instruction while the service runs: `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python
+  scripts/paper_operator_line.py --config <paper runtime config> '<the instruction>'`, the text in
+  SINGLE quotes (in double quotes the shell would replace `$SPX` with nothing). It prints the line
+  it wrote, its number and its stamp. The 90 seconds run from that stamp: the service reads the
+  file every cycle (`cadence_seconds`), so a line is normally read within one cycle; one read
+  later than 90 s after its stamp is blocked and not acted on. Never edit the file, never write a
+  time: the writer has no time argument.
+- `PAPER_OPERATOR_LINE_REFUSED`: that line was not acted on; if the instruction still stands,
+  write it again (a new line). `PAPER_OPERATOR_CHAIN_BROKEN`: the file was changed; every later
+  line of it is refused. Start a new file (`--new-file`; the old one is kept as evidence) and
+  write the instruction again. The writer itself refuses a broken file. Nothing in a refused line
+  was acted on. Start a new file only after the service has read every line of the old one (or
+  after a break): a line of the old file not yet read is never read (`PAPER_OPERATOR_NEW_FILE`
+  names how far the old file was read). `--new-file` refuses while the service's store shows such
+  a line (wait one cycle and run it again; `--force` starts the new file anyway). While the old file is moved aside and the new one created,
+  one poll may find no file (a source failure, retried at the next cycle; nothing is decided).
+- The results are evidence about execution, never about the publisher: the session's records say
+  so (above).
+
+**A session that follows the collector's delivery file** (`format = "sp500_delivery"`, above)
+instead of the owner's own replay file:
+
+- The collector writes every line. The session's runtime reads the timeline never: its paid reads
+  stay the collector's alone, under the owner's allowance.
+- The delivery file's digest at start (`PAPER_SESSION_INPUTS`) covers only the posts delivered
+  before the session; every post delivered afterwards is the session's input. The approval names
+  that digest knowing this.
+- The file holds the whole record window. Every post published before the runtime's first start
+  is consumed and journaled by identity (`POST_BEFORE_FIRST_START`) and never acted on. With a new
+  state directory per session, the first start is the session's start.
+- The runtime's state directory and the order config's state directory live outside the S&P 500
+  record's private root: the owner's review reads that folder, and the runtime opens nothing there
+  but the delivery file, read only. When the config is parsed (and again at the assembly), any of
+  the runtime's write paths (`paths.state_dir`, `paths.halt_file`, `notify.log_file`,
+  `notify.alerts_file`, `interpreter.review_log_path`) that lies in the delivery file's folder,
+  however it is spelled (a symlink, `..`, another letter case, the folder itself), is refused
+  (`DELIVERY_WRITE_PATH_INSIDE_COLLECTOR_FOLDER`, naming the keys). The order config's own
+  `state_dir` is refused the same way as soon as that private config is read, before the build
+  record and any session (`runtime.paper.build_broker`). Only that folder is known to the runtime,
+  not the whole private root: keep the rest of the root clear by hand.
+- The latency chain: the collector's poll (its configured cadence), then the runtime's next cycle
+  (every five seconds), then the decision. Lateness counts from the post's publication: a post that
+  reaches the runtime too late is refused as stale (`SOURCE_STALE_OR_FUTURE`), never sent late. A
+  slow cadence or a low read quota shows as such refusals in the journal. `tests/dlv_latency.py`
+  measures the chain offline: a stand-in of the collector's poll loop at its cadence writes each
+  invented post published since its last poll, and the runtime runs its real loop
+  (`RuntimeService.run_forever`) on the fake SDK session; per post it prints the collector's wait,
+  the runtime's wait, the decision's work and the age at the decision against 90 s. The worst case
+  is about the collector's cadence plus the runtime's cadence plus a cycle's work. X's own delay
+  before a new post can be read is not measured offline.
+- A duplicate row in the signal journal (`duplicate = 1`) means the runtime was handed a post it
+  had already decided: it stopped after its decision and before its cursor moved past the post,
+  and the restarted process read it again. The row carries the recorded outcome, the gateway is
+  not asked again (no `gate_decided_at`) and nothing is sent. A post the collector delivered twice
+  is passed on once and leaves no such row. A publisher close handed again this way sends no
+  second SELL (tested on the fake SDK session). Readers of the journal: the Execution page's
+  lifecycle table labels the row a duplicate and leaves it out of the latency table; its coverage
+  table counts it as one more signal (and execution) of its family. In paper mode that coverage
+  table is empty (the paper mapping is not read there).
 
 **Liveness, for the whole session.** There is no background thread: the exits are watched (a sold
 exit's sibling secured, an entry cancelled at its deadline, the reconciliation rule, the HALT and
@@ -1107,3 +1355,437 @@ or added as a family name removes a hold that protected against a second market;
 added as instruction wording widens what an anchor sentence may say. Nothing is accepted
 automatically, and no validator is relaxed: the loader still refuses a disqualifying word, a market
 noun as a non-market word and a marker word in an alias.
+
+## Paper portfolio mode (`paper-portfolio-1`; NOT authorized to run)
+
+The owner's decision of 2 December 2026 (DECIDED 80): ONE reusable paper portfolio session, run by
+the runtime in `mode = "paper"` INSTEAD of `paper-runtime-1` when the private order config names the
+experiment `paper-portfolio-1` (`orders = "paper-portfolio-1"`). The owner merges it and approves the
+paper campaign; nothing here runs before. Code: `ibkr_orders/caps.py` (`PAPER_PORTFOLIO_1`,
+`PortfolioRules`), `ibkr_orders/portfolio.py` (the campaign journal and the rules),
+`ibkr_orders/portfolio_binding.py` (`PortfolioPaperBroker`), `runtime/portfolio.py` (the sizer and
+the round-trip count), `runtime/paper.py` (the assembly, by experiment), `config/paper_portfolio_1.toml`
+(the committed portfolio mapping, loaded by its digest, `runtime.paper.PORTFOLIO_MAPPING_SHA256`).
+
+**Phase 1 has one route**: the ETF family the owner approved for paper and simulation (DECIDED 7),
+as shares with a LIMIT entry (DAY) and a protective STOP held at the broker (and a LIMIT target when
+the idea states one), long only, regular hours only, with every one of that family's approved terms
+(the entry rule, the stop rule, the session) except its size. The second phase (the index setup) and the
+third (the commodity futures) are not built; the hand-back lists what each needs.
+
+**What stays exactly as in paper mode** (the section above): every lock (the paper account the
+order config names, the paper environment, Read-Only refused, the committed mapping by its SHA-256,
+mode "paper" running nothing else, the build record, now in `paper-portfolio-1.evidence`, no
+operator tool but one (`init`, `list`, `history` and `attribute`, for a sale by hand: the runbook
+below; the service applies the attribution, never the tool), the private replay file, the
+session's input digests); one way to the wire (every
+placement and amendment through the guard, its re-check at the frame, the journal and the wire
+permit; every cancel through its own permit); protection believed only from the broker; the
+sibling of a filled exit secured or the HALT; the send-time deadline of an opening and the cancel
+of an entry still unfilled at it; the reconciliation rule; the HALT itself.
+
+**What the mode removes** (the owner's words: "Remove the experimental one-share, one-opening and
+submission-count caps from that mode"): the one-share limits per order and net, ONE OPENING PER
+JOURNAL, and the count of submissions. They still bind `paper-runtime-1` and the three staged
+experiments, whose caps digests are unchanged.
+
+**What keeps the mode safe instead**, each a rule in code with a test that it refuses (every number
+a code constant in `caps.PAPER_PORTFOLIO_1.portfolio`, the owner's to accept or change at merge):
+
+- *Instruments.* Only the families of the committed portfolio mapping with a route
+  (`PortfolioRules.routes`); each contract confirmed at the broker before its first order: resolved
+  by the session to exactly one contract id, recorded in the campaign journal, the same id required
+  at every later start (`ContractChanged` refuses the start otherwise) and on every frame
+  (`CONTRACT_NOT_CONFIRMED`, and the wire's pinned contract id).
+- *Size*, from the BROKER'S OWN reported balance (`NetLiquidation` in USD, read at every start (the
+  check's code, never the amount, in the journal's start line), once for each post that opens or
+  adds, and again by the session for every order it places; never a number in a config), by ONE
+  rule: an idea's entry-to-stop risk at most a quarter of one percent of the
+  balance; an idea's notional (and every BUY) at most a tenth; the contract's long notional
+  (held, working and this) at most a fifth; everything held at most the balance (no leverage);
+  whole units rounded down to a multiple of twelve, so that a half, a third or a quarter of an
+  opening is whole; a size of zero is HELD (`PORTFOLIO_SIZE_ZERO`). The sizer
+  (`runtime.portfolio.size_openings`) runs between the mapping policy and the gateway and gives the
+  family's terms exactly that size; the binding refuses any BUY whose size the sizer did not decide
+  for its reference (`PORTFOLIO_SIZE_NOT_DECIDED`); the guard re-checks the notional, the
+  contract's and the gross bound and a bracket's risk on every frame. An addition is sized against
+  the idea's own risk and notional already used; an addition whose idea the ledger does not hold
+  (unknown, or flat) is held outright (`PORTFOLIO_ADD_IDEA_NOT_HELD`), never sized as an opening.
+- *The balance.* Unreadable (`PORTFOLIO_BALANCE_UNKNOWN`), or more than a tenth away from the
+  campaign's balance recorded in the journal's header (`PORTFOLIO_BALANCE_OUT_OF_TOLERANCE`): every
+  opening and addition is held; exits, protection and amendments go on.
+- *The frame's ceiling at the wire* (the review's C11): the session's own last check of every
+  frame, after the guard and before the count, refuses a frame whose notional (its quantity at its
+  own price: a limit's limit, a stop's stop) is above the gross limit widened by the balance
+  tolerance, against the campaign's balance in the journal's header: eleven tenths of it
+  (`PORTFOLIO_FRAME_ABOVE_CEILING`; nothing counted, nothing sent; no campaign balance, no frame).
+  It never binds before the rules on a BUY: an opening or an addition is at most a tenth of a
+  balance read within a tenth of the campaign's, a tenth of the ceiling. A SELL is never more than
+  what is held, and what is held was bought within the contract's fifth of such a balance, so a
+  SELL reaches the ceiling only at a price five times its entry; short of that it stops only a
+  frame the code got wrong.
+- *The runaway stop* (NOT a submission cap; the owner asked for none and may remove this): one more
+  submission that would make more than twenty in any sixty seconds or more than two hundred in any
+  twenty-four hours HALTS the session (the HALT marker and alert of paper mode; nothing more is
+  sent). The journal's own times decide, and the frames this session sent count again on the
+  monotonic clock (the review's D4: a jump of the wall clock forward cannot let them out of the
+  window; a jump back counts the journal's future times); across a restart only the journal's
+  times remain. Cancels are never counted. It is ABSOLUTE (the owner's C7,
+  3 December): it refuses a protective stop too. An alert of its own, in the same cycle
+  (`PORTFOLIO:RUNAWAY_PROTECTION`), names each idea whose shares may lack protection: when the
+  frame it refuses is a stop (the floor's stop placed again, a stop of a bracket, a stop's
+  amendment; an exit or a target is not protection), and, in the cycle it halts the session, every
+  held idea whose stop is not listed working for what it holds (a close's sale refused after its
+  cancels: the HALT then refuses the stop placed again). It gives the idea and the contract by
+  name, what is held and what the broker last listed for that idea. The HALT's own text says it too
+  (the review's round 5): when the runaway stop engages, it names every held idea, its contract and
+  its id, what it holds and its stop as the session last saw it, so the `PAPER:HALT` alert delivers
+  it every cycle, also when that cycle's refresh did not run and after a restart. Verify the
+  position and the working stops in TWS at once; the session stays halted.
+- *Entries are DAY orders; GTC only on protection* (a stop, or a child of an entry):
+  `ENTRY_NOT_DAY`, `TIF_NOT_ALLOWED`. Nothing outside regular hours.
+- *The halt of new exposure* (DECIDED 89, point 4). While any held idea's STOP is not confirmed
+  by the broker's listing (working for what the idea holds less its exits the broker lists working;
+  and no open `UNPROTECTED_POSITION`, `PROTECTION_UNVERIFIED`, `EXIT_OUTCOME_UNKNOWN` or
+  `EXIT_CANCEL_UNCONFIRMED` for it: an exit that may have sold or may still sell confirms nothing),
+  no opening and no addition is sent in ANY idea of the session: the sizer holds them
+  (`PORTFOLIO_PROTECTION_UNCONFIRMED`) and the binding asks again, fresh, before every BUY and
+  refuses its frame. Exits, protective orders and their amendments still pass. It is journaled
+  when it starts and when it lifts (`PAPER_PORTFOLIO_EXPOSURE_HALTED`,
+  `PAPER_PORTFOLIO_EXPOSURE_LIFTED`) and alerted while it lasts (`PORTFOLIO:EXPOSURE_HALT`: what
+  each idea holds and what is missing). It lifts by itself once the broker lists that stop again,
+  or the idea is flat; a read that fails keeps it. A held idea whose TARGET is not working (not
+  listed, or recorded by the core as not replaced) never holds the halt: it is alerted on its own
+  (`PORTFOLIO:TARGET_MISSING`: what is held, the stop that works, that the target is not working
+  and why, and what the operator can do).
+- *The floor* (DECIDED 89, point 1; the core's one additive switch
+  `ExecutionConfig.restore_stop_beside_target`, set only by `PORTFOLIO_EXECUTION_OVERRIDES`). When
+  a close or a reduction ends without flattening an idea after its netting cancelled the idea's stop
+  and target (no usable quote after the cancels, a refused or failed submission, a part fill whose
+  rest is cancelled at its bounded life), the core first applies every fill, then places the STOP
+  again for what the idea still holds (the smallest of the ledger, the broker's room and what the
+  exit left unfilled), never beside an exit that may still work, and `_maintain_protection`
+  confirms it from the broker's listing. An idea WITH A TARGET gets its stop back too (the bounded
+  mode of `paper-runtime-1` leaves that idea to a human): the target is not placed again (beside
+  the stop, outside one group, the two could sell more than is held) and
+  `PROTECTIVE_TARGET_NOT_REPLACED` records it. After a refused or incomplete close the publisher's
+  idea is closed in the interpreter's book: the bot does not act on it again (a later close, stop
+  change or target change of it is held, `NO_OPEN_IDEA_IN_CONTEXT`), and no instruction can set a
+  new target for it. The shares stay protected by the stop until the owner sells them by hand in
+  TWS (the runbook: a refused close is completed by hand) or the stop fires; the
+  `PORTFOLIO:TARGET_MISSING` alert says so.
+
+**Positions held for days.** The protective orders are good-till-cancelled
+(`runtime.paper.PORTFOLIO_EXECUTION_OVERRIDES`: the bounded exit mode with `protective_tif = GTC`):
+they stay at the broker overnight and work again at the next regular session (a stock stop never
+fires outside regular hours: a gap at the open is not protected). Nothing is assumed after a
+restart: at each start the session reads the day's executions and the positions, confirms the
+contract against the journal, journals the day's executions of the experiment, and writes one start
+line; the core then reads positions, working orders and executions before anything is decided. The
+experiment's own position is implied by every fill the campaign journal holds (the broker reports
+today's executions only), so a position held overnight is not taken for a disagreement. A
+PROTECTIVE ORDER MISSING AT A START (the broker no longer lists it): the product places nothing on
+its own; the core reports the position unprotected (`UNPROTECTED_POSITION`, alerted), new exposure
+in every idea is halted (above), and the owner protects or closes it in TWS (the core's rules,
+docs/OPERATIONS.md). An own order the broker does not list in a read protects nothing until it does.
+
+**One journal for the campaign.** The experiment's journal
+(`<order state_dir>/ibkr_paper_orders/paper-portfolio-1.submissions`) and the runtime's state
+directory continue across restarts and days; nothing ends with a day or an opening. Created once:
+`python scripts/ibkr_paper_init_journal.py --config <order config> --campaign-balance <USD>` (the
+campaign's balance as the owner approves it; required for this experiment only). Its records: the
+header with the campaign's balance; every submission (fsync'd before its frame); every contract
+confirmed; every execution of the experiment (no price); one line per session start. Its integrity
+is checked at every start (the chain, the head anchor, the header, every record, one contract line
+per symbol, one fill line per execution); anything else and nothing can be placed. Its growth: at
+most two hundred submissions a day (the runaway stop), one line per fill, per contract and per
+start.
+
+**Reconnect.** A lost session (TWS's daily restart, a network loss) is replaced by a new one of the
+same order config, connected through every check again (identity, order mode, the contract against
+the journal, the baseline); the service then runs its full resync before new exposure is allowed. A
+session under another account locks the service out, as in every mode.
+
+**The HALT and its narrow retry** are paper mode's (above). The stop and target of one entry are one
+pair, like the index pair: a sold exit's sibling is secured or the session HALTS (a group that is
+not exactly the two exits HALTS too); the runaway stop HALTS as well. The narrow retry judges the
+named order's IDEA (the review's D5): it may cancel that sibling only when the pair's other exit
+sold everything that idea held in the ledger and the broker's position equals exactly what the
+contract's other ideas hold there (each with its own stop); otherwise, as in paper mode, it
+withholds its cancel while the broker holds any share, and the HALT's alert stays until the owner
+acts. The HALT itself stays either way.
+
+**Timing, measured on the fake with the order session's production reads, the clock flowing** (no
+limit was changed). An opening's last frame leaves about two seconds before its send deadline (the
+execution quote's older side plus its age limit binds; this route has no index read): a broker
+about two seconds slower than the fake refuses openings at the deadline, nothing sent. A PUBLISHER
+CLOSE completes since the runtime correction's close fix (the reference time refreshed at every
+read of a non-opening action): measured over ten closes of an idea with a stop only and ten of an
+idea with a stop and a target, every one EXECUTED and flat; from the stop's cancel to the sale
+about one second (1.01 to 1.07 s); each exit read judged at most 2.12 s old (its own one-second
+read and its sides' age at observation) against the policy's `max_quote_age_seconds`, so the room
+is that limit less about 2.1 s (about 2.9 s at five seconds, about 0.9 s at three). A failure AFTER
+the cancels needs the quote to become unusable within those seconds (a feed that stops printing, a
+quote that is not live, a machine stalled longer than the room); the floor then gives the stop back
+(measured with a genuinely stale quote, which waits its whole eight-second window: about eight
+seconds without a stop) and the owner completes the close by hand in TWS. IMMEDIATELY BEFORE A
+STOP'S CANCEL (DECIDED 94) its dry check judges the quote it has just read with the close's own
+rule: the execution core's `[policy] max_quote_age_seconds` and clock, handed to the binding once
+at start (`runtime.paper.hand_limits`), the age being the service clock read after the quote
+returned less the quote's `received_at` (`ibkr_orders/portfolio_binding.quote_age_problem`, the
+same as `ExecutionCoordinator._usable_quote`). A quote that goes stale between the target's cancel
+and the stop's therefore KEEPS the original stop working: no sale, the close refused
+(`PROTECTIVE_CANCEL_UNCONFIRMED`; the binding's `PORTFOLIO_QUOTE_STALE_AT_STOP_CANCEL` in the
+core's journal and `PAPER_PORTFOLIO_STOP_KEPT_QUOTE_STALE` in the service's), the missing target
+alerted, no share without its stop. A stop SHRUNK to make room for a publisher's reduction is
+judged the same way (`PORTFOLIO_QUOTE_STALE_AT_STOP_SHRINK`; the lead's decision, which extends the
+owner's word "cancelling" in DECIDED 94 to this shrink): a stale or unreadable quote refuses the
+reduction and keeps the stop at its whole size; in that cycle the core may still amend the idea's
+target down, and the next cycle sizes it back (two amendment frames, both counted toward the
+runaway stop). No other resize is judged: the core's upkeep, the sibling of a filled exit and a
+flat idea's cancel are not. A flat idea's cancel skips the checks only when, at that moment, the
+ledger's total in the contract, the broker's position read in the same sync and the campaign
+journal's implied position all agree (the review's round 5); otherwise it is judged as any other. A
+limit not handed over fails closed (`PORTFOLIO_CLOSE_QUOTE_LIMIT_UNKNOWN`). The cost: this check
+reads once, so a read slower than the room left at that moment refuses a close that would otherwise
+execute (the stop kept), and the owner completes it by hand. Until the owner decides otherwise
+every publisher close is to be watched.
+
+**Liveness.** The service must run, with the heartbeat watchdog watched, during every regular session
+in which anything is held or works: an execution while it is down that has aged out of the day's
+executions by its next start leaves the campaign journal and the broker disagreeing, and from then
+on every order in that contract is refused for the rest of the campaign (`POSITION_DISAGREEMENT`).
+Nothing in TWS or in the product settles the journal; the stops already at the broker keep working.
+The runbook below says what the owner does then ("When trading in a contract has ended").
+
+**Several ideas in one contract.** The execution layer holds them (the core attributes each fill
+to its idea; the binding and the guard net and dry-check each idea's pair). Today the interpreter
+holds a second opening on the same side while the publisher's first idea on that asset is open
+(`EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT`), and then every follow-up on that asset
+(`MULTIPLE_OPEN_IDEAS_IN_CONTEXT`); two ideas are held in one contract only when the publisher's
+first idea was recorded closed while the bot still holds it (a late close). Changing that is an
+interpreter decision for the owner.
+
+**The count.** `python scripts/paper_portfolio_count.py --state-dir <runtime state dir>` (reads
+only) prints the completed round trips per family against the target of thirty-six and which of the
+owner's four kinds each included (an overlapping idea, a reduction, an amendment, a reconnect):
+counts only, no level, no account. A round trip counts once its idea is flat in the ledger and the
+reconciliation in effect right after its end was clean, or the broker's position read caught up
+(the first clean one after the end, with no fill of any idea in between); a later clean one after
+another trade never counts it. An idea ended or reduced by the owner's attribution of a sale by
+hand (the runbook below) is a MANUAL INTERVENTION: reported on its own line, never among the
+thirty-six, also when the publisher closes it later. An idea the ledger still holds while the last
+reconciliation found the broker holding less of its contract (a sale by hand not yet attributed,
+say) is never counted and never shown as open: it is reported "held by the ledger, not by the
+broker: not counted" (every idea held in that contract: the count cannot tell which was sold).
+
+### Running the paper portfolio campaign (runbook)
+
+**Before the first session.** The broker must have been shown, on the paper account, everything the
+paper experiments' first session must show (the section above) that this route uses, and in
+particular: a bracket whose parent is a DAY limit and whose stop (and target) is GTC is accepted; the
+GTC stop stays working after the parent fills, through the session's end, overnight and across a
+TWS restart, and is listed again (same order id, client id, reference and parent) after a
+reconnect; it works again at the next regular session; an amendment of its price and of its
+quantity is confirmed by the broker's listing; its one-cancels-all target is cancelled by the
+broker when the stop fills (and the stop when the target fills); the account summary reports
+`NetLiquidation` in USD; the day's executions are reported after a reconnect.
+
+**Once.** Record the build in `paper-portfolio-1.evidence`, create the campaign journal with the
+approved balance, and keep the runtime's state directory, the order state directory and the
+replay file outside the checkout, as in paper mode.
+
+**Every trading day.** Start the service before the open (never with `--once`, which paper mode
+refuses); the start message prints the session inputs; keep the watchdog and the alert channel
+watched (`PAPER_HALT`,
+`PAPER_WORKING_ORDER_WHILE_FLAT`, `UNPROTECTED_POSITION`, the broker alerts, the heartbeat). Do not
+stop the service while anything is held or works, except to act on a HALT (a sale by hand stops it
+once, to remove its HALT: the runbook below).
+
+**While the broker is unavailable** (the review's C9). An open `FAILURE:broker` alert (a lost
+session, a read that fails, TWS restarting or waiting for its login) means nothing is watched: no
+reconciliation, the halt of new exposure not brought up to date, no floor's stop placed again, and
+a sold exit's sibling secured only while the order session itself still answers; otherwise the
+broker's own one-cancels-all group is all that cancels it. Watch the session's orders and
+positions in TWS until the alert clears and the next reconciliation is clean.
+
+**The opening gap.** A stock stop works in regular hours only. A price that opens below a held
+idea's stop was not protected overnight, and the stop then triggers at the open as a market sale,
+filled at whatever the open gives, never at the stop's price. The product does nothing about it.
+
+**The monthly distribution.** The route's fund pays a distribution every month: on its ex-date the
+price opens lower by what is paid (an opening gap, above, that can trigger a stop) and the net
+liquidation moves, so a balance read near that day may sit further from the campaign's. Know the
+ex-dates; the product does not.
+
+**TWS's daily restart and the weekly login.** TWS restarts itself once a day at the time set in
+its configuration, and once a week it asks for a full login. Set the daily restart outside the
+regular session: through it the session is lost and replaced (the reconnect, shown on the fake
+only). Through the weekly login nothing reconnects until you log in, so the service runs with
+`FAILURE:broker` (above) until then: log in before the open on that day.
+
+**What the campaign's approval names** (the review's C9; nothing runs without it):
+- the build record (its commit, in `paper-portfolio-1.evidence`) and the session inputs the start
+  prints (`PAPER_SESSION_INPUTS`: the runtime config's, the lexicon's, the replay file's and the
+  mapping's digests);
+- the portfolio mapping's digest (`PORTFOLIO_MAPPING_SHA256`), and that
+  `config/paper_portfolio_1.toml` carries `approved = true` with the placeholder approver the merge
+  accepted;
+- the campaign's balance recorded in the journal's header;
+- the runtime config's `max_quote_age_seconds` (the close's limit, judged again before each stop's
+  cancel), its cycle cadence (`cadence_seconds`: a part-filled close lacks a stop for the exit's
+  life plus up to one cycle) and its `lookup_horizon_seconds`;
+- the gateway's caps of the family's terms as the sizer sets them (the committed floor terms block
+  anything the sizer did not size), so that they never bind before the rules.
+
+**The first session's evidence** (the review's C10). Every check the first session must measure
+that passes is journaled once, naming its idea and its contract:
+`PAPER_PORTFOLIO_EVIDENCE_CLOSE_READ` (the close's own quote read, its age measured just after the
+check), `PAPER_PORTFOLIO_EVIDENCE_STOP_CANCEL_READ` and `..._STOP_SHRINK_READ` (the stop's read
+immediately before its cancel or its shrink, as judged) and `PAPER_PORTFOLIO_EVIDENCE_OPENING_SLACK`
+(each frame of an opening against its send deadline, read just after the check). They are kept in
+memory at the decision and journaled by that cycle's end, with the paper reports, also when its
+reconciliation could not be read or the HALT engaged during it. What is still lost: the records of
+a cycle the service did not finish, a crash or a kill between a decision and the end of its cycle.
+`python scripts/paper_portfolio_count.py --state-dir <runtime state dir> --evidence` (reads only,
+as `--held` does; `--json` for the records) prints them with the events the first session's
+package relies on, by idea, in the order they were written.
+
+**When trading in a contract has ended.** Three events end trading in a contract for the rest of
+the campaign. *A sale by hand not attributed the same day* (below, "A sale by hand"), *or a fill in
+a session the service missed* (an execution that aged out of the day's executions before its next
+start): the campaign journal and the broker then disagree, so every placement and amendment in that
+contract is refused (`POSITION_DISAGREEMENT`), and nothing in TWS or in the product settles it. Of
+the cancels, only a stop's is judged (its check that the exit it makes room for would pass). A
+publisher's close attempted in that state still cancels the idea's target; then the stop's check
+refuses its cancel, and the stop stays. The sibling of an exit that fills is still cancelled. The
+stops already at the broker keep working. Keep the service running while anything is held: it
+alerts and keeps its heartbeat, and it places and amends nothing in that contract. *A changed
+contract id* (a corporate action, say): the session's start is refused (`ContractChanged`). At a
+reconnect of a running service it LOCKS ITSELF OUT (`PORTFOLIO_CONTRACT_CHANGED`, the owner's C12):
+no further broker call and no retry; it reads, places, amends and cancels nothing, and keeps its
+heartbeat. Nothing but the broker's own one-cancels-all group then cancels the sibling of an exit
+that fills. Its alert, "PAPER PORTFOLIO LOCKED OUT: the contract changed", names the contract and
+its old and new contract ids. Paper mode refuses `clear-lockout`, so the lockout is never cleared:
+inspect that contract's positions and working orders in TWS, then stop the service (a restart is
+refused while the broker resolves the new id) and close each idea by hand as below. Once the
+service stops there is no service at all: no alert and no heartbeat, only the heartbeat watchdog's
+alert. In phase 1, with one route, that ends the whole session. Whatever changed the contract id
+may also have changed the orders at the broker: check every order of the experiment in TWS. Close
+each idea by hand when you choose, in this order. (1) In TWS, cancel the bot's orders for that idea
+(its stop, and its target if it has one) and wait until TWS shows each of them Cancelled. If TWS
+shows one of them Filled or partly filled instead, those shares are already sold. (2) At once (the
+shares have no stop from the cancels on), sell no more than TWS's position in that contract less
+the quantities of the bot's sells still working there for the other ideas (each idea's stop, its
+target counted once with it), never the count an alert or the ledger gives. (3) Never place a stop
+of your own beside one of the bot's stops (the two could sell the same shares twice). Once no idea
+is held in that contract and no order of the experiment works there, stop the service; the count's
+result for that contract stays as it was, and only a new campaign, started on a later day with
+fresh state directories, trades it again.
+
+**After the campaign.** Every idea flat, no working order of the experiment, the reconciliation
+clean; keep the journal, the evidence and the state directory; the count gives the campaign's
+result.
+
+### A sale by hand (runbook; DECIDED 94)
+
+Use it when you sell shares of the session's contract yourself in TWS: to complete a close the bot
+could not complete (the alert `PORTFOLIO:TARGET_MISSING` after a refused close, say), or because
+you choose to. The bot sends nothing for your sale. You tell it which idea the shares came from
+(the ATTRIBUTION), the same day; it then records the sale in its ledger and in the campaign
+journal, and the count reports that idea as a manual intervention, never among the thirty-six.
+
+**First, find the idea.** `PYTHONPATH=src python scripts/paper_portfolio_count.py --state-dir
+<runtime state dir> --held` (reads only) lists each idea held: its id, what it holds, and the
+references its stop and target carry (the order reference TWS shows ends with them). Once per
+campaign, create the operator queue: `PYTHONPATH=src python scripts/tb_operator.py --config <paper
+runtime config> init`.
+
+**Three rules for every hand action** (the review's C9). Set the HALT BEFORE you touch any of the
+bot's orders in TWS. Set it only when no sale of the bot is working (no publisher's close or
+reduction in flight): under the HALT nothing is read and nothing is cancelled, so the rest of a
+close still working is never cancelled at the end of its life; wait for it to end, or for the
+alert of its outcome, first. And while the campaign runs no other API client trades this route in
+the account: its fills would read as sales by hand.
+
+**The five steps, a partial sale** (you sell part of what one idea holds):
+
+1. *Set the HALT.* Before anything else, and only when no sale of the bot is working:
+   `echo "sale by hand" > <runtime state dir>/PAPER_HALT`. Wait for the alert `PAPER_HALT` (the
+   next cycle): from then on the service reads nothing and sends nothing.
+2. *Reduce that idea's stop AND its target in TWS* by the shares you will sell. Both: one cancels
+   the other, but each alone could still sell the old quantity. Touch no other idea's orders.
+3. *Sell the shares by hand in TWS* (your own order). Note the execution id TWS reports for the
+   fill (a sale filled in parts has one per part).
+4. *Queue the attribution, the same day.* `PYTHONPATH=src python scripts/tb_operator.py --config
+   <paper runtime config> attribute <idea> <execution id>=<shares> --note "sold by hand in TWS
+   under the paper HALT" --confirm "ATTRIBUTE <idea> <execution id>=<shares>"` (a sale filled in
+   parts: `<id1>=<n1>,<id2>=<n2>`, the ids sorted, the same in both). It is queued, not applied:
+   `history` shows it pending. Only `init`, `list`, `history` and `attribute` run in paper mode,
+   and only for this experiment.
+5. *Remove the HALT.* Stop the service, remove `PAPER_HALT`, start the service. In its first cycle,
+   before it reads any post and before it sends anything, it applies the attribution (the ledger,
+   at the broker's price and time), records it in the campaign journal (so the guard's position
+   check agrees with the broker again) and checks that the ledger, the journal, the broker's
+   position and the remaining stops agree (journal `PAPER_PORTFOLIO_SALE_BY_HAND_SETTLED`, the
+   four side by side). New exposure stays halted until they do.
+
+**A full sale** (you sell everything one idea holds): the same five steps, with step 2 cancelling
+that idea's stop and target, and step 3 selling all it holds. The idea is then flat in the ledger.
+
+**If you do not have the execution id under the HALT**, do step 5 without step 4: the first cycle
+sees your sale and alerts "Sale by hand not settled" (`PORTFOLIO:SALE_BY_HAND`) with the exact
+command for each idea it may be, naming each idea's stop and target. Nothing is sent meanwhile
+(the guard refuses every order while the campaign journal implies more than the broker holds) and
+new exposure stays halted. Type the command for the idea you sold; the next cycle applies it.
+
+**What the service says.** "Sale by hand not settled" holds new exposure from the moment the
+service sees a sale that is not the bot's own in its contract until it is attributed and the four
+agree; it says whether the attribution is not queued, queued and not applied, or refused (with the
+reasons), and gives the command. An attribution is applied only once the idea's stop and target,
+as the broker lists them, sell no more than the idea will keep: until then nothing in the queue is
+applied, and "Operator queue not applied in paper mode" says which order to reduce, or cancel, to
+how much. "Working sales exceed the position" (`PORTFOLIO:SELLS_EXCEED_POSITION`), checked every
+cycle the service runs, holds new exposure whenever the session's stops and targets and its exits
+could sell more than the broker holds (an idea's stop and target counted once only when the
+broker lists them in one group of one-cancels-all with block, otherwise each in full): it names
+each order, how much to reduce or which to cancel in TWS, and whether the bot resized one. Under
+the HALT nothing is read, so all three come in the first cycle after it.
+
+**The same day.** The broker reports an execution on its own day only. The next day the attribution
+is refused (`EXECUTION_NOT_AT_BROKER`) and nothing settles it: the ledger keeps those shares, every
+idea held in the contract is shown as not counted, new exposure stays halted, and the guard refuses
+every order of the session (the stops' amendments and the publisher's closes too; the stops at the
+broker still protect). The way out is a new campaign: flatten the contract by hand (cancel the
+session's orders, sell what is held), then on a later day start with a fresh runtime state
+directory and a fresh campaign journal (`scripts/ibkr_paper_init_journal.py`); the old campaign's
+count stays as it was.
+
+**Three wrong orders, and what they cost.**
+
+- *Selling before reducing the stop and the target.* Until you reduce them, they still cover the
+  shares you sold: if one triggers in that window it sells shares the idea no longer holds (out of
+  another idea's shares, or the account goes short). Without the HALT the next cycle alerts
+  "Working sales exceed the position" and holds new exposure; under the HALT nothing is read:
+  reduce them at once. If you attribute the sale without reducing them, the attribution waits:
+  the queue's alert names the stop and the target and the quantity to set, and new exposure stays
+  halted until you reduce them in TWS; the next cycle then applies it.
+- *Reducing the stop and forgetting the target.* The target alone still covers the shares sold: if
+  the price reaches it, it sells them (and cancels its stop). In the first cycle after the HALT
+  the attribution waits, the queue's alert names the target and the quantity to set, and new
+  exposure is held; once you reduce the target in TWS the next cycle applies the attribution.
+- *Reducing both and selling with the service running (no HALT).* If a cycle runs between your
+  reduction and your sale, the bot sizes the stop and target back to its ledger, which still holds
+  the shares; after your sale they cover more than is held, as in the first case, and the alert
+  says "resized by the bot from ... to ...". Set the HALT first, always.
+
+**Not covered.** A PURCHASE by hand in the contract: no idea can be allotted it; new exposure stays
+halted and the guard refuses every order of the session; the way out is the new campaign above. A
+sale by hand in a contract the experiment does not hold: its attribution to an idea is refused and
+the session does not see it (it reads its own contract only); it is outside the campaign. An
+attribution to the WRONG idea waits while that idea's stop or target still sells more than it
+would keep; if you then reduce that idea's orders too, as the alert asks, it passes every check:
+it is applied and cannot be undone (the same execution and idea are refused a second time, and the
+execution's shares are used up). Both ideas' ledgers are then wrong while their sum agrees with the
+broker; the bot sizes each idea's stop and target to its wrong ledger in its next cycle; the count
+reports the idea you named as the manual intervention and the one you sold as if nothing happened.

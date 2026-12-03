@@ -91,10 +91,15 @@ from tradingbot.execution.sim_broker import SimBroker
 from tradingbot.execution.store import LEDGER_REVERSAL, UNRESOLVED_STATES, IntentState
 from tradingbot.models import Action, ExecutionPlan, Instrument, LegQuote, MappedQuote, Quote
 from tradingbot.runtime import notify as N
+from tradingbot.runtime import operator_lines as OL
 from tradingbot.runtime import paper as P
 from tradingbot.runtime import vocab_review
 from tradingbot.runtime.alerts import Alerter
-from tradingbot.runtime.config import ConfigError, RuntimeConfig
+from tradingbot.runtime.config import (
+    OPERATOR_REVIEW_LOG_REFUSED_TEXT,
+    ConfigError,
+    RuntimeConfig,
+)
 from tradingbot.runtime.instruction_terms import (
     _MONTH_NAMES,
     MONTH_YEAR_RE,
@@ -127,7 +132,7 @@ from tradingbot.runtime.vocab_review import (
     ReviewLog,
     review_record,
 )
-from tradingbot.source_events import SourcePost
+from tradingbot.source_events import Provenance, SourcePost
 from tradingbot.tkl_interpreter import (
     ConfirmedIdea,
     LexiconExtension,
@@ -197,6 +202,10 @@ SHADOW_CANDIDATE_REFUSED = ("a candidate lexicon may not run in shadow mode: an 
                             "directory, and a shadow run reads a real broker session")
 # Bounds the arithmetic only; max_backoff_seconds still bounds the wait itself.
 MAX_BACKOFF_EXPONENT = 32
+# The conditions a source names itself (``alert_conditions``), alerted under this prefix. Only the
+# collector's delivery file names any (runtime.sources.DeliveryFileSource); no other source has
+# the method, so for every other source and mode nothing is raised or resolved under it.
+SOURCE_CONDITION_PREFIX = "SOURCE_CONDITION:"
 FAILURE_KIND = {
     "source": N.SOURCE_FAILURE,
     "broker": N.BROKER_FAILURE,
@@ -204,11 +213,14 @@ FAILURE_KIND = {
 }
 
 
-def execution_config(config: RuntimeConfig) -> ExecutionConfig:
+def execution_config(config: RuntimeConfig, broker=None) -> ExecutionConfig:
     """The coordinator's settings from the runtime config (service and operator CLI alike). Paper
-    mode adds the bounded exit mode of the paper experiments (``runtime.paper``)."""
+    mode adds the bounded exit mode of the paper experiments (``runtime.paper``; the experiment the
+    paper binding ``broker`` serves: paper-portfolio-1's protection is good-till-cancelled)."""
+    paper = config.mode == P.PAPER_MODE
     return ExecutionConfig(
-        **(P.EXECUTION_OVERRIDES if config.mode == P.PAPER_MODE else {}),
+        **((P.execution_overrides(broker) if broker is not None else P.EXECUTION_OVERRIDES)
+           if paper else {}),
         halt_file=config.paths.halt_file,
         expected_account=config.execution.expected_account,
         max_submit_attempts=config.execution.max_submit_attempts,
@@ -291,11 +303,37 @@ class _PaperCoordinator(ExecutionCoordinator):
     the core executes it and at every read of that execution
     (``IndexExitPaperBroker.refreshed_reference_time``), then set back. No limit is changed."""
 
+    # The non-opening action the core is executing, kept for the first session's evidence only
+    # (``runtime.paper.close_read_evidence`` names a close's read after this action's idea; the
+    # review's round 6). The core never reads it; None outside such an execution.
+    paper_action = None
+
     def execute(self, source, action, gate, *, now=None):
         if action.action not in _NOT_OPENINGS:
             return super().execute(source, action, gate, now=now)
         with self.broker.refreshed_reference_time():
-            return super().execute(source, action, gate, now=now)
+            self.paper_action = action
+            try:
+                return super().execute(source, action, gate, now=now)
+            finally:
+                self.paper_action = None
+
+    def _usable_quote(self, contract, now):
+        """The core's own check, unchanged: what it returns is returned as it is, WHATEVER the
+        evidence does (the review's round 6: any exception of the delegate is swallowed and noted
+        as an evidence problem, never seen by the core). Only then the first session's evidence
+        of a quote that passed (the review's C10): handed to
+        ``runtime.paper.close_read_evidence``, which returns at once for every binding but
+        paper-portfolio-1's."""
+        out = super()._usable_quote(contract, now)
+        try:
+            P.close_read_evidence(self, out, now)
+        except Exception as exc:  # noqa: BLE001 - evidence only: nothing the core can see
+            try:
+                P.evidence_problem(self, exc)
+            except Exception:  # noqa: BLE001, S110 - not even the note may reach the core
+                pass
+        return out
 
 
 def _row_outcome(intent, filled: int) -> tuple[str, list[str], dict] | None:
@@ -411,7 +449,8 @@ class RuntimeService:
             # binding, a local replay file, the committed mapping; nothing else.
             problem = P.service_problem(broker=broker, source=source,
                                         allow_what_if_mapping=allow_what_if_mapping,
-                                        allow_candidate_lexicon=allow_candidate_lexicon)
+                                        allow_candidate_lexicon=allow_candidate_lexicon,
+                                        instructions=P.instructions(config))
             if problem:
                 raise ValueError(problem)
         # Every other mode: never the paper binding nor a broker declaring PAPER or LIVE, so a
@@ -442,6 +481,10 @@ class RuntimeService:
         # The owner's PRIVATE vocabulary review log (default off). Refused at start inside the
         # repository or a git work tree, or when others may read it.
         self.review_log: ReviewLog | None = None
+        if self.operator and config.interpreter.review_log_path is not None:
+            # KEPT APART: an operator line is never vocabulary evidence (a config built in code
+            # skips the config check: refused here too, before the log is opened)
+            raise ConfigError(OPERATOR_REVIEW_LOG_REFUSED_TEXT)
         if config.interpreter.review_log_path is not None:
             try:
                 self.review_log = ReviewLog(config.interpreter.review_log_path)
@@ -453,7 +496,8 @@ class RuntimeService:
         self.notifier = notifier or N.LogFileNotifier(config.notification_log, self.clock)
         config.paths.state_dir.mkdir(parents=True, exist_ok=True)
         self.store = store or RuntimeStore(config.runtime_db)
-        self.mapping = (P.load_mapping(config.paths.mapping_file) if config.mode == P.PAPER_MODE
+        self.mapping = (P.load_mapping(config.paths.mapping_file, broker)
+                        if config.mode == P.PAPER_MODE
                         else MappingPolicy.from_toml(config.paths.mapping_file,
                                                      allow_what_if=allow_what_if_mapping))
         self.mapping.check_policy(config.policy)  # an anchored entry always has a stop
@@ -469,7 +513,8 @@ class RuntimeService:
         # Paper mode: the same core, with the close fix before a non-opening action executes
         core = _PaperCoordinator if config.mode == P.PAPER_MODE else ExecutionCoordinator
         self.coordinator = core(
-            broker, config.execution_db, config.policy, execution_config(config), clock=self.clock
+            broker, config.execution_db, config.policy, execution_config(config, broker),
+            clock=self.clock
         )
         self._wire_risk(broker)
         lexicon_sha256 = None
@@ -517,6 +562,8 @@ class RuntimeService:
             restart=self.cycles > 0,
             what_if_mapping=self.mapping.what_if is not None,
             **({"mode": "shadow", "fills": FILL_LABEL} if self.shadow else {}),
+            **({"instructions": P.INSTRUCTIONS_OPERATOR, "evidence": P.OPERATOR_EVIDENCE}
+               if self.operator else {}),
         )
         if self.shadow:
             # Review S3: every shadow record is journaled the moment it happens; fills a crash
@@ -530,10 +577,13 @@ class RuntimeService:
                 self.store.event(now, "SHADOW_SIMULATED_FILL", **record)
         if self.paper:
             self._paper_block_openings()  # an open exception of the rule survives a restart
-            self.broker.anchor_limits = P.anchor_limits(self.mapping)  # the send deadline
+            # the binding's limits, once at start: the opening's send deadline (every paper
+            # binding, as before); paper-portfolio-1's binding also the close's quote-age limit
+            P.hand_limits(self)
             # what the session's approval names (the review's section 1), recorded at start
             self.paper_inputs = P.session_inputs(config, lexicon_sha256=lexicon_sha256,
-                                                 replay_sha256=replay_sha256)
+                                                 replay_sha256=replay_sha256,
+                                                 experiment=self.mapping.paper_experiment)
             self.store.event(now, "PAPER_SESSION_INPUTS", **self.paper_inputs)
             self.store.put("paper_inputs", self.paper_inputs, now)
 
@@ -546,6 +596,16 @@ class RuntimeService:
     @property
     def paper(self) -> bool:
         return self.config.mode == P.PAPER_MODE
+
+    @property
+    def operator(self) -> bool:
+        """A paper session of operator-authored lines (``[paper] instructions = "operator"``)."""
+        return self.paper and P.instructions(self.config) == P.INSTRUCTIONS_OPERATOR
+
+    def _operator_line(self, post: SourcePost) -> bool:
+        """An OPERATOR_AUTHORED line in an operator session (the only one its lock admits): decided
+        as a live line is, at the clock's now, and never before the first start."""
+        return self.operator and post.provenance == Provenance.OPERATOR_AUTHORED
 
     def close(self) -> None:
         """Release the execution store lock (one live coordinator per store). Shadow mode: close
@@ -748,6 +808,13 @@ class RuntimeService:
         return True
 
     def _journal_paper_reports(self, now: datetime) -> None:
+        try:  # paper-portfolio-1's first-session evidence (its delegate returns at once for every
+            P.journal_evidence(self, now)  # other binding); whatever it does, nothing reaches
+        except Exception as exc:  # noqa: BLE001 - the cycle: the HALT check runs as before; noted
+            try:  # as the hook's are (counted, journaled at the next call; nothing for any other)
+                P.evidence_problem(self, exc)
+            except Exception:  # noqa: BLE001, S110
+                pass
         for rec in self.broker.take_sibling_reports():
             self.store.event(now, "PAPER_SIBLING_SECURED" if rec.get("result") == "SECURED"
                              else "PAPER_SIBLING_NOT_SECURED", **rec)
@@ -827,8 +894,8 @@ class RuntimeService:
                                  after_failures=self.health["broker"].consecutive_failures)
                 reconnect()  # the adapter's own identity checks run again here
             identity = session_identity(self.broker)
-        except BrokerIdentityError as exc:
-            self._lockout(now, "IDENTITY_CHECK_FAILED", _safe_error(exc))
+        except BrokerIdentityError as exc:  # (the owner's C12: its own reason, portfolio only)
+            self._lockout(now, P.lockout_reason(self, exc), _safe_error(exc))
             return False
         except Exception as exc:  # noqa: BLE001 - any broker fault is a broker failure
             self._failure("broker", exc, now)
@@ -965,7 +1032,7 @@ class RuntimeService:
             halt.parent.mkdir(parents=True, exist_ok=True)
             halt.write_text(f"engaged by the service at {now.isoformat()}: {reason}\n")
         self.coordinator.store.raise_exception(
-            now, BROKER_RECONNECT_PENDING, f"broker identity lockout: {reason}"
+            now, BROKER_RECONNECT_PENDING, P.lockout_record_text(self, reason, detail, now)
         )
         self.store.event(now, "BROKER_IDENTITY_LOCKOUT", reason=reason, detail=detail)
         self._check_halt(now)
@@ -1033,6 +1100,10 @@ class RuntimeService:
         queue = self._open_queue()
         if queue is None:
             return
+        # paper mode (DECIDED 94): only paper-portfolio-1's queue of attributions is applied, then
+        # recorded in its campaign journal (runtime.paper; every other mode: nothing here)
+        if self.paper and P.operator_queue_refused(self, queue):
+            return
         try:
             results = apply_pending(
                 coordinator=self.coordinator, runtime_store=self.store, queue=queue,
@@ -1044,6 +1115,8 @@ class RuntimeService:
         except (OperatorQueueUnavailable, sqlite3.DatabaseError, OSError):
             self._queue_unavailable("QUEUE_UNREADABLE")
             return
+        if self.paper:
+            P.operator_requests_applied(self, results)
         if self.queue_problem is not None:
             self.store.event(self.clock(), "OPERATOR_QUEUE_RESTORED", was=self.queue_problem)
             self.queue_problem = None
@@ -1087,6 +1160,8 @@ class RuntimeService:
             report.faults.append(_safe_error(exc))
             return
         self._success("source", now)
+        if self.operator:  # what the chain reader found beyond one line's refusal
+            self._operator_notices()
         for post in posts:
             try:
                 held, duplicate = self._handle(post)
@@ -1112,11 +1187,12 @@ class RuntimeService:
     def _handle(self, post: SourcePost) -> tuple[int, bool]:
         """One post through the whole pipeline. Returns (held action count, duplicate)."""
         if self.paper:  # THE PROVENANCE LOCK: before anything acts on the line
-            refused = P.line_problem(post)
+            refused = (P.line_problem(post, P.INSTRUCTIONS_OPERATOR, self.source.verdict(post))
+                       if self.operator else P.line_problem(post))
             if refused:
                 self._paper_line_refused(post, refused)
                 return 0, False
-        if post.is_live and post.published_at < self.first_start_at:
+        if (post.is_live or self._operator_line(post)) and post.published_at < self.first_start_at:
             # Existed before the first run: consumed and journaled by identity, never acted on.
             self.store.event(
                 self.clock(),
@@ -1128,7 +1204,7 @@ class RuntimeService:
                 first_start_at=self.first_start_at.isoformat(),
             )
             return 0, False
-        if self.source.realtime or post.is_live:
+        if self.source.realtime or post.is_live or self._operator_line(post):
             decision_now = self.clock()
         else:
             # Historical replay: decide as of the moment the post became available, exactly as
@@ -1158,6 +1234,8 @@ class RuntimeService:
                     for c in interpreted.classifications},
         )
         quotes = self._gate_quotes(mapped, decisions, decision_now, recorded)
+        if self.paper:  # paper-portfolio-1: openings sized from the broker's balance (else as is)
+            mapped, quotes = P.size_openings(self, post, mapped, decisions, quotes, decision_now)
         self.replay.gate_stamps = {}
         source = post.to_replay_source()
         result = self.replay.process(source, mapped, quotes, now=decision_now)
@@ -1275,6 +1353,9 @@ class RuntimeService:
         (never its text)."""
         now = self.clock()
         provenance = getattr(post.provenance, "value", str(post.provenance))
+        if self.operator:
+            self._operator_line_refused(post, why, provenance, now)
+            return
         self.store.event(now, P.LINE_NOT_LIVE, reason=why, source_id=post.source_id,
                          post_id=post.post_id, revision=post.revision, provenance=provenance,
                          published_at=post.published_at.isoformat(),
@@ -1289,6 +1370,54 @@ class RuntimeService:
             "on it (not interpreted, decided or sent; not in the publisher's book). Paper mode "
             "acts only on a line written live, published_at the moment it is written "
             "(docs/RUNTIME.md, paper mode)", now)
+
+    def _operator_line_refused(self, post: SourcePost, why: str, provenance: str,
+                               now: datetime) -> None:
+        """THE LOCK of an operator session (the owner's DECIDED 91): a line that is not an
+        OPERATOR_AUTHORED line as the one writer writes it, at an unbroken place in its file's
+        chain, is consumed and refused before anything acts on it, exactly as a refused line of a
+        live session is (``_paper_line_refused``). Journaled (``PAPER_OPERATOR_LINE_REFUSED``,
+        the reason naming the rule) and alerted once, by identifiers and times only."""
+        self.store.event(now, P.OPERATOR_LINE_REFUSED, reason=why, source_id=post.source_id,
+                         post_id=post.post_id, revision=post.revision, provenance=provenance,
+                         published_at=post.published_at.isoformat(),
+                         received_at=post.received_at.isoformat(),
+                         rule="an operator session acts only on a line the owner wrote through "
+                              "the one writer (OPERATOR_AUTHORED, stamped and chained); nothing "
+                              "of this one was acted on")
+        self.alerter.event(
+            f"EVENT:PAPER:OPERATOR_LINE_REFUSED:{post.source_id}:{post.revision}",
+            N.PAPER_OPERATOR_LINE_REFUSED, "Operator line refused: nothing acted on",
+            f"replay line {post.source_id} (revision {post.revision}, provenance {provenance}, "
+            f"stamped {post.published_at.isoformat()}) refused before anything acted on it: "
+            f"{why}. Write the instruction again with scripts/paper_operator_line.py if it still "
+            "stands (docs/RUNTIME.md, paper mode)", now)
+
+    def _operator_notices(self) -> None:
+        """What the operator reader found that is not one line's refusal: a broken chain (that
+        line and every later line of the file are refused until a new file) and a new file. Each
+        journaled and alerted once, by identifiers only."""
+        now = self.clock()
+        for event, detail in self.source.take_notices():
+            self.store.event(now, event, **detail)
+            if event == OL.CHAIN_BROKEN:
+                self.alerter.event(  # the file by its id, or its first line's hash if it has none
+                    f"EVENT:PAPER:OPERATOR_CHAIN_BROKEN:{detail.get('file') or detail.get('first')}"
+                    f":{detail['line']}",
+                    N.PAPER_OPERATOR_CHAIN_BROKEN, "Operator file broken: its lines are refused",
+                    f"the operator file {detail.get('file')} is broken at line {detail['line']}: "
+                    f"{detail['reason']}. That line and every later line of this file are "
+                    "refused, nothing of them acted on. Start a new file "
+                    "(scripts/paper_operator_line.py --config <config> --new-file; the old one is "
+                    "kept as evidence) and write the instruction again", now)
+            elif event == OL.NEW_FILE:
+                self.alerter.event(
+                    f"EVENT:PAPER:OPERATOR_NEW_FILE:{detail['file'] or detail['first']}",
+                    N.PAPER_OPERATOR_NEW_FILE,
+                    "Operator file: a new file is read",
+                    f"the operator file is now {detail['file']} (read from its first line); the "
+                    f"old file {detail.get('old_file')} was read through line "
+                    f"{detail.get('old_lines_read')}", now)
 
     def _journal_shadow_fills(self) -> None:
         """Records buffered before a journal was attached, and the stream-cap alert."""
@@ -1813,6 +1942,7 @@ class RuntimeService:
         report.unexplained = [d.kind.value for d in rec.blocking]
         if self.paper and not unreadable:
             self._paper_reconcile(now, report)
+            P.record_reconciliation(self, rec, now)  # paper-portfolio-1's count (else nothing)
         keep_recon: set[str] = set()
         # An explained safety discrepancy already alerts through its exception (below).
         for d in rec.unexplained:
@@ -1918,7 +2048,11 @@ class RuntimeService:
                 "; ".join(f"{e.kind}: {e.detail[:200]}" for e in state), now,
             )
         session = session_state(self.store)
-        if session["state"] == LOCKED_OUT:
+        changed = P.lockout_alert(self, session) if session["state"] == LOCKED_OUT else None
+        if changed is not None:  # the owner's C12 (paper-portfolio-1): a changed contract id
+            keep.add(changed[0])
+            self.alerter.raise_(*changed, now)
+        elif session["state"] == LOCKED_OUT:
             keep.add("BROKER:IDENTITY")
             self.alerter.raise_(
                 "BROKER:IDENTITY", N.BROKER_IDENTITY_MISMATCH, "Broker identity lockout",
@@ -2003,6 +2137,23 @@ class RuntimeService:
                     "unprotected and their sibling is not secured by the product: do not restart "
                     "while a share is held, and watch the exits in TWS", now)
             self.alerter.sweep("PAPER:", keep, now)
+        # 9. The conditions the source itself names (only a source with ``alert_conditions``).
+        self._raise_source_conditions(now)
+
+    def _raise_source_conditions(self, now: datetime) -> None:
+        """A source that defines ``alert_conditions()`` (key -> (kind, title, message), the
+        conditions true at its last poll) has each raised under ``SOURCE_CONDITION_PREFIX`` +
+        key, on the usual schedule, and resolved once it no longer names it. Only the collector's
+        delivery file defines it (``runtime.sources.DeliveryFileSource``): for every other source
+        this returns at once and no alert is raised or resolved."""
+        conditions = getattr(self.source, "alert_conditions", None)
+        if conditions is None:
+            return
+        keep = set()
+        for key, (kind, title, message) in conditions().items():
+            keep.add(SOURCE_CONDITION_PREFIX + key)
+            self.alerter.raise_(SOURCE_CONDITION_PREFIX + key, kind, title, message, now)
+        self.alerter.sweep(SOURCE_CONDITION_PREFIX, keep, now)
 
     def _heartbeat(self, report: CycleReport) -> None:
         now = self.clock()

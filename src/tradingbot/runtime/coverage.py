@@ -21,6 +21,9 @@ EXCEPTION_STATUSES = frozenset({"EXCEPTION", "UNRESOLVED", "REJECTED", "REFUSED"
 # Gateway reasons that carry no information about why (they prefix the specific ones).
 _GENERIC = frozenset({"SOURCE_AMBIGUITIES"})
 OPEN_UNDER_REVOKED_MAPPING = "OPEN_UNDER_REVOKED_MAPPING"
+# Kept apart (DECIDED 89): a row decided from a line the owner wrote himself (an operator paper
+# session) is evidence about execution, never about the families the publisher names: not counted.
+NOT_PUBLISHER_EVIDENCE = frozenset({"OPERATOR_AUTHORED"})
 
 
 def _family_of(row: dict) -> str | None:
@@ -36,7 +39,9 @@ def coverage_report(
     policy: MappingPolicy, actions: list[dict], positions: list[dict] | None = None
 ) -> list[dict]:
     """One row per family, sorted: entries first (by family), then families seen but unmapped.
-    ``positions`` are the open ideas as ``{"idea_id", "family"}`` (the family recorded on each)."""
+    ``positions`` are the open ideas as ``{"idea_id", "family"}`` (the family recorded on each).
+    A row whose ``provenance`` (its signal's, when the caller gives it) is OPERATOR_AUTHORED is
+    skipped: the publisher did not name that family."""
     rows: dict[str, dict] = {}
 
     def row_for(family: str) -> dict:
@@ -73,6 +78,8 @@ def coverage_report(
     for a in actions:
         family = _family_of(a)
         if not family or a.get("status") in NOT_COUNTED or a.get("action") in (None, "NO_TRADE"):
+            continue
+        if a.get("provenance") in NOT_PUBLISHER_EVIDENCE:
             continue
         r = row_for(family)
         r["signals"] += 1

@@ -195,20 +195,19 @@ class IndexExitPaperBroker(IbkrPaperBroker):
     """``IbkrPaperBroker`` for the runtime's ONE experiment, ``paper-runtime-1``. The session must
     be connected (order mode verified) when the binding is built: the index is resolved then."""
 
+    # The one experiment this binding serves (paper-portfolio-1's subclass names its own:
+    # ``portfolio_binding.PortfolioPaperBroker``, DECIDED 80).
+    EXPERIMENT = PAPER_RUNTIME_1
+
     def __init__(self, session: Any, *, sent_record: str | os.PathLike | None = None,
                  halt_file: str | os.PathLike | None = None) -> None:
-        if getattr(session, "caps", None) is not PAPER_RUNTIME_1:
+        if getattr(session, "caps", None) is not self.EXPERIMENT:
             raise BrokerError("the runtime binding serves the experiment "
-                              f"{PAPER_RUNTIME_1.name!r} only")
+                              f"{self.EXPERIMENT.name!r} only")
         super().__init__(session, exit_at_touch=True, strict_quotes=True)
         self._record_path = None if sent_record is None else Path(sent_record)
         self._recorded: dict[int, ProposedOrder] = self._load_record()
-        index = session.index or session.resolve_index()
-        self._index_ref = ContractRef(
-            symbol=index.symbol, asset_class=AssetClass.INDEX, sec_type=index.sec_type,
-            exchange=index.exchange or PAPER_RUNTIME_1.index_condition.exchange,
-            currency=index.currency, con_id=index.con_id,
-            min_tick=Decimal(str(index.min_tick)))
+        self._index_ref = self._index_contract(session)
         self.reference_reports: list[dict] = []  # evidence: every index read, in order
         # the HALT (the review's section 4): a marker in the runtime's state directory
         self._halt_path = None if halt_file is None else Path(halt_file)
@@ -242,6 +241,16 @@ class IndexExitPaperBroker(IbkrPaperBroker):
         self._record_retry_at = 0.0  # monotonic: when the unwritten record is written again
         self._listed: set[int] | None = None  # this client's orders the current read listed
         session.pre_send_check = self._pre_send  # every frame of the session passes it
+
+    def _index_contract(self, session: Any) -> ContractRef | None:
+        """The index the SESSION resolved for the caps' one condition (called once, when the
+        binding is built)."""
+        index = session.index or session.resolve_index()
+        return ContractRef(
+            symbol=index.symbol, asset_class=AssetClass.INDEX, sec_type=index.sec_type,
+            exchange=index.exchange or PAPER_RUNTIME_1.index_condition.exchange,
+            currency=index.currency, con_id=index.con_id,
+            min_tick=Decimal(str(index.min_tick)))
 
     def close(self) -> None:
         """Disconnect the order session (the runtime service's ``close`` in paper mode). Nothing is
