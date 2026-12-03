@@ -249,7 +249,9 @@ def test_the_runtime_builds_the_simulated_broker_or_the_paper_binding_only():
                 "tradingbot.ibkr_orders.caps", "tradingbot.ibkr_orders.config",
                 "tradingbot.ibkr_orders.runtime_binding", "tradingbot.ibkr_orders.session",
                 # correction round 1 (the build record): the journal's folder, SDK-free
-                "tradingbot.ibkr_orders.counter"}
+                "tradingbot.ibkr_orders.counter",
+                # DECIDED 80: the paper portfolio session's binding (paper-portfolio-1)
+                "tradingbot.ibkr_orders.portfolio_binding"}
             continue
         assert not {m for m in mods if m.startswith(("tradingbot.ibkr", "ibapi"))}, p.name
     # Every broker construction in the wiring: the SimBroker (mock) and the shadow builder,

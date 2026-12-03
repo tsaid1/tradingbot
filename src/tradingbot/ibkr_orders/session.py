@@ -82,6 +82,7 @@ from tradingbot.ibkr_orders.guard import (
     GuardContext,
     IndexFacts,
     MarketQuote,
+    PortfolioFacts,
     ProposedOrder,
     Refusal,
     RefusalReason,
@@ -102,6 +103,11 @@ from tradingbot.ibkr_orders.mapping import (
     classify_order_error,
     map_status,
     merge_status,
+)
+from tradingbot.ibkr_orders.portfolio import (
+    PortfolioJournal,
+    balance_problem,
+    frame_ceiling_problem,
 )
 from tradingbot.ibkr_orders.records import (
     AmendRejected,
@@ -221,6 +227,29 @@ def _condition_wire_problems(o, caps: ExperimentCaps, index_con_id: int | None) 
     return problems
 
 
+def _portfolio_oca_wire_problems(o, caps: ExperimentCaps) -> list[str]:
+    """paper-portfolio-1 at the wire (the independent review's B3): a one-cancels-all group only
+    on a SELL child (a parent id) of the caps' pinned type, named ``<its entry's reference>.OCA``
+    as the session names it (the frame's own reference is ``<prefix><entry>.STP`` or ``.TGT``: the
+    entry is that reference less the prefix and its last part); a type only with a group."""
+    if not o.ocaGroup:
+        return ["ocaType without a one-cancels-all group"] if o.ocaType else []
+    entry = o.orderRef[len(caps.ref_prefix):].rpartition(".")[0]
+    if (o.action != "SELL" or not o.parentId or o.ocaType != caps.oca_type or not entry
+            or o.ocaGroup != f"{entry}.OCA"):
+        return ["one-cancels-all group"]
+    return []
+
+
+def _with_idea(facts: PortfolioFacts | None, ideas: dict | None,
+               p: ProposedOrder) -> PortfolioFacts | None:
+    """paper-portfolio-1: the facts read for this evaluation, with the idea of an ADDITION as the
+    runtime's sizer handed it to the binding (``PortfolioPaperBroker.record_size``; the review's
+    D1). Anything else: the facts as read."""
+    idea = (ideas or {}).get(p.order_ref) if p.action == "BUY" else None
+    return facts if facts is None or idea is None else replace(facts, idea=idea)
+
+
 def _wire_check(req: PlaceOrderRequest, policy: tuple) -> list[str]:
     """Defence in depth at the wire: the decoded PLACE_ORDER against the caps and SDK defaults.
     ``policy``: (account, conId, caps) and, once a paper-test-3 session has resolved its index,
@@ -255,10 +284,17 @@ def _wire_check(req: PlaceOrderRequest, policy: tuple) -> list[str]:
         problems.append("transmit / orderRef / action")
     try:
         qty = Decimal(o.totalQuantity)
-        if not 0 < qty <= caps.max_order_quantity:
+        if caps.portfolio is not None:  # paper-portfolio-1: whole units, no one-share limit
+            if not (qty.is_finite() and qty > 0 and qty == qty.to_integral_value()):
+                problems.append("quantity")
+        elif not 0 < qty <= caps.max_order_quantity:
             problems.append("quantity")
     except InvalidOperation:
         problems.append("quantity")
+    if caps.portfolio is not None and o.action == "BUY" and o.tif != caps.portfolio.entry_tif:
+        problems.append("an entry is a DAY order")
+    if caps.portfolio is not None:  # paper-portfolio-1: the pair's group and its pinned type
+        problems += _portfolio_oca_wire_problems(o, caps)
     if caps.index_condition is not None:
         problems += _condition_wire_problems(o, caps, index_con_id)
     return problems
@@ -473,6 +509,7 @@ class _Track:
     tif: str = ""
     outside_rth: bool = False
     oca_group: str = ""
+    oca_type: int = 0  # paper-portfolio-1 only: the group's type as the broker's listing echoed it
     account: str = ""
     status: OrderStatus | None = None
     raw_status: str = ""
@@ -566,8 +603,13 @@ class PaperOrderSession(IbkrSession):
         self._wrapper = _OrderWrapper(self)
         self._client = _OrderClient(self._wrapper)  # the read-only client is discarded unused
         self._next_req_id = REQ_ID_BASE
-        self._counter = SubmissionCounter(config.state_dir, config.experiment,
-                                          config.connection.masked_account())
+        # paper-portfolio-1 (DECIDED 80): the campaign journal (no submission cap; contracts and
+        # fills recorded); every other experiment: exactly the submission counter, as before
+        self._counter = (PortfolioJournal if config.experiment.portfolio is not None
+                         else SubmissionCounter)(config.state_dir, config.experiment,
+                                                 config.connection.masked_account())
+        self._portfolio_facts: PortfolioFacts | None = None  # paper-portfolio-1: the last read
+        self.start_balance_check = ""  # paper-portfolio-1: the balance check made at connect
         self.count_problem = ""  # why the submission count is unknown, if it is
         self._broker_count: int | None = None  # taken once, before the first submission
         self._journal_resolved: dict[int, str] = {}  # earlier sessions' orders seen final
@@ -648,6 +690,8 @@ class PaperOrderSession(IbkrSession):
     @property
     def submissions_remaining(self) -> int | None:
         used = self._counter.used
+        if self._caps.portfolio is not None:  # paper-portfolio-1: no submission cap to count down
+            return None
         return None if used is None else max(self._caps.max_submissions - used, 0)
 
     def order_ids(self) -> dict[int, str]:
@@ -688,6 +732,204 @@ class PaperOrderSession(IbkrSession):
         placement and amendment of this experiment, in order)."""
         return self._counter.entries
 
+    # ------------------------------------------------------------------ paper-portfolio-1 (additive)
+    @property
+    def connection_problem(self) -> str | None:
+        """Why this session can no longer be used (reads only): its connection lost, poisoned, or
+        not READY; None while it is usable. The portfolio binding reconnects on it."""
+        with self._cond:
+            if self._connection_lost is not None:
+                return f"connection lost: {self._connection_lost}"
+            if self._poisoned is not None:
+                return "session poisoned"
+            if self._state is not SessionState.READY:
+                return f"session {self._state.value}"
+            return None
+
+    def campaign(self) -> dict:
+        """paper-portfolio-1 (reads only): the campaign journal's balance, its confirmed contracts
+        (symbol -> contract id) and its start lines; {} for every other experiment."""
+        if self._caps.portfolio is None or self._counter.used is None:
+            return {}
+        with self._cond:
+            return {"campaign_balance": self._counter.campaign_balance,
+                    "contracts": {s: r["con_id"] for s, r in self._counter.contracts.items()},
+                    "starts": len(self._counter.starts), "fills": len(self._counter.fills)}
+
+    def balance(self) -> tuple[Decimal | None, str]:
+        """paper-portfolio-1: ONE read of the broker's own reported balance
+        (``PortfolioRules.balance_tag`` in its currency; the account summary, account-checked).
+        (None, why) when it cannot be read; never a number from a config."""
+        rules = self._caps.portfolio
+        if rules is None:
+            return None, "not a portfolio experiment"
+        try:
+            summary = self.account_summary()
+        except IbkrError as exc:
+            return None, f"account summary unreadable: {type(exc).__name__}"
+        value = summary.values.get(rules.balance_tag)
+        if value is None or value.currency != rules.balance_currency:
+            return None, f"no {rules.balance_tag} in {rules.balance_currency}"
+        amount = _dec(value.value)
+        if amount is None or amount <= 0:
+            return None, f"{rules.balance_tag} is not a positive number"
+        return amount, ""
+
+    def journal_fills(self) -> int:
+        """paper-portfolio-1: write every execution of the experiment this session has seen and
+        the campaign journal does not hold yet (each once, by its id). Returns how many were
+        written. Raises if the journal cannot be written (nothing is then placed: the guard's
+        count is unknown)."""
+        if self._caps.portfolio is None or self._counter.used is None:
+            return 0
+        n = 0
+        with self._cond:
+            confirmed = self._counter.confirmed_con_ids()
+            for rec in list(self._execs.values()):
+                if rec.con_id in confirmed and self._experiment_exec(rec) and \
+                        rec.side in ("BUY", "SELL") and rec.shares > 0:
+                    n += self._counter.record_fill(exec_id=rec.exec_id, order_id=rec.order_id,
+                                                   con_id=rec.con_id, side=rec.side,
+                                                   shares=rec.shares, time=rec.time or "")
+        return n
+
+    def _experiment_exec(self, rec: ExecRecord) -> bool:
+        """Caller holds the lock. An execution of the experiment: its reference prefix, or this
+        client's order recorded in the journal or placed here (as ``_implied_position`` counts)."""
+        if rec.experiment:
+            return True
+        if rec.client_id != self._cfg.client_id:
+            return False
+        return rec.order_id in {e["order_id"] for e in self._counter.entries} or any(
+            t.order_id == rec.order_id and t.own and t.placed_here for t in self._tracks.values())
+
+    def _portfolio_start(self) -> None:
+        """paper-portfolio-1, at connect (after the baseline): the contract confirmed in the
+        campaign journal, the day's executions journaled, and one start line (positions read and
+        the position the journal implies, per contract)."""
+        if self._counter.used is None:
+            return  # the journal is missing or broken: nothing can be placed anyway
+        c = self.contract
+        self._counter.confirm_contract(symbol=c.symbol, sec_type=c.sec_type, currency=c.currency,
+                                       primary_exchange=c.primary_exchange or "",
+                                       con_id=c.con_id, min_tick=_dec(c.min_tick) or Decimal(0))
+        self.journal_fills()
+        implied = self._implied_position(c.con_id)
+        balance, _ = self.balance()  # read at the start too; the code is kept, never the amount
+        problem = balance_problem(self._caps.portfolio, balance, self._counter.campaign_balance)
+        self.start_balance_check = problem.split(":", 1)[0] if problem else "WITHIN_TOLERANCE"
+        self._counter.record_start(
+            positions={c.con_id: self._baseline_position or Decimal(0)},
+            implied={c.con_id: implied if implied is not None else Decimal(0)},
+            balance_result=self.start_balance_check)
+        self.position_check = {"read": str(self._baseline_position), "implied": str(implied),
+                               "agree": implied == self._baseline_position}
+
+    def _portfolio_implied(self, con_id: int) -> Decimal | None:
+        """paper-portfolio-1's ``_implied_position``: every execution of the experiment the
+        campaign journal holds (earlier days included) and every one received in this session,
+        each once; for an order placed here, what its status reports filled beyond its executions
+        so far. The position read is never used, so a read that lags is caught."""
+        sign = {"BUY": Decimal(1), "SELL": Decimal(-1)}
+        with self._cond:
+            if self._baseline_position is None or self._counter.used is None:
+                return None
+            fills = {r["exec_id"]: (r["order_id"], r["side"], Decimal(r["shares"]))
+                     for r in self._counter.fills if r["con_id"] == con_id}
+            for rec in self._execs.values():
+                if rec.con_id != con_id or not self._experiment_exec(rec):
+                    continue
+                if rec.side not in sign:
+                    return None
+                fills.setdefault(rec.exec_id, (rec.order_id, rec.side, rec.shares))
+            total, by_order = Decimal(0), {}
+            for order_id, side, shares in fills.values():
+                total += sign[side] * shares
+                by_order[order_id] = by_order.get(order_id, Decimal(0)) + shares
+            for t in self._tracks.values():
+                if t.own and t.placed_here and t.con_id == con_id:
+                    if t.action not in sign:
+                        return None
+                    total += sign[t.action] * max(t.filled - by_order.get(t.order_id, 0),
+                                                  Decimal(0))
+            # PF3: the owner's sales by hand allocated to the experiment's ideas (journaled)
+            total -= sum((Decimal(a["shares"]) for a in self._counter.allocations
+                          if a["con_id"] == con_id), Decimal(0))
+            return total
+
+    def confirmed_groups(self) -> dict[str, str]:
+        """paper-portfolio-1 (the review's C3): {order reference: group} for each own order whose
+        one-cancels-all group the broker's listing echoed with the pinned type (the guard's
+        netting reads the same filter, ``_fresh_state``). Memory only."""
+        if self._caps.portfolio is None:
+            raise OrderModeViolation("confirmed groups are read in paper-portfolio-1 only")
+        with self._cond:
+            return {t.order_ref: t.oca_group for t in self._tracks.values()
+                    if t.own and t.oca_group and t.oca_type == self._caps.oca_type}
+
+    def hand_executions(self) -> list[dict]:
+        """paper-portfolio-1 (PF3): every execution in the session's contract this session has
+        seen (today's, from ``reqExecutions``, and every one received live) that is NOT the
+        experiment's own (``_experiment_exec``): a sale or a purchase by hand. Memory only."""
+        if self._caps.portfolio is None:
+            raise OrderModeViolation("hand executions are read in paper-portfolio-1 only")
+        with self._cond:
+            con_id = self.contract.con_id
+            return [{"exec_id": r.exec_id, "side": r.side, "shares": r.shares,
+                     "time": r.time, "order_id": r.order_id}
+                    for r in self._execs.values()
+                    if r.con_id == con_id and not self._experiment_exec(r)]
+
+    def record_allocation(self, *, exec_id: str, idea_id: str, shares: int,
+                          request_id: str) -> str:
+        """paper-portfolio-1 (PF3, DECIDED 94): journal the owner's allocation of a sale by hand,
+        AFTER the execution core applied it. "ALREADY" when this (execution, idea) is journaled.
+        An execution this session has seen (the broker's executions of the account: today's, and
+        every one received live) must be NOT the experiment's own, in the session's contract, a
+        SELL, and the allocations of it within its shares; one it has not seen (a later day) is
+        recorded from the core's own row, which the core wrote after checking it at the broker.
+        "RECORDED" otherwise. Sends nothing."""
+        if self._caps.portfolio is None:
+            raise OrderModeViolation("an allocation exists in paper-portfolio-1 only")
+        with self._cond:
+            # the journal first (the review's round 4, B-2): an allocation already journaled is
+            # ALREADY, also on a later day when the broker no longer reports its execution
+            if any(a["exec_id"] == exec_id and a["idea_id"] == idea_id
+                   for a in self._counter.allocations):
+                return "ALREADY"
+            rec = next((r for r in self._execs.values() if r.exec_id == exec_id), None)
+            if rec is not None:  # seen by this session: checked again against the broker's own
+                if self._experiment_exec(rec) or rec.con_id != self.contract.con_id \
+                        or rec.side != "SELL":
+                    raise IbkrError(f"execution {exec_id} is not a sale by hand of this contract")
+                done = sum((Decimal(a["shares"]) for a in self._counter.allocations
+                            if a["exec_id"] == exec_id and a["idea_id"] != idea_id), Decimal(0))
+                if done + Decimal(shares) > rec.shares:
+                    raise IbkrError(f"execution {exec_id}: allocations beyond its {rec.shares} "
+                                    "shares")
+            # not seen (a later day): built from the execution core's own row, which the core
+            # wrote only after it checked the execution at the broker (its day, not the
+            # experiment's own, this contract, a sale): the review's round 4
+            written = self._counter.record_allocation(
+                exec_id=exec_id, idea_id=idea_id, con_id=self.contract.con_id, side="SELL",
+                shares=Decimal(shares), request_id=request_id)
+        return "RECORDED" if written else "ALREADY"
+
+    def position_agreement(self, *, read: bool = True) -> dict:
+        """paper-portfolio-1 (PF3): the session's contract (``symbol``, ``con_id``), the position the
+        campaign journal implies (``implied``: memory only) and, with ``read``, the broker's
+        position read now (``broker``; else None). The guard refuses every order while the two
+        differ."""
+        if self._caps.portfolio is None:
+            raise OrderModeViolation("the campaign's position agreement is paper-portfolio-1's")
+        c = self.contract
+        at_broker = None
+        if read:
+            at_broker = sum((r.quantity for r in self.positions() if r.con_id == c.con_id),
+                            Decimal(0))
+        return {"symbol": c.symbol, "con_id": c.con_id, "broker": at_broker,
+                "implied": self._portfolio_implied(c.con_id)}
+
     def historical_bars(self, request, *, timeout=None):
         """Not available on the order session: refused before the pacer or anything else is
         touched. Use a read-only ``IbkrSession``."""
@@ -715,6 +957,8 @@ class PaperOrderSession(IbkrSession):
                 self._contract = resolved
                 _set_policy(self._client.conn, (self._cfg.account, resolved.con_id, caps))
             self._take_baseline()
+            if caps.portfolio is not None:  # paper-portfolio-1: the contract confirmed, recorded
+                self._portfolio_start()
         except BaseException as exc:
             try:
                 self.disconnect()
@@ -725,6 +969,11 @@ class PaperOrderSession(IbkrSession):
 
     def disconnect(self) -> None:
         try:
+            if self._caps.portfolio is not None:  # paper-portfolio-1: no execution left unwritten
+                try:
+                    self.journal_fills()
+                except Exception as exc:  # noqa: BLE001 - recorded; the next start reads the day
+                    self.internal_errors.append(redact_accounts(f"fills not journaled: {exc}"))
             super().disconnect()
         finally:
             self._counter.close()
@@ -786,6 +1035,8 @@ class PaperOrderSession(IbkrSession):
             proposed = self._build(specs, ids)
             parent = proposed[0]
             extra = self._condition_context(proposed)  # paper-test-3 only; else nothing
+            if self._caps.portfolio is not None:  # paper-portfolio-1: the bracket's risk
+                extra = {"bracket": tuple(proposed)}
             for i, p in enumerate(proposed):  # the whole bracket first: nothing sent on a refusal
                 decision = self._evaluate(p, facts, position, working, len(proposed) - 1 - i,
                                           parent=parent if i else None, **extra)
@@ -1004,8 +1255,15 @@ class PaperOrderSession(IbkrSession):
                 raise OrderRefused(Refusal(RefusalReason.PRICE_INVALID,
                                            "the exit limit to be sent is unknown"))
             price = limit_price
-            qty = min(held if held is not None and held > 0 else Decimal(1),
-                      Decimal(self._caps.max_order_quantity))
+            if self._caps.portfolio is not None:
+                # paper-portfolio-1: the exit this order makes room for sells at most what it
+                # covers (several ideas may share the contract), never more than is held
+                with self._cond:
+                    covers = self._snap(t).remaining
+                qty = min(held if held is not None and held > 0 else Decimal(1), covers)
+            else:
+                qty = min(held if held is not None and held > 0 else Decimal(1),
+                          Decimal(self._caps.max_order_quantity))
             c = self.contract
             with self._cond:
                 probe_id = max(self._next_local_id, self._counter.max_order_id + 1,
@@ -1107,6 +1365,8 @@ class PaperOrderSession(IbkrSession):
         the position read, so a read that lags across a restart is caught. It assumes the account
         holds none of the contract outside the experiment (otherwise: a disagreement, refused).
         None when unknown."""
+        if self._caps.portfolio is not None:  # paper-portfolio-1: the campaign's fills, all days
+            return self._portfolio_implied(con_id)
         with self._cond:
             if self._baseline_position is None:
                 return None
@@ -1139,8 +1399,22 @@ class PaperOrderSession(IbkrSession):
         facts = ContractFacts(con_id=c.con_id, symbol=c.symbol, sec_type=c.sec_type,
                               currency=c.currency, min_tick=_dec(c.min_tick),
                               time_zone_id=c.time_zone_id, liquid_hours=c.liquid_hours)
+        if self._caps.portfolio is not None:  # the review's C5: never the previous order's facts,
+            self._portfolio_facts = None  # even when a read below fails (the guard then refuses)
         rows = self.positions()
         position = sum((r.quantity for r in rows if r.con_id == c.con_id), Decimal(0))
+        if self._caps.portfolio is not None:  # paper-portfolio-1: the balance, read for this order
+            self.journal_fills()
+            balance, _ = self.balance()
+            try:
+                other = sum((abs(r.quantity * Decimal(str(r.avg_cost))) for r in rows
+                             if r.con_id != c.con_id), Decimal(0))
+            except (InvalidOperation, ValueError):
+                other = None
+            self._portfolio_facts = PortfolioFacts(
+                balance=balance, campaign_balance=self._counter.campaign_balance,
+                confirmed_con_ids=self._counter.confirmed_con_ids(),
+                other_notional=other if other is None or other.is_finite() else None)
         snaps = self._open_snapshot()  # every row, whatever its status (an Inactive BUY counts)
         with self._cond:  # own orders sent and not final count even if no view shows them yet
             seen = {s.order_id for s in snaps if s.own}
@@ -1149,7 +1423,9 @@ class PaperOrderSession(IbkrSession):
                       and not t.rejected and t.status not in FINAL_STATUSES]
         working_ids = {(s.client_id, s.order_id) for s in snaps}
         with self._cond:  # an own order's group: the later of its send and the broker's echo
-            groups = {oid: t.oca_group for oid, t in self._tracks.items() if t.own}
+            # (paper-portfolio-1: only a group the broker's listing echoed with the pinned type)
+            groups = {oid: t.oca_group for oid, t in self._tracks.items() if t.own and (
+                self._caps.portfolio is None or t.oca_type == self._caps.oca_type)}
         # another client's order ids are not ours: give them ids that cannot collide (< 0)
         working = [WorkingOrder(order_id=s.order_id if s.own else -(n + 1),
                                 con_id=s.con_id, action=s.action, remaining=s.remaining,
@@ -1272,7 +1548,8 @@ class PaperOrderSession(IbkrSession):
                 limit_price=s.limit_price, stop_price=s.stop_price, tif=s.tif, outside_rth=False,
                 parent_id=ids[0] if i else 0, transmit=(i == len(specs) - 1),
                 oca_group=oca if i else "", conditions=conditions,
-                oca_type=self._caps.oca_type if (ic is not None and oca and i) else 0))
+                oca_type=self._caps.oca_type if (
+                    (ic is not None or self._caps.portfolio is not None) and oca and i) else 0))
         return out
 
     def _condition_context(self, proposed: Sequence[ProposedOrder], *, bracket: bool = True,
@@ -1359,7 +1636,9 @@ class PaperOrderSession(IbkrSession):
             now=self._now() + timedelta(seconds=ahead_seconds), implied_position=position[1],
             still_to_send=still, parent=parent, original=original, index=index,
             market_quote=market_quote, bracket=bracket, parent_limit=parent_limit,
-            entry_fill_price=entry_fill_price)
+            entry_fill_price=entry_fill_price,
+            portfolio=(_with_idea(self._portfolio_facts, getattr(self, "portfolio_ideas", None),
+                                  p) if self._caps.portfolio is not None else None))
         decision = order_guard(p, ctx)
         if self._caps.index_condition is not None and p.order_type == "MKT":
             # paper-test-3 evidence: what this evaluation (the guard's, then the re-check just
@@ -1389,8 +1668,9 @@ class PaperOrderSession(IbkrSession):
             o.lmtPrice = float(p.limit_price)
         if p.stop_price is not None:
             o.auxPrice = float(p.stop_price)
-        if p.oca_group:
-            o.ocaGroup, o.ocaType = p.oca_group, 1
+        if p.oca_group:  # the earlier experiments: type 1; paper-portfolio-1: its caps' (pinned)
+            o.ocaGroup, o.ocaType = p.oca_group, (
+                self._caps.oca_type if self._caps.portfolio is not None else 1)
         req = createPlaceOrderRequestProto(p.order_id, c, o)
         # The SDK omits a False bool (``if order.transmit: ...``); TWS's default for an absent
         # field is not documented, so presence is made explicit for both flags.
@@ -1413,6 +1693,21 @@ class PaperOrderSession(IbkrSession):
                     raise SendRefused(problem)
             req = self._proto(p)
             body = req.SerializeToString()
+            if self._caps.portfolio is not None:  # paper-portfolio-1: the wire's own check, run
+                # before the count too, so a frame it refuses is neither counted nor sent
+                policy = _POLICY.get(self._client.conn._token)
+                decoded = PlaceOrderRequest.FromString(body)
+                problems = (["no contract pinned"] if policy is None
+                            else _wire_check(decoded, policy))
+                o = decoded.order  # the review's C11: the frame's notional against the campaign
+                ceiling = frame_ceiling_problem(  # balance fixed at its start (a hard ceiling)
+                    o.orderType, o.totalQuantity,
+                    o.auxPrice if o.orderType == "STP" else o.lmtPrice, self._caps.portfolio,
+                    self._counter.campaign_balance)
+                if ceiling:
+                    problems.append(ceiling)
+                if problems:
+                    raise SendRefused(f"PLACE_ORDER refused at the wire: {problems}")
             self._counter.record(  # fsync'd before the wire
                 order_id=p.order_id, order_ref=req.order.orderRef, kind=kind, action=p.action,
                 quantity=p.quantity, order_type=p.order_type, limit_price=p.limit_price,
@@ -1669,6 +1964,8 @@ class PaperOrderSession(IbkrSession):
                     t = self._tracks[oid] = _Track(order_id=oid, own=True)
                 cached = self._status_cache.pop(oid, None)
                 t.fill_from_order(contract, order, state.status, self._caps.ref_prefix)
+                if self._caps.portfolio is not None:  # the type the broker holds the group with
+                    t.oca_type = int(order.ocaType or 0)
                 if adopted:
                     t.client_id = self._cfg.client_id
                 if self._caps.index_condition is not None:  # paper-test-3: the echo, recorded

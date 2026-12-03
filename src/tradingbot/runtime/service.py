@@ -209,11 +209,14 @@ FAILURE_KIND = {
 }
 
 
-def execution_config(config: RuntimeConfig) -> ExecutionConfig:
+def execution_config(config: RuntimeConfig, broker=None) -> ExecutionConfig:
     """The coordinator's settings from the runtime config (service and operator CLI alike). Paper
-    mode adds the bounded exit mode of the paper experiments (``runtime.paper``)."""
+    mode adds the bounded exit mode of the paper experiments (``runtime.paper``; the experiment the
+    paper binding ``broker`` serves: paper-portfolio-1's protection is good-till-cancelled)."""
+    paper = config.mode == P.PAPER_MODE
     return ExecutionConfig(
-        **(P.EXECUTION_OVERRIDES if config.mode == P.PAPER_MODE else {}),
+        **((P.execution_overrides(broker) if broker is not None else P.EXECUTION_OVERRIDES)
+           if paper else {}),
         halt_file=config.paths.halt_file,
         expected_account=config.execution.expected_account,
         max_submit_attempts=config.execution.max_submit_attempts,
@@ -296,11 +299,37 @@ class _PaperCoordinator(ExecutionCoordinator):
     the core executes it and at every read of that execution
     (``IndexExitPaperBroker.refreshed_reference_time``), then set back. No limit is changed."""
 
+    # The non-opening action the core is executing, kept for the first session's evidence only
+    # (``runtime.paper.close_read_evidence`` names a close's read after this action's idea; the
+    # review's round 6). The core never reads it; None outside such an execution.
+    paper_action = None
+
     def execute(self, source, action, gate, *, now=None):
         if action.action not in _NOT_OPENINGS:
             return super().execute(source, action, gate, now=now)
         with self.broker.refreshed_reference_time():
-            return super().execute(source, action, gate, now=now)
+            self.paper_action = action
+            try:
+                return super().execute(source, action, gate, now=now)
+            finally:
+                self.paper_action = None
+
+    def _usable_quote(self, contract, now):
+        """The core's own check, unchanged: what it returns is returned as it is, WHATEVER the
+        evidence does (the review's round 6: any exception of the delegate is swallowed and noted
+        as an evidence problem, never seen by the core). Only then the first session's evidence
+        of a quote that passed (the review's C10): handed to
+        ``runtime.paper.close_read_evidence``, which returns at once for every binding but
+        paper-portfolio-1's."""
+        out = super()._usable_quote(contract, now)
+        try:
+            P.close_read_evidence(self, out, now)
+        except Exception as exc:  # noqa: BLE001 - evidence only: nothing the core can see
+            try:
+                P.evidence_problem(self, exc)
+            except Exception:  # noqa: BLE001, S110 - not even the note may reach the core
+                pass
+        return out
 
 
 def _row_outcome(intent, filled: int) -> tuple[str, list[str], dict] | None:
@@ -463,7 +492,8 @@ class RuntimeService:
         self.notifier = notifier or N.LogFileNotifier(config.notification_log, self.clock)
         config.paths.state_dir.mkdir(parents=True, exist_ok=True)
         self.store = store or RuntimeStore(config.runtime_db)
-        self.mapping = (P.load_mapping(config.paths.mapping_file) if config.mode == P.PAPER_MODE
+        self.mapping = (P.load_mapping(config.paths.mapping_file, broker)
+                        if config.mode == P.PAPER_MODE
                         else MappingPolicy.from_toml(config.paths.mapping_file,
                                                      allow_what_if=allow_what_if_mapping))
         self.mapping.check_policy(config.policy)  # an anchored entry always has a stop
@@ -479,7 +509,8 @@ class RuntimeService:
         # Paper mode: the same core, with the close fix before a non-opening action executes
         core = _PaperCoordinator if config.mode == P.PAPER_MODE else ExecutionCoordinator
         self.coordinator = core(
-            broker, config.execution_db, config.policy, execution_config(config), clock=self.clock
+            broker, config.execution_db, config.policy, execution_config(config, broker),
+            clock=self.clock
         )
         self._wire_risk(broker)
         lexicon_sha256 = None
@@ -542,10 +573,13 @@ class RuntimeService:
                 self.store.event(now, "SHADOW_SIMULATED_FILL", **record)
         if self.paper:
             self._paper_block_openings()  # an open exception of the rule survives a restart
-            self.broker.anchor_limits = P.anchor_limits(self.mapping)  # the send deadline
+            # the binding's limits, once at start: the opening's send deadline (every paper
+            # binding, as before); paper-portfolio-1's binding also the close's quote-age limit
+            P.hand_limits(self)
             # what the session's approval names (the review's section 1), recorded at start
             self.paper_inputs = P.session_inputs(config, lexicon_sha256=lexicon_sha256,
-                                                 replay_sha256=replay_sha256)
+                                                 replay_sha256=replay_sha256,
+                                                 experiment=self.mapping.paper_experiment)
             self.store.event(now, "PAPER_SESSION_INPUTS", **self.paper_inputs)
             self.store.put("paper_inputs", self.paper_inputs, now)
 
@@ -770,6 +804,13 @@ class RuntimeService:
         return True
 
     def _journal_paper_reports(self, now: datetime) -> None:
+        try:  # paper-portfolio-1's first-session evidence (its delegate returns at once for every
+            P.journal_evidence(self, now)  # other binding); whatever it does, nothing reaches
+        except Exception as exc:  # noqa: BLE001 - the cycle: the HALT check runs as before; noted
+            try:  # as the hook's are (counted, journaled at the next call; nothing for any other)
+                P.evidence_problem(self, exc)
+            except Exception:  # noqa: BLE001, S110
+                pass
         for rec in self.broker.take_sibling_reports():
             self.store.event(now, "PAPER_SIBLING_SECURED" if rec.get("result") == "SECURED"
                              else "PAPER_SIBLING_NOT_SECURED", **rec)
@@ -849,8 +890,8 @@ class RuntimeService:
                                  after_failures=self.health["broker"].consecutive_failures)
                 reconnect()  # the adapter's own identity checks run again here
             identity = session_identity(self.broker)
-        except BrokerIdentityError as exc:
-            self._lockout(now, "IDENTITY_CHECK_FAILED", _safe_error(exc))
+        except BrokerIdentityError as exc:  # (the owner's C12: its own reason, portfolio only)
+            self._lockout(now, P.lockout_reason(self, exc), _safe_error(exc))
             return False
         except Exception as exc:  # noqa: BLE001 - any broker fault is a broker failure
             self._failure("broker", exc, now)
@@ -987,7 +1028,7 @@ class RuntimeService:
             halt.parent.mkdir(parents=True, exist_ok=True)
             halt.write_text(f"engaged by the service at {now.isoformat()}: {reason}\n")
         self.coordinator.store.raise_exception(
-            now, BROKER_RECONNECT_PENDING, f"broker identity lockout: {reason}"
+            now, BROKER_RECONNECT_PENDING, P.lockout_record_text(self, reason, detail, now)
         )
         self.store.event(now, "BROKER_IDENTITY_LOCKOUT", reason=reason, detail=detail)
         self._check_halt(now)
@@ -1055,6 +1096,10 @@ class RuntimeService:
         queue = self._open_queue()
         if queue is None:
             return
+        # paper mode (DECIDED 94): only paper-portfolio-1's queue of attributions is applied, then
+        # recorded in its campaign journal (runtime.paper; every other mode: nothing here)
+        if self.paper and P.operator_queue_refused(self, queue):
+            return
         try:
             results = apply_pending(
                 coordinator=self.coordinator, runtime_store=self.store, queue=queue,
@@ -1066,6 +1111,8 @@ class RuntimeService:
         except (OperatorQueueUnavailable, sqlite3.DatabaseError, OSError):
             self._queue_unavailable("QUEUE_UNREADABLE")
             return
+        if self.paper:
+            P.operator_requests_applied(self, results)
         if self.queue_problem is not None:
             self.store.event(self.clock(), "OPERATOR_QUEUE_RESTORED", was=self.queue_problem)
             self.queue_problem = None
@@ -1183,6 +1230,8 @@ class RuntimeService:
                     for c in interpreted.classifications},
         )
         quotes = self._gate_quotes(mapped, decisions, decision_now, recorded)
+        if self.paper:  # paper-portfolio-1: openings sized from the broker's balance (else as is)
+            mapped, quotes = P.size_openings(self, post, mapped, decisions, quotes, decision_now)
         self.replay.gate_stamps = {}
         source = post.to_replay_source()
         result = self.replay.process(source, mapped, quotes, now=decision_now)
@@ -1889,6 +1938,7 @@ class RuntimeService:
         report.unexplained = [d.kind.value for d in rec.blocking]
         if self.paper and not unreadable:
             self._paper_reconcile(now, report)
+            P.record_reconciliation(self, rec, now)  # paper-portfolio-1's count (else nothing)
         keep_recon: set[str] = set()
         # An explained safety discrepancy already alerts through its exception (below).
         for d in rec.unexplained:
@@ -1994,7 +2044,11 @@ class RuntimeService:
                 "; ".join(f"{e.kind}: {e.detail[:200]}" for e in state), now,
             )
         session = session_state(self.store)
-        if session["state"] == LOCKED_OUT:
+        changed = P.lockout_alert(self, session) if session["state"] == LOCKED_OUT else None
+        if changed is not None:  # the owner's C12 (paper-portfolio-1): a changed contract id
+            keep.add(changed[0])
+            self.alerter.raise_(*changed, now)
+        elif session["state"] == LOCKED_OUT:
             keep.add("BROKER:IDENTITY")
             self.alerter.raise_(
                 "BROKER:IDENTITY", N.BROKER_IDENTITY_MISMATCH, "Broker identity lockout",
