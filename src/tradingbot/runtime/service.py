@@ -204,11 +204,14 @@ FAILURE_KIND = {
 }
 
 
-def execution_config(config: RuntimeConfig) -> ExecutionConfig:
+def execution_config(config: RuntimeConfig, broker=None) -> ExecutionConfig:
     """The coordinator's settings from the runtime config (service and operator CLI alike). Paper
-    mode adds the bounded exit mode of the paper experiments (``runtime.paper``)."""
+    mode adds the bounded exit mode of the paper experiments (``runtime.paper``; the experiment the
+    paper binding ``broker`` serves: paper-portfolio-1's protection is good-till-cancelled)."""
+    paper = config.mode == P.PAPER_MODE
     return ExecutionConfig(
-        **(P.EXECUTION_OVERRIDES if config.mode == P.PAPER_MODE else {}),
+        **((P.execution_overrides(broker) if broker is not None else P.EXECUTION_OVERRIDES)
+           if paper else {}),
         halt_file=config.paths.halt_file,
         expected_account=config.execution.expected_account,
         max_submit_attempts=config.execution.max_submit_attempts,
@@ -453,7 +456,8 @@ class RuntimeService:
         self.notifier = notifier or N.LogFileNotifier(config.notification_log, self.clock)
         config.paths.state_dir.mkdir(parents=True, exist_ok=True)
         self.store = store or RuntimeStore(config.runtime_db)
-        self.mapping = (P.load_mapping(config.paths.mapping_file) if config.mode == P.PAPER_MODE
+        self.mapping = (P.load_mapping(config.paths.mapping_file, broker)
+                        if config.mode == P.PAPER_MODE
                         else MappingPolicy.from_toml(config.paths.mapping_file,
                                                      allow_what_if=allow_what_if_mapping))
         self.mapping.check_policy(config.policy)  # an anchored entry always has a stop
@@ -469,7 +473,8 @@ class RuntimeService:
         # Paper mode: the same core, with the close fix before a non-opening action executes
         core = _PaperCoordinator if config.mode == P.PAPER_MODE else ExecutionCoordinator
         self.coordinator = core(
-            broker, config.execution_db, config.policy, execution_config(config), clock=self.clock
+            broker, config.execution_db, config.policy, execution_config(config, broker),
+            clock=self.clock
         )
         self._wire_risk(broker)
         lexicon_sha256 = None
@@ -533,7 +538,8 @@ class RuntimeService:
             self.broker.anchor_limits = P.anchor_limits(self.mapping)  # the send deadline
             # what the session's approval names (the review's section 1), recorded at start
             self.paper_inputs = P.session_inputs(config, lexicon_sha256=lexicon_sha256,
-                                                 replay_sha256=replay_sha256)
+                                                 replay_sha256=replay_sha256,
+                                                 experiment=self.mapping.paper_experiment)
             self.store.event(now, "PAPER_SESSION_INPUTS", **self.paper_inputs)
             self.store.put("paper_inputs", self.paper_inputs, now)
 
@@ -1158,6 +1164,8 @@ class RuntimeService:
                     for c in interpreted.classifications},
         )
         quotes = self._gate_quotes(mapped, decisions, decision_now, recorded)
+        if self.paper:  # paper-portfolio-1: openings sized from the broker's balance (else as is)
+            mapped, quotes = P.size_openings(self, post, mapped, decisions, quotes, decision_now)
         self.replay.gate_stamps = {}
         source = post.to_replay_source()
         result = self.replay.process(source, mapped, quotes, now=decision_now)
@@ -1813,6 +1821,7 @@ class RuntimeService:
         report.unexplained = [d.kind.value for d in rec.blocking]
         if self.paper and not unreadable:
             self._paper_reconcile(now, report)
+            P.record_reconciliation(self, rec, now)  # paper-portfolio-1's count (else nothing)
         keep_recon: set[str] = set()
         # An explained safety discrepancy already alerts through its exception (below).
         for d in rec.unexplained:

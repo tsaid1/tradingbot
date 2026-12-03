@@ -67,9 +67,10 @@ def test_paper_test_1_caps_are_the_specified_constants():
     assert c.max_order_notional == Decimal(150)
     assert c.order_types == {"LMT", "STP"} and c.tifs == {"DAY"}
     assert c.long_only and not c.outside_rth_allowed
-    # paper-test-2: YOUR CALL 17; paper-test-3: DECIDED 71/72; paper-runtime-1: DECIDED 72 (R2P)
+    # paper-test-2: YOUR CALL 17; paper-test-3: DECIDED 71/72; paper-runtime-1: DECIDED 72 (R2P);
+    # paper-portfolio-1: DECIDED 80 (the paper portfolio session)
     assert list(C.EXPERIMENTS) == ["paper-test-1", "paper-test-2", "paper-test-3",
-                                   "paper-runtime-1"]
+                                   "paper-runtime-1", "paper-portfolio-1"]
     with pytest.raises(TypeError):
         C.EXPERIMENTS["other"] = c  # type: ignore[index]
 

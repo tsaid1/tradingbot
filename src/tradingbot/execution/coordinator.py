@@ -477,6 +477,12 @@ class ExecutionConfig(StrictModel):
     # stop is also placed again when the idea had a target (the target is not; see
     # PROTECTIVE_TARGET_NOT_REPLACED); the bounded mode leaves that case to a human, as before.
     exit_validity_seconds: float | None = Field(default=None, gt=0)
+    # THE FLOOR (paper-portfolio-1 only, DECIDED 89; additive, False by default = unchanged): in
+    # the bounded mode as well, an idea WITH a target gets its stop back after an exit that ended
+    # without flattening it, exactly as the default mode does (the stop alone; the target is not
+    # placed again and PROTECTIVE_TARGET_NOT_REPLACED records it). Set only by the runtime's
+    # ``runtime.paper.PORTFOLIO_EXECUTION_OVERRIDES``.
+    restore_stop_beside_target: bool = False
 
     @model_validator(mode="after")
     def _touch_needs_a_bounded_life(self):
@@ -1978,7 +1984,7 @@ class ExecutionCoordinator:
                         "resolved: it may still work at the broker, so no stop is placed beside "
                         "it; check the broker for the exit order, protect or exit by hand")
         if pos.protection_series == "REFERENCE" or pos.backstop_ref \
-                or (pos.target_ref and not targets_left):
+                or (pos.target_ref and not (targets_left or self.config.restore_stop_beside_target)):
             return skip("only a plain stop is placed again; a target, backstop or reference "
                         "condition is left to a human")
         if ref in self._settled_open:

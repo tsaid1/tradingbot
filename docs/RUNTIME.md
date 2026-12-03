@@ -13,7 +13,9 @@ by the strict `SimBroker`: `mode = "mock"` (a static invented market) and `mode 
 read-only IBKR paper quotes, see "Shadow mode" below); neither has any route to an order-capable
 broker. The third, `mode = "paper"`, runs the same service on ONE named paper experiment's
 order-capable binding (`paper-runtime-1`); it is NOT authorized to run: the owner approves each
-session (see "Paper mode" below).
+session (see "Paper mode" below). When the private order config names `paper-portfolio-1` instead,
+mode "paper" runs the paper PORTFOLIO session (see "Paper portfolio mode" at the end; NOT authorized
+either).
 
 ## Run it
 
@@ -1107,3 +1109,229 @@ or added as a family name removes a hold that protected against a second market;
 added as instruction wording widens what an anchor sentence may say. Nothing is accepted
 automatically, and no validator is relaxed: the loader still refuses a disqualifying word, a market
 noun as a non-market word and a marker word in an alias.
+
+## Paper portfolio mode (`paper-portfolio-1`; NOT authorized to run)
+
+The owner's decision of 2 December 2026 (DECIDED 80): ONE reusable paper portfolio session, run by
+the runtime in `mode = "paper"` INSTEAD of `paper-runtime-1` when the private order config names the
+experiment `paper-portfolio-1` (`orders = "paper-portfolio-1"`). The owner merges it and approves the
+paper campaign; nothing here runs before. Code: `ibkr_orders/caps.py` (`PAPER_PORTFOLIO_1`,
+`PortfolioRules`), `ibkr_orders/portfolio.py` (the campaign journal and the rules),
+`ibkr_orders/portfolio_binding.py` (`PortfolioPaperBroker`), `runtime/portfolio.py` (the sizer and
+the round-trip count), `runtime/paper.py` (the assembly, by experiment), `config/paper_portfolio_1.toml`
+(the committed portfolio mapping, loaded by its digest, `runtime.paper.PORTFOLIO_MAPPING_SHA256`).
+
+**Phase 1 has one route**: the ETF family the owner approved for paper and simulation (DECIDED 7),
+as shares with a LIMIT entry (DAY) and a protective STOP held at the broker (and a LIMIT target when
+the idea states one), long only, regular hours only, with every one of that family's approved terms
+(the entry rule, the stop rule, the session) except its size. The second phase (the index setup) and the
+third (the commodity futures) are not built; the hand-back lists what each needs.
+
+**What stays exactly as in paper mode** (the section above): every lock (the paper account the
+order config names, the paper environment, Read-Only refused, the committed mapping by its SHA-256,
+mode "paper" running nothing else, the build record, now in `paper-portfolio-1.evidence`, no
+operator tool, the private replay file, the session's input digests); one way to the wire (every
+placement and amendment through the guard, its re-check at the frame, the journal and the wire
+permit; every cancel through its own permit); protection believed only from the broker; the
+sibling of a filled exit secured or the HALT; the send-time deadline of an opening and the cancel
+of an entry still unfilled at it; the reconciliation rule; the HALT itself.
+
+**What the mode removes** (the owner's words: "Remove the experimental one-share, one-opening and
+submission-count caps from that mode"): the one-share limits per order and net, ONE OPENING PER
+JOURNAL, and the count of submissions. They still bind `paper-runtime-1` and the three staged
+experiments, whose caps digests are unchanged.
+
+**What keeps the mode safe instead**, each a rule in code with a test that it refuses (every number
+a code constant in `caps.PAPER_PORTFOLIO_1.portfolio`, the owner's to accept or change at merge):
+
+- *Instruments.* Only the families of the committed portfolio mapping with a route
+  (`PortfolioRules.routes`); each contract confirmed at the broker before its first order: resolved
+  by the session to exactly one contract id, recorded in the campaign journal, the same id required
+  at every later start (`ContractChanged` refuses the start otherwise) and on every frame
+  (`CONTRACT_NOT_CONFIRMED`, and the wire's pinned contract id).
+- *Size*, from the BROKER'S OWN reported balance (`NetLiquidation` in USD, read at every start (the
+  check's code, never the amount, in the journal's start line), once for each post that opens or
+  adds, and again by the session for every order it places; never a number in a config), by ONE
+  rule: an idea's entry-to-stop risk at most a quarter of one percent of the
+  balance; an idea's notional (and every BUY) at most a tenth; the contract's long notional
+  (held, working and this) at most a fifth; everything held at most the balance (no leverage);
+  whole units rounded down to a multiple of twelve, so that a half, a third or a quarter of an
+  opening is whole; a size of zero is HELD (`PORTFOLIO_SIZE_ZERO`). The sizer
+  (`runtime.portfolio.size_openings`) runs between the mapping policy and the gateway and gives the
+  family's terms exactly that size; the binding refuses any BUY whose size the sizer did not decide
+  for its reference (`PORTFOLIO_SIZE_NOT_DECIDED`); the guard re-checks the notional, the
+  contract's and the gross bound and a bracket's risk on every frame. An addition is sized against
+  the idea's own risk and notional already used.
+- *The balance.* Unreadable (`PORTFOLIO_BALANCE_UNKNOWN`), or more than a tenth away from the
+  campaign's balance recorded in the journal's header (`PORTFOLIO_BALANCE_OUT_OF_TOLERANCE`): every
+  opening and addition is held; exits, protection and amendments go on.
+- *The runaway stop* (NOT a submission cap; the owner asked for none and may remove this): one more
+  submission that would make more than twenty in any sixty seconds or more than two hundred in any
+  twenty-four hours HALTS the session (the HALT marker and alert of paper mode; nothing more is
+  sent). The journal's own times decide; cancels are never counted.
+- *Entries are DAY orders; GTC only on protection* (a stop, or a child of an entry):
+  `ENTRY_NOT_DAY`, `TIF_NOT_ALLOWED`. Nothing outside regular hours.
+- *The halt of new exposure* (DECIDED 89, point 4). While any held idea's STOP is not confirmed
+  by the broker's listing (working for what the idea holds less its exits the broker lists working;
+  and no open `UNPROTECTED_POSITION`, `PROTECTION_UNVERIFIED`, `EXIT_OUTCOME_UNKNOWN` or
+  `EXIT_CANCEL_UNCONFIRMED` for it: an exit that may have sold or may still sell confirms nothing),
+  no opening and no addition is sent in ANY idea of the session: the sizer holds them
+  (`PORTFOLIO_PROTECTION_UNCONFIRMED`) and the binding asks again, fresh, before every BUY and
+  refuses its frame. Exits, protective orders and their amendments still pass. It is journaled
+  when it starts and when it lifts (`PAPER_PORTFOLIO_EXPOSURE_HALTED`,
+  `PAPER_PORTFOLIO_EXPOSURE_LIFTED`) and alerted while it lasts (`PORTFOLIO:EXPOSURE_HALT`: what
+  each idea holds and what is missing). It lifts by itself once the broker lists that stop again,
+  or the idea is flat; a read that fails keeps it. A held idea whose TARGET is not working (not
+  listed, or recorded by the core as not replaced) never holds the halt: it is alerted on its own
+  (`PORTFOLIO:TARGET_MISSING`: what is held, the stop that works, that the target is not working
+  and why, and what the operator can do).
+- *The floor* (DECIDED 89, point 1; the core's one additive switch
+  `ExecutionConfig.restore_stop_beside_target`, set only by `PORTFOLIO_EXECUTION_OVERRIDES`). When
+  a close or a reduction ends without flattening an idea after its netting cancelled the idea's stop
+  and target (no usable quote after the cancels, a refused or failed submission, a part fill whose
+  rest is cancelled at its bounded life), the core first applies every fill, then places the STOP
+  again for what the idea still holds (the smallest of the ledger, the broker's room and what the
+  exit left unfilled), never beside an exit that may still work, and `_maintain_protection`
+  confirms it from the broker's listing. An idea WITH A TARGET gets its stop back too (the bounded
+  mode of `paper-runtime-1` leaves that idea to a human): the target is not placed again (beside
+  the stop, outside one group, the two could sell more than is held) and
+  `PROTECTIVE_TARGET_NOT_REPLACED` records it. After a refused or incomplete close the publisher's
+  idea is closed in the interpreter's book: the bot does not act on it again (a later close, stop
+  change or target change of it is held, `NO_OPEN_IDEA_IN_CONTEXT`), and no instruction can set a
+  new target for it. The shares stay protected by the stop until the owner sells them by hand in
+  TWS (the runbook: a refused close is completed by hand) or the stop fires; the
+  `PORTFOLIO:TARGET_MISSING` alert says so.
+
+**Positions held for days.** The protective orders are good-till-cancelled
+(`runtime.paper.PORTFOLIO_EXECUTION_OVERRIDES`: the bounded exit mode with `protective_tif = GTC`):
+they stay at the broker overnight and work again at the next regular session (a stock stop never
+fires outside regular hours: a gap at the open is not protected). Nothing is assumed after a
+restart: at each start the session reads the day's executions and the positions, confirms the
+contract against the journal, journals the day's executions of the experiment, and writes one start
+line; the core then reads positions, working orders and executions before anything is decided. The
+experiment's own position is implied by every fill the campaign journal holds (the broker reports
+today's executions only), so a position held overnight is not taken for a disagreement. A
+PROTECTIVE ORDER MISSING AT A START (the broker no longer lists it): the product places nothing on
+its own; the core reports the position unprotected (`UNPROTECTED_POSITION`, alerted), new exposure
+in every idea is halted (above), and the owner protects or closes it in TWS (the core's rules,
+docs/OPERATIONS.md). An own order the broker does not list in a read protects nothing until it does.
+
+**One journal for the campaign.** The experiment's journal
+(`<order state_dir>/ibkr_paper_orders/paper-portfolio-1.submissions`) and the runtime's state
+directory continue across restarts and days; nothing ends with a day or an opening. Created once:
+`python scripts/ibkr_paper_init_journal.py --config <order config> --campaign-balance <USD>` (the
+campaign's balance as the owner approves it; required for this experiment only). Its records: the
+header with the campaign's balance; every submission (fsync'd before its frame); every contract
+confirmed; every execution of the experiment (no price); one line per session start. Its integrity
+is checked at every start (the chain, the head anchor, the header, every record, one contract line
+per symbol, one fill line per execution); anything else and nothing can be placed. Its growth: at
+most two hundred submissions a day (the runaway stop), one line per fill, per contract and per
+start.
+
+**Reconnect.** A lost session (TWS's daily restart, a network loss) is replaced by a new one of the
+same order config, connected through every check again (identity, order mode, the contract against
+the journal, the baseline); the service then runs its full resync before new exposure is allowed. A
+session under another account locks the service out, as in every mode.
+
+**The HALT and its narrow retry** are paper mode's (above), inherited unchanged. The stop and target
+of one entry are one pair, like the index pair: a sold exit's sibling is secured or the session
+HALTS (a group that is not exactly the two exits HALTS too); the runaway stop HALTS as well. The
+narrow retry withholds its cancel while the broker holds any share of the contract: with several
+ideas in one contract it therefore does nothing until the owner acts, and the HALT's alert stays.
+
+**Timing, measured on the fake with the order session's production reads, the clock flowing** (no
+limit was changed). An opening's last frame leaves about two seconds before its send deadline (the
+execution quote's older side plus its age limit binds; this route has no index read): a broker
+about two seconds slower than the fake refuses openings at the deadline, nothing sent. A PUBLISHER
+CLOSE completes since the runtime correction's close fix (the reference time refreshed at every
+read of a non-opening action): measured over ten closes of an idea with a stop only and ten of an
+idea with a stop and a target, every one EXECUTED and flat; from the stop's cancel to the sale
+about one second (1.01 to 1.07 s); each exit read judged at most 2.12 s old (its own one-second
+read and its sides' age at observation) against the policy's `max_quote_age_seconds`, so the room
+is that limit less about 2.1 s (about 2.9 s at five seconds, about 0.9 s at three). A failure AFTER
+the cancels needs the quote to become unusable within those seconds (a feed that stops printing, a
+quote that is not live, a machine stalled longer than the room); the floor then gives the stop back
+(measured with a genuinely stale quote, which waits its whole eight-second window: about eight
+seconds without a stop) and the owner completes the close by hand in TWS. A quote that goes stale
+between the target's cancel and the stop's does not keep the stop (the stop's own dry check asks
+whether the exit can be priced, not how old the quote is): the stop is cancelled too and the floor
+gives it back. Until the owner decides otherwise every publisher close is to be watched.
+
+**Liveness.** The service must run, with the heartbeat watchdog watched, during every regular session
+in which anything is held or works: an execution while it is down that has aged out of the day's
+executions by its next start leaves the campaign journal and the broker disagreeing, and from then
+on every order in that contract is refused for the rest of the campaign (`POSITION_DISAGREEMENT`).
+Nothing in TWS or in the product settles the journal; the stops already at the broker keep working.
+The runbook below says what the owner does then ("When trading in a contract has ended").
+
+**Several ideas in one contract.** The execution layer holds them (the core attributes each fill
+to its idea; the binding and the guard net and dry-check each idea's pair). Today the interpreter
+holds a second opening on the same side while the publisher's first idea on that asset is open
+(`EXISTING_OPEN_IDEA_SAME_SIDE_IN_CONTEXT`), and then every follow-up on that asset
+(`MULTIPLE_OPEN_IDEAS_IN_CONTEXT`); two ideas are held in one contract only when the publisher's
+first idea was recorded closed while the bot still holds it (a late close). Changing that is an
+interpreter decision for the owner.
+
+**The count.** `python scripts/paper_portfolio_count.py --state-dir <runtime state dir>` (reads
+only) prints the completed round trips per family against the target of thirty-six and which of the
+owner's four kinds each included (an overlapping idea, a reduction, an amendment, a reconnect):
+counts only, no level, no account. An idea the ledger still holds while the last reconciliation
+found the broker holding less of its contract (ended outside the bot: a sale by hand, say) is
+never counted and never shown as open: it is reported "held by the ledger, not by the broker: not
+counted". In this build nothing settles the ledger or the campaign journal after a sale by hand:
+the sale ends trading in that contract for the campaign (below, "When trading in a contract has
+ended").
+
+### Running the paper portfolio campaign (runbook)
+
+**Before the first session.** The broker must have been shown, on the paper account, everything the
+paper experiments' first session must show (the section above) that this route uses, and in
+particular: a bracket whose parent is a DAY limit and whose stop (and target) is GTC is accepted; the
+GTC stop stays working after the parent fills, through the session's end, overnight and across a
+TWS restart, and is listed again (same order id, client id, reference and parent) after a
+reconnect; it works again at the next regular session; an amendment of its price and of its
+quantity is confirmed by the broker's listing; its one-cancels-all target is cancelled by the
+broker when the stop fills (and the stop when the target fills); the account summary reports
+`NetLiquidation` in USD; the day's executions are reported after a reconnect.
+
+**Once.** Record the build in `paper-portfolio-1.evidence`, create the campaign journal with the
+approved balance, and keep the runtime's state directory, the order state directory and the
+replay file outside the checkout, as in paper mode.
+
+**Every trading day.** Start the service before the open (never with `--once`, which paper mode
+refuses); the start message prints the session inputs; keep the watchdog and the alert channel
+watched (`PAPER_HALT`,
+`PAPER_WORKING_ORDER_WHILE_FLAT`, `UNPROTECTED_POSITION`, the broker alerts, the heartbeat). Do not
+stop the service while anything is held or works, except to act on a HALT.
+
+**When trading in a contract has ended.** Three events end trading in a contract for the rest of
+the campaign. *A sale by hand, or a fill in a session the service missed* (an execution that aged
+out of the day's executions before its next start): the campaign journal and the broker then
+disagree, so every placement and amendment in that contract is refused (`POSITION_DISAGREEMENT`),
+and nothing in TWS or in the product settles it. Of the cancels, only a stop's is judged (its check
+that the exit it makes room for would pass). A publisher's close attempted in that state still
+cancels the idea's target; then the stop's check refuses its cancel, and the stop stays. The
+sibling of an exit that fills is still cancelled. The stops already at the broker keep working.
+Keep the service running while anything is held: it alerts and keeps its heartbeat, and it places
+and amends nothing in that contract. *A changed contract id* (a corporate action, say): the
+session's start is refused (`ContractChanged`). At a reconnect of a running service the reconnect
+fails the same way, and the service then runs without a broker session: it alerts the broker
+failure and keeps its heartbeat, but it reads, places and cancels nothing. Nothing but the broker's
+own one-cancels-all group then cancels the sibling of an exit that fills. Its alert reads as any
+broker failure; the service's journal names `ContractChanged`. Once the service stops or restarts
+there is no service at all: no alert and no heartbeat, only the heartbeat watchdog's alert. In
+phase 1, with one route, that ends the whole session. Whatever changed the contract id may also
+have changed the orders at the broker: check every order of the experiment in TWS. Close each idea
+by hand when you choose, in this order. (1) In TWS, cancel the bot's orders for that idea (its
+stop, and its target if it has one) and wait until TWS shows each of them Cancelled. If TWS shows
+one of them Filled or partly filled instead, those shares are already sold. (2) At once (the shares
+have no stop from the cancels on), sell no more than TWS's position in that contract less the
+quantities of the bot's sells still working there for the other ideas (each idea's stop, its target
+counted once with it), never the count an alert or the ledger gives. (3) Never place a stop of your
+own beside one of the bot's stops (the two could sell the same shares twice). Once no idea is held
+in that contract and no order of the experiment works there, stop the service; the count's result
+for that contract stays as it was.
+
+**After the campaign.** Every idea flat, no working order of the experiment, the reconciliation
+clean; keep the journal, the evidence and the state directory; the count gives the campaign's
+result.

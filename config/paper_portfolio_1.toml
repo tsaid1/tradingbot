@@ -1,0 +1,39 @@
+# THE PORTFOLIO MAPPING OF paper-portfolio-1 (DECIDED 80; NOT authorized to run; the owner accepts it
+# at merge and approves the paper campaign). Identified by CONTENT: the runtime loads it only in
+# mode = "paper", only when the private order config names paper-portfolio-1, only through
+# tradingbot.runtime.paper.load_mapping, and only when this file's SHA-256 equals
+# tradingbot.runtime.paper.PORTFOLIO_MAPPING_SHA256. Any edit (a comment included) makes it
+# unloadable until that constant is changed in code, through review.
+#
+# PHASE 1: one route, the ETF family the owner approved for paper and simulation on 12 November
+# 2026 (DECIDED 7), with every one of its approved terms as config/instrument_mapping.toml states
+# them, and ONE difference: its SIZE. In this mode every opening and addition is sized from the
+# broker's own reported balance by the experiment's rule in code (runtime.portfolio, the sizer),
+# never by a number in a file. The sizing below is a fail-closed floor that no sized order uses:
+# without the sizer's terms the gateway blocks any entry (a notional of one dollar), and the
+# binding refuses any entry whose size the sizer did not decide.
+#
+#   vehicle     the ETF's shares, long only; a LIMIT entry (DAY), a protective STOP (and a LIMIT
+#               target when the idea states one) held at the broker GOOD-TILL-CANCELLED
+#   entry       an explicit entry price, or the anchored entry (REFERENCE_AS_COLLAR): a LIMIT at the
+#               live ask within the anchor's limits, at most 90 s after publication, the bid and ask
+#               each at most 3 s old
+#   stop        required; at most 5 % from the entry and from the limit
+#   session     regular US hours, 09:30 to 16:00 New York, Monday to Friday
+version = 2
+
+[[mapping]]
+family = "TLT"
+basis = "DIRECT"
+approved = true
+approved_by = "paper-portfolio-1-owner-to-accept-at-merge"
+approved_at = 2026-12-02T12:00:00Z
+note = "PORTFOLIO MAPPING of paper-portfolio-1, phase 1: the owner's approved terms of this family (DECIDED 7), sized from the broker's balance by the experiment's rule in code. Loaded by content in mode paper only."
+reference = { sec_type = "STK", asset_class = "ETF", symbol = "TLT", exchange = "SMART", currency = "USD" }
+execution = { sec_type = "STK", asset_class = "ETF", symbol = "TLT", exchange = "SMART", currency = "USD" }
+sizing = { units_per_signal = 1, max_units = 1, max_notional = "1" }
+session = { policy = "REGULAR_ONLY", timezone = "America/New_York", days = ["MON", "TUE", "WED", "THU", "FRI"], regular = ["09:30-16:00"] }
+long_only = true
+max_stop_distance = "5%"
+entry_rule = "REFERENCE_AS_COLLAR"
+entry_anchor = { max_adverse_move = "0.3%", max_favourable_move = "0.6%", max_signal_age_seconds = 90, anchor_scope = "SINGLE_MARKET_POST", max_quote_age_seconds = 3, environment = "PAPER", standalone_level_sentence = true }
