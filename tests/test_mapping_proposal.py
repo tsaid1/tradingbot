@@ -121,7 +121,7 @@ def test_module_and_script_need_no_ibapi():
     code = ("import sys\n"
             "import tradingbot.runtime.mapping_proposal\n"
             "assert not any(m == 'ibapi' or m.startswith('ibapi.') for m in sys.modules)\n")
-    r = subprocess.run([sys.executable, "-c", code], check=False, cwd=ROOT,
+    r = subprocess.run([sys.executable, "-B", "-c", code], check=False, cwd=ROOT,
                        capture_output=True, text=True,
                        env={"PYTHONPATH": str(ROOT / "src"), "PATH": "/usr/bin:/bin"})
     assert r.returncode == 0, r.stderr

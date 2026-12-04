@@ -155,6 +155,37 @@ def test_a_refused_write_the_collectors_setup_catches_still_fails_the_step(tmp_p
     assert f"{WRITE_REFUSED} event=open" in r.stdout and list(outside.iterdir()) == []
 
 
+PROCESSES = {  # N7: every way the collector's Python code could start a process
+    "a subprocess": ("__import__('subprocess').run(['/usr/bin/true'])", "subprocess.Popen"),
+    "os.system": ("os.system('/usr/bin/true')", "os.system"),
+    "an exec": ("os.execv('/usr/bin/true', ['true'])", "os.exec"),
+    "a posix_spawn": ("os.posix_spawn('/usr/bin/true', ['true'], dict(os.environ))",
+                      "os.posix_spawn"),
+    "a spawn": ("os.spawnv(os.P_WAIT, '/usr/bin/true', ['true'])", "os.fork"),  # POSIX: forks
+    "a fork": ("os.fork() or None", "os.fork"),
+    "one the collector's own code catches": (
+        ("with __import__('contextlib').suppress(OSError): "
+         "__import__('subprocess').run(['/usr/bin/true'])"), "subprocess.Popen"),
+}
+
+
+@pytest.mark.parametrize("case", list(PROCESSES))
+def test_the_backstop_refuses_every_process_the_collectors_code_would_start(tmp_path, case):
+    """N7 (the review of d68dd24): a child process is not hooked, so the backstop refuses process
+    creation itself (subprocess, os.system, exec, posix_spawn, spawn, fork), from the collector's
+    import on, names the event and fails the step, also when its own code catches the refusal."""
+    from dlv_proof import PROCESS_REFUSED
+
+    root = tmp_path / "root"
+    root.mkdir()
+    code, event = PROCESSES[case]
+    tools = stand_in_collector(tmp_path / "collector", import_code=code)
+    r = collector_step(tools, root, SETUP)
+    assert r.returncode == 3, (r.stdout, r.stderr)
+    assert f"{PROCESS_REFUSED} event={event}" in r.stdout, r.stdout
+    assert not any(p.name == "delivery.jsonl" for p in root.rglob("*"))  # no starting point
+
+
 @pytest.mark.parametrize("missing", ["allowance_path", "token_file", "client_file"])
 def test_a_setup_path_the_guard_cannot_find_refuses_the_step(tmp_path, missing):
     """The review of fa675df, round 2: a function or config key the guard expects but cannot

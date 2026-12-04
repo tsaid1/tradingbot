@@ -139,7 +139,7 @@ def test_a_shadow_mode_lockout_imports_no_module_of_the_order_package(tmp_path):
     env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "HOME": str(tmp_path)}
     env.pop("TRADINGBOT_BLOCK_IBAPI", None)
     r = subprocess.run(
-        [sys.executable, "-I", str(script), str(work), str(ROOT / "tests"),
+        [sys.executable, "-I", "-B", str(script), str(work), str(ROOT / "tests"),
          str(ROOT / "config" / "instrument_mapping.toml"), str(ROOT / "src")],
         env=env, capture_output=True, text=True, check=False, timeout=300, cwd=tmp_path)
     assert r.returncode == 0, r.stderr[-3000:]

@@ -13,7 +13,8 @@ private: the proof runs it only when its folder is NAMED (``TRADINGBOT_SP500_TOO
 (1) THE BACKSTOP, an audit hook installed before anything of the collector is imported
 (``write_guard``): every write-open, creation, rename, removal, permission change or database
 connection whose path does not resolve under the step's scratch root is refused and the step exits
-3 (``COLLECTOR_REFUSED code=WRITE_OUTSIDE_SCRATCH_ROOT``); its temporary files go inside that root;
+3 (``COLLECTOR_REFUSED code=WRITE_OUTSIDE_SCRATCH_ROOT``), and so is every process it would start
+(``COLLECTOR_REFUSED code=PROCESS_REFUSED``: a child is not hooked); its temporary files go inside that root;
 (2) the paths the collector NAMES (``paths()``, its setup's token and client files, the allowance
 marker) must resolve under the root (``outside_root``; ``PATH_OUTSIDE_SCRATCH_ROOT``), checked
 before its starting point or a delivery is written, and a name the guard expects but cannot find
@@ -154,6 +155,11 @@ _WRITE_EVENTS = frozenset({"os.mkdir", "os.rename", "os.remove", "os.rmdir", "os
 _TWO_PATHS = frozenset({"os.rename", "os.link", "os.symlink", "shutil.copyfile",
                         "shutil.copytree", "shutil.move"})
 _OPEN_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+# N7 (the review of d68dd24): Python's audit events that start a process. A child process is not
+# hooked, so the backstop refuses every one, wherever it would run.
+PROCESS_REFUSED = "COLLECTOR_REFUSED code=PROCESS_REFUSED"
+_PROCESS_EVENTS = frozenset({"subprocess.Popen", "os.system", "os.exec", "os.posix_spawn",
+                             "os.spawn", "os.fork", "os.forkpty", "pty.spawn", "os.startfile"})
 
 
 def write_guard(root: Path, refusals: list):
@@ -161,8 +167,10 @@ def write_guard(root: Path, refusals: list):
     installed before anything of the collector is imported. Every write-open, creation, rename,
     removal, permission change or database connection whose path does not resolve under the
     scratch ``root`` (symlinks resolved) is refused (``PermissionError``) and named by its audit
-    event (never its path); ``refusals`` records each, so a step whose code caught the error still
-    exits 3."""
+    event (never its path); so is every process it would start (N7, the review of d68dd24:
+    ``subprocess``, ``os.system``, ``exec``, ``posix_spawn``, ``spawn``, ``fork``), since a child
+    process is not hooked (``PROCESS_REFUSED``). ``refusals`` records each, so a step whose code
+    caught the error still exits 3."""
     base = os.path.realpath(root)
 
     def written(event: str, args: tuple) -> list:
@@ -176,6 +184,10 @@ def write_guard(root: Path, refusals: list):
         return list(args[:1]) if event in _WRITE_EVENTS else []
 
     def hook(event: str, args: tuple) -> None:
+        if event in _PROCESS_EVENTS:  # N7: no process of the collector's, inside the root or not
+            refusals.append(event)
+            print(f"{PROCESS_REFUSED} event={event}", flush=True)
+            raise PermissionError(PROCESS_REFUSED)
         for path in written(event, args):
             if not isinstance(path, (str, bytes, os.PathLike)):
                 continue  # a descriptor: its path was checked when it was opened
@@ -407,6 +419,12 @@ class Proof:
                                               "revised_at", "received_at", "window")})
         return out
 
+    def handoff_start_flags(self) -> list:
+        """The ``test`` value of each START line of the handoff (codes only)."""
+        return [d.get("test", "<missing>") for d in
+                (json.loads(raw) for raw in self.handoff.read_bytes().split(b"\n")[:-1])
+                if d.get("kind") == "START"]
+
     # ------------------------------------------------------------------ the runtime
     def at(self, moment: datetime) -> None:
         """The runtime's clock to ``moment``, never back (it may already be later)."""
@@ -418,8 +436,10 @@ class Proof:
     def start_runtime(self) -> None:
         from r2p_harness import PaperRun
 
+        # The collector runs in its test mode on the fake delivery (invented posts): the session
+        # is a REHEARSAL (N3; without the mark the source stops at the first of its posts).
         source = {"kind": "replay", "file": str(self.handoff), "format": "sp500_delivery",
-                  "expected_author_id": AUTHOR}
+                  "expected_author_id": AUTHOR, "rehearsal": True}
         self.run = PaperRun(self.dir / "runtime", start=T0, source=source,
                             product_timings=self.product_timings)
         if self.product_timings:  # the index prints every second, as the connection's proofs
@@ -566,6 +586,11 @@ def _delivery_and_decision(pr: Proof, say, *, redelivered: bool) -> dict:
                         "crash_after": index if redelivered else None})
     posts = pr.handoff_posts()
     _check(len(posts) == 1, S1, f"the handoff holds {len(posts)} POST lines, not 1")
+    # N3 relies on it: the collector's own START line says its test mode (a real boolean)
+    flags = pr.handoff_start_flags()
+    _check(bool(flags) and all(f is True for f in flags), S1,
+           f"the collector's START line(s) in its test mode carry test={flags}, not true")
+    say(f"  COLLECTOR TEST MODE (N3): its START line(s) carry test={flags}")
     line = posts[0]
     _check(any(x.startswith(f"POST post={line['post_id']} ") for x in out), S1,
            "the collector printed no POST line for the delivered post")

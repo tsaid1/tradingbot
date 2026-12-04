@@ -23,10 +23,11 @@ from tradingbot.runtime import app as A
 from tradingbot.runtime.sources import DeliveryFileSource
 
 
-def delivery_run(tmp_path: Path) -> tuple[Handoff, PaperRun]:
+def delivery_run(tmp_path: Path, *, rehearsal: bool = False) -> tuple[Handoff, PaperRun]:
     handoff = Handoff(tmp_path / "collector")
     handoff.append(event_line("START_POINT", at="x", mode="WINDOW_START", since_id_set=False))
-    return handoff, PaperRun(tmp_path / "runtime", source=handoff.source_table())
+    return handoff, PaperRun(tmp_path / "runtime", source={
+        **handoff.source_table(), **({"rehearsal": True} if rehearsal else {})})
 
 
 def deliver(run: PaperRun, handoff: Handoff, text: str, *, age: float = 1.0,
@@ -423,6 +424,54 @@ def test_a_delivery_file_replaced_mid_session_stops_the_source_and_alerts_at_onc
         assert run.protection() == ["CONFIRMED"]
 
 
+def test_reading_resumed_after_a_stop_is_told_once_naming_the_line(tmp_path):
+    """The resume notification through the paper runtime (the review of d68dd24, sections 6 and 8):
+    the delivery file is shortened (the source stops, the owner is told), then the collector's
+    original file is put back: the cycle that reads it again notifies ONE
+    ``DELIVERY_SOURCE_RESUMED`` naming the line reading resumed at and warning that the posts read
+    now may be decided late; the stop's alert is resolved; nothing is notified again."""
+    from tradingbot.runtime.service import SOURCE_CONDITION_PREFIX
+    from tradingbot.runtime.sources import DELIVERY_SOURCE_RESUMED, DELIVERY_SOURCE_STOPPED
+
+    handoff, run = delivery_run(tmp_path)
+    handoff.append(event_line("START", at="2026-12-16T14:59:00Z", test=False))
+    with run:
+        opened(run, handoff)  # its post on line 3
+        original = handoff.path.read_bytes()
+        fd = os.open(handoff.path, os.O_WRONLY | os.O_TRUNC)
+        os.close(fd)  # shortened to nothing
+        run.advance(5)
+        run.cycle()
+        assert [k for k, _, _ in run.notifier.sent].count(DELIVERY_SOURCE_STOPPED) == 1
+        assert [k for k, _, _ in run.notifier.sent].count(DELIVERY_SOURCE_RESUMED) == 0
+        fd = os.open(handoff.path, os.O_WRONLY)
+        try:
+            os.write(fd, original)  # the collector's original file put back
+        finally:
+            os.close(fd)
+        for _ in range(30):  # past the source's backoff after the failure
+            run.advance(1)
+            if run.service.health["source"].due(run.clock()):
+                break
+        run.cycle()
+        told = [(t, m) for k, t, m in run.notifier.sent if k == DELIVERY_SOURCE_RESUMED]
+        assert len(told) == 1, run.notifier.sent
+        title, message = told[0]
+        assert title == "Delivery file: the runtime reads posts again (they may be late)"
+        assert "reads the delivery file again, from line 4: its stop at line 3 (code "\
+               "FILE_SHRUNK) has ended" in message and "may be decided late" in message
+        assert message.startswith("Check the position and its exits in TWS")  # F1
+        assert message.endswith(f"Delivery file: {handoff.path}.")
+        assert ENTRY_TEXT not in message
+        assert run.service.store.open_alerts_under(SOURCE_CONDITION_PREFIX) == []
+        run.cycles(3)
+        assert [k for k, _, _ in run.notifier.sent].count(DELIVERY_SOURCE_RESUMED) == 1
+        (event,) = [a for a in run.service.store.alerts() if a["kind"] == DELIVERY_SOURCE_RESUMED]
+        assert event["key"].startswith("EVENT:SOURCE_CONDITION:DELIVERY:RESUMED:4:")
+        assert event["resolved_at"] is not None and event["notified"] == 1
+        assert run.ledger() == [1] and run.protection() == ["CONFIRMED"]
+
+
 # ================================================================== a bad line (C4)
 
 
@@ -451,8 +500,9 @@ def test_a_close_followed_by_a_bad_line_is_acted_on_then_the_source_stops_and_sa
             ("CLOSE", "EXECUTED")], run.explain()
         told = [m for k, _, m in run.notifier.sent if k == DELIVERY_SOURCE_STOPPED]
         assert len(told) == 1
-        assert f"Line 5 of the delivery file {handoff.path} is not a valid delivery line " \
-               "(NOT_JSON)" in told[0]
+        assert told[0].startswith("Engage the HALT and end the session")  # F1
+        assert "Line 5, code NOT_JSON: not a valid delivery line." in told[0]
+        assert told[0].endswith(f"Delivery file: {handoff.path}.")
         assert CLOSE_TEXT not in told[0] and ENTRY_TEXT not in told[0]
         run.cycles(3)
         assert run.ledger() == [0] and run.broker_position() == 0
@@ -489,7 +539,7 @@ def test_a_late_post_re_dated_as_fresh_is_never_acted_on(tmp_path):
         assert signals(run, line["post_id"]) == [] and run.frames() == []
         assert run.submissions() == 0 and run.ledger() == []
         (told,) = [m for k, _, m in run.notifier.sent if k == DELIVERY_SOURCE_STOPPED]
-        assert re.search(r"\(ID_TIME_MISMATCH:post_id:-94\.\d{3}s\)", told), told
+        assert re.search(r"code ID_TIME_MISMATCH:post_id:-94\.\d{3}s: ", told), told
         assert "cannot be trusted for the 90-second rule" in told and ENTRY_TEXT not in told
 
 
@@ -529,6 +579,85 @@ def test_a_stopped_collector_is_alerted_at_once_and_its_lines_journaled(tmp_path
                      if e["event"] == DELIVERY_COLLECTOR_EVENT]
         assert journaled == [(1, "START_POINT"), (2, "START"), (4, "STOP"), (5, "START")]
         assert run.ledger() == [1] and run.protection() == ["CONFIRMED"]
+
+
+# ================================================================== the collector in test mode (N3)
+
+
+@pytest.mark.parametrize("rehearsal", [False, True])
+def test_an_opening_of_a_collector_in_test_mode_is_acted_on_only_in_a_rehearsal(tmp_path,
+                                                                               rehearsal):
+    """N3 (the review of d68dd24): a collector started in test mode delivers invented posts. In a
+    session not marked a rehearsal its opening is never decided or sent, and the owner is told at
+    once (the stop names the post's line and the test-mode START); in a rehearsal it is acted on
+    as before, the test mode alerted."""
+    from tradingbot.runtime.sources import (
+        DELIVERY_COLLECTOR_TEST_MODE,
+        DELIVERY_SOURCE_STOPPED,
+        DELIVERY_TEST_MODE_POST,
+    )
+
+    handoff, run = delivery_run(tmp_path, rehearsal=rehearsal)
+    handoff.append(event_line("START", at="2026-12-16T14:59:00Z", test=True))
+    with run:
+        assert run.service.paper_inputs["delivery_rehearsal"] is rehearsal
+        run.cycle()
+        run.advance(1)
+        line = deliver(run, handoff, ENTRY_TEXT)
+        run.cycle()
+        run.cycles(2)
+        kinds = [k for k, _, _ in run.notifier.sent]
+        assert kinds.count(DELIVERY_COLLECTOR_TEST_MODE) == 1
+        if rehearsal:
+            assert [(d["action"], d["status"]) for d in decided(run, line["post_id"])] == [
+                ("OPEN", "EXECUTED")], run.explain()
+            assert DELIVERY_SOURCE_STOPPED not in kinds
+            return
+        assert signals(run, line["post_id"]) == [] and run.frames() == []
+        assert run.submissions() == 0 and run.ledger() == []
+        (told,) = [m for k, _, m in run.notifier.sent if k == DELIVERY_SOURCE_STOPPED]
+        assert told.startswith("Engage the HALT and end the session")  # F1
+        assert "Line 3, code COLLECTOR_TEST_MODE_POST: a post the S&P 500 collector wrote " \
+               "in TEST MODE (its current run, whose START on line 2 has test = true)" in told
+        assert ENTRY_TEXT not in told
+        events = [e["detail"] for e in run.service.store.events()
+                  if e["event"] == DELIVERY_SOURCE_STOPPED]
+        assert events == [{"file": str(handoff.path), "code": DELIVERY_TEST_MODE_POST,
+                           "line": 3}]
+
+
+def test_an_ended_test_mode_run_before_a_genuine_run_acts_on_none_of_its_posts(tmp_path):
+    """F2 (the review of 6c6dcdf, section 2) through the paper runtime: the file's history holds a
+    test-mode run that has ended (a later START has test false), with an invented opening dated
+    now and another dated an hour ahead (its id matching). Neither is ever decided or sent, also
+    after the first start; the genuine run's opening opens the share; the owner is told once."""
+    from tradingbot.runtime.sources import DELIVERY_POST_READ_PAST, DELIVERY_SOURCE_STOPPED
+
+    handoff, run = delivery_run(tmp_path)
+    with run:
+        run.cycle()
+        run.advance(1)
+        now = run.clock()
+        ahead = now + timedelta(hours=1)
+        invented = post_line(snowflake(now - timedelta(seconds=1), 1), now - timedelta(seconds=1),
+                             now, text=ENTRY_TEXT)
+        future = post_line(snowflake(ahead, 2), ahead, now, text=ENTRY_TEXT)
+        handoff.append(event_line("START", at="2026-12-16T15:00:00Z", test=True), invented,
+                       future, event_line("STOP", at="2026-12-16T15:00:01Z", code="MAX_POLLS"),
+                       event_line("START", at="2026-12-16T15:00:01Z", test=False))
+        genuine = deliver(run, handoff, ENTRY_TEXT, n=3)
+        run.cycle()
+        run.cycles(3)
+        assert signals(run, invented["post_id"]) == [] and signals(run, future["post_id"]) == []
+        assert [(d["action"], d["status"]) for d in decided(run, genuine["post_id"])] == [
+            ("OPEN", "EXECUTED")], run.explain()
+        assert len(run.frames()) == 3 and run.ledger() == [1]
+        told = [m for k, _, m in run.notifier.sent if k == DELIVERY_POST_READ_PAST]
+        assert len(told) == 1 and told[0].startswith("Nothing was acted on. 2 post(s)")
+        assert DELIVERY_SOURCE_STOPPED not in [k for k, _, _ in run.notifier.sent]
+        run.advance(3600)  # the future-dated post's own time comes: still never acted on
+        run.cycles(2)
+        assert signals(run, future["post_id"]) == [] and len(run.frames()) == 3
 
 
 # ================================================================== independence and one reader
