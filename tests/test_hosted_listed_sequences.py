@@ -155,7 +155,7 @@ def test_ordered_offers_the_prefix_then_exactly_the_listed_in_review_order(folde
     # The items of no sequence only once every sequence is offered (a publication carries no
     # set: there every id may be listed).
     assert None not in [s for s, _ in got]
-    bare = dataclasses.replace(b, sequences=[{**s, "set": None} for s in b.sequences])
+    bare = dataclasses.replace(b, root=None, sequences=[{**s, "set": None} for s in b.sequences])
     every = [s["sequence_id"] for s in b.sequences[5:]]
     assert A.ordered(bare, A.scope_of(5, every)) == A.ordered(bare)
     assert A.ordered(bare, A.scope_of(5, every))[-1][0] is None

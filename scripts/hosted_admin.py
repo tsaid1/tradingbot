@@ -95,11 +95,11 @@ def refused(code: str) -> A.AdjudicationError:
     return A.AdjudicationError(code)
 
 
-def _store(*, unpooled: bool = False):
+def _store(*, unpooled: bool = False, read_only: bool = False):
     url = (os.environ.get(UNPOOLED_ENV) if unpooled else None) or os.environ.get(URL_ENV)
     if not url:
         raise refused(f"SET_{URL_ENV}")
-    return S.AdminStore(url)
+    return S.AdminStore(url, read_only=read_only)
 
 
 def _base(args) -> Path:
@@ -410,6 +410,14 @@ def cmd_sync_reviewers(args) -> int:
             if respelled:
                 raise refused("LOGIN_SPELLING_HAS_RECORDS")
             owner = owner_entry(reviewers, args.owner_entry)
+            if reviewers.additional_sequences and owner is not None:
+                # One rule for "the owner's identity" while a list is offered: the site's
+                # OWNER-REVIEWER is the identity whose readings unhide a listed form on the
+                # approver page (A.owner_reviewer), or no row is written.
+                if owner.login != A.owner_reviewer(reviewers):
+                    raise refused("OWNER_ENTRY_IS_NOT_THE_APPROVER_PAGE_S")
+                print(f"{OWNER_REVIEWER}: the approver page's owner identity (the reviewers "
+                      "file's one local REVIEWER entry)")
             address = owner_address(args, required=False)
             rows = store.sync_reviewers(reviewers, bundle_id=bundle["bundle_id"],
                                         skip=owner.login if owner else None)
@@ -847,7 +855,7 @@ def cmd_held_digest(args) -> int:
     (``cut.digest_from_hashes``): read only, and on the schema of before the migration too. With
     ``--expect HEX`` (a check-only's "cut digest of the first N alone") it refuses on a mismatch."""
     kind = "demonstration" if args.demo else "real"
-    found = _store().active_held_digest(demo=args.demo)
+    found = _store(read_only=True).active_held_digest(demo=args.demo)  # READ ONLY, by the server
     if found is None:
         print(f"{kind} bundle: none published")
         return 1
@@ -971,7 +979,8 @@ def published_problems(store, base: Path) -> list[str]:
     local bundle at the stored scope: the sha256 of the four files and of every image, both
     ways. The active bundle of this folder (real, else the demonstration one) is compared; a
     real bundle of another folder is a problem. Counts only."""
-    local_id = A.load_bundle(base / "bundle", A.RESTRICTED).bundle_id
+    local = A.load_bundle(base / "bundle", A.RESTRICTED)
+    local_id = local.bundle_id
     real, demo = store.published(demo=False), store.published(demo=True)
     mine = next((p for p in (real, demo) if p and p["bundle_id"] == local_id), None)
     if mine is None:
@@ -980,7 +989,26 @@ def published_problems(store, base: Path) -> list[str]:
             return ["PUBLISHED_BUNDLE_IS_NOT_THIS_FOLDER_S"]
         print("published files: no active bundle is this folder's: not compared")
         return []
-    _full, files, media = subset(base, mine["scope"])
+    # Every row's list against the local sets (the list's rule: A.ordered) and the publication.
+    rows = [r for r in store.reviewers() if r.bundle_id == local_id]
+    wrong = []
+    for r in rows:
+        try:
+            A.ordered(local, r.scope)
+        except A.AdjudicationError as exc:
+            wrong.append(f"ROW_LIST_REFUSED {r.alias} {exc.code}")
+            continue
+        if not _scope_fits(mine, r.scope):
+            wrong.append(f"ROW_LIST_NOT_PUBLISHED {r.alias}")
+    print(f"reviewer rows' lists against the local sets and the publication: {len(rows)} row(s), "
+          + ("PASS" if not wrong else f"FAIL ({len(wrong)})"))
+    for line in wrong:
+        print(f"  {line}")
+    try:
+        _full, files, media = subset(base, mine["scope"])
+    except A.AdjudicationError as exc:  # the publication's own list, against the local sets
+        print(f"published files: the publication's list is refused by the local sets ({exc.code})")
+        return [*wrong, f"PUBLISHED_LIST_REFUSED {exc.code}"]
     stored_files, stored_media = store.published_files(local_id)
     files_differ = sum(a != b for a, b in zip([sha256(f) for f in files], stored_files,
                                               strict=False)) + abs(len(files) - len(stored_files))
@@ -994,7 +1022,7 @@ def published_problems(store, base: Path) -> list[str]:
     held = C.digest_from_hashes(stored_files, stored_media) if len(stored_files) == 4 else "-"
     print(f"published digests: of what the store holds {held} | of the fresh cut "
           f"{C.digest(files, media)}")
-    return ["PUBLISHED_FILE_DIFFERS"] * bool(files_differ) + \
+    return wrong + ["PUBLISHED_FILE_DIFFERS"] * bool(files_differ) + \
         ["PUBLISHED_IMAGE_DIFFERS"] * bool(images_differ)
 
 

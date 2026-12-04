@@ -1,6 +1,6 @@
 """Owner, locally: freeze the adjudication ground truth, or verify the annotation log and versions.
 
-    python scripts/adjudication_freeze.py freeze [--dir DIR]
+    python scripts/adjudication_freeze.py freeze [--dir DIR] [--reveal-listed]
     python scripts/adjudication_freeze.py verify [--dir DIR]
     python scripts/adjudication_freeze.py repair-head [--dir DIR | --recommendations] [--yes]
 
@@ -10,7 +10,10 @@ verification, then writes the next ``versions/ground_truth_v<N>.jsonl`` (never o
 in docs/ADJUDICATION_WORKSPACE.md): per item the approver's accepted or amended reading, else the
 latest AFTER_REVEAL reading marked PROVISIONAL, with the INDEPENDENT reading beside it; items
 with rubric-1 records only are written to the sibling ``ground_truth_v<N>.rubric1.jsonl`` (schema
-``ground_truth/1``), never to the ground_truth/2 file. ``verify`` checks the log's chain and every version against its manifest. Both print
+``ground_truth/1``), never to the ground_truth/2 file. While a form of a LISTED sequence that is
+still hidden from the owner on his approver page carries another reviewer's record, ``freeze``
+refuses (``FREEZE_WOULD_REVEAL_LISTED``) before it writes or prints anything else: the file and
+its counts by status would show those readings; ``--reveal-listed`` is the owner's override. ``verify`` checks the log's chain and every version against its manifest. Both print
 counts, codes and file names only. ``repair-head`` repairs the head file of the annotation log
 (or, with ``--recommendations``, of the recommendations log beside
 ``TRADINGBOT_VOCAB_REVIEWER_EXPORT``) in exactly two situations: a crash between a line and its
@@ -51,6 +54,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--recommendations", action="store_true",
                     help="repair-head: the vocabulary recommendations log instead")
     ap.add_argument("--yes", action="store_true", help="repair-head: write the repaired head")
+    ap.add_argument("--reveal-listed", action="store_true",
+                    help="freeze: even while forms of listed sequences hidden from the owner carry "
+                         "another reviewer's record (the frozen file and its counts show them)")
     args = ap.parse_args(argv)
     if args.command == "repair-head" and args.recommendations:
         export = os.environ.get(R.EXPORT_ENV)
@@ -67,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
             return _repair(A.annotations_path(args.dir), A.ANNOTATION_SCHEMA, "annotation log",
                            args.yes)
         if args.command == "freeze":
-            path, m = A.freeze(args.dir)
+            path, m = A.freeze(args.dir, reveal_listed=args.reveal_listed)
             print(f"frozen {path.name}: {m['items']} item(s) {m['by_status']}, sha256 "
                   f"{m['sha256']}, from {m['annotation_log']['count']} annotation line(s)")
             return 0

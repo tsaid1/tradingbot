@@ -381,6 +381,7 @@ def test_property_instruction_candidate_implies_current_on_every_path(base):
                                       A.compared_fields(b, item, done, ctx.earlier_positions))
         if done.get("levels"):
             verdicts["levels"] = A.prefill_row_verdicts(done["levels"], A.system_rows(b, item))
+        A.mark_system_shown(base, b, who, item["item_id"])  # not blind: the reveal comes first
         rec = A.append_annotation(base, b, who, item_id=item["item_id"], phase=A.AFTER_REVEAL,
                                   blind=False, reading=r, field_verdicts=verdicts, flags=flags,
                                   confidence="LOW", notes="invented",

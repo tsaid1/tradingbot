@@ -93,9 +93,11 @@ well as the first `scope_sequences`, after them, in review order; nothing else b
 (the 40 sampled posts still come only once every sequence is offered). An id inside the prefix is
 offered once, where the prefix offers it. The line belongs ABOVE the first `[[reviewer]]`: below it
 TOML makes it a key of that entry, which is refused (`REVIEWERS_FILE_ENTRY`), never ignored. An id
-that is no sequence of the bundle refuses the session (`LISTED_SEQUENCE_UNKNOWN`); so does an id of a
-DESIGN sequence, inside the prefix or beyond it (`LISTED_SEQUENCE_IS_DESIGN`: the owner's rule of
-4 December 2026), in the workspace and in every tool that reads the local bundle with this scope;
+that is no sequence of the bundle refuses the session (`LISTED_SEQUENCE_UNKNOWN`). Only CHECK
+sequences may be listed (the owner's rule of 4 December 2026, an allow-list): an id of a DESIGN
+sequence, inside the prefix or beyond it, refuses (`LISTED_SEQUENCE_IS_DESIGN`), and so does any
+other set, "no set" included (`LISTED_SEQUENCE_NOT_CHECK`), in the workspace and in every tool that
+reads the local bundle with this scope (the prefix's own sequences are never checked);
 the operator tool prints the list's counts by set first (`CHECK n | DESIGN m | no set k | inside the
 first N i`). Context is not selection: an earlier post, a reply's or quote's target or a stub that a
 listed form needs from an unlisted sequence (DESIGN included) is still published, and counted by
@@ -150,7 +152,11 @@ code that knows the key before the line is added: an older one refuses the whole
   answer, in any mode) and only AFTER_REVEAL is written (`blind: false`). The label must agree
   with the log: `blind: true` names the login's own independent reading of the form
   (`AFTER_REVEAL_REFERS_TO_OWN_INDEPENDENT`), and `blind: false` is refused once that reading
-  exists (`NOT_BLIND_BUT_AN_INDEPENDENT_READING_EXISTS`).
+  exists (`NOT_BLIND_BUT_AN_INDEPENDENT_READING_EXISTS`) and before the login's own SYSTEM_SHOWN
+  marker on a form of the post (`NOT_BLIND_WITHOUT_A_REVEAL`). So the switch turned off AFTER an
+  independent reading writes the reading after the reveal blind, referring to it; turned off
+  before, `blind: false`. These checks run when a record is built or appended, never on stored
+  lines.
 * **The form** (rubric 2.3): "Form k of m for this post" (m = the post's instruction items), a
   "How to review" expander, then field groups A to I, each field labelled with a plain-English
   question and its name in brackets, with a tooltip. A select control (a list or a multiple
@@ -211,8 +217,11 @@ code that knows the key before the line is added: an older one refuses the whole
   the session holds the bundle without those forms' system readings (loaded again when one is
   read), and their records are left out of everything the page computes. The first
   `scope_sequences` sequences are as before, and so are the reviewer's page and the hosted site.
-  The page offers no export and computes no freeze; `adjudication_freeze.py freeze` (the owner's)
-  writes every item with a reading, listed forms included.
+  The page offers no export and computes no freeze. `adjudication_freeze.py freeze` (the owner's)
+  refuses while a listed form hidden from him carries another login's record
+  (`FREEZE_WOULD_REVEAL_LISTED`, nothing written or counted); `--reveal-listed` is his override.
+  Other readers of the log are not guarded: the raw log, `hosted_admin.py export` and the
+  workspace's log and scoring tools (the pull request's description names them).
 * Navigation: sequences in `review_order` (each with its label-only items). Only the first
   `scope_sequences` (default 20) are offered, shown as "Scope: first 20 ideas"; the 40 sampled
   label-only posts come once the scope covers all sequences. Progress ("sequences completed",

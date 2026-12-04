@@ -188,8 +188,9 @@ def _event_row(e: EventLine) -> tuple:
 
 
 class Store:
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str, *, read_only: bool = False):
         self._dsn = dsn
+        self._read_only = read_only  # every transaction BEGINs READ ONLY (the server refuses writes)
         self._open = threading.local()
         self._parsed: dict[str, tuple[datetime, A.Bundle]] = {}  # bundle_id: (published_at, it)
 
@@ -203,6 +204,8 @@ class Store:
             return
         with psycopg.connect(self._dsn, prepare_threshold=None) as conn:
             conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED  # see ``append``
+            if self._read_only:
+                conn.read_only = True  # BEGIN READ ONLY (else the server's default, as before)
             self._open.conn = conn
             try:
                 yield conn

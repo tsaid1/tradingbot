@@ -404,7 +404,8 @@ def transfer_lines(full: A.Bundle, scope: A.Scope, before: Cut, after: Cut) -> l
         row(f"charts over the store's limit of {MAX_MEDIA_BYTES} bytes",
             over(before.media, charts0), over(after.media, charts1),
             over(after.media, charts1 - charts0)),
-        row("files' bytes (manifest, sequences, items, posts)", sum(map(len, before.files)),
+        row("files' bytes (manifest, sequences, items, posts; new: the size difference, not "
+            "bytes added)", sum(map(len, before.files)),
             sum(map(len, after.files)),
             sum(map(len, after.files)) - sum(map(len, before.files))),
     ]
@@ -421,6 +422,10 @@ def transfer_lines(full: A.Bundle, scope: A.Scope, before: Cut, after: Cut) -> l
          f"ids inside the first {first}, offered once: {inside}"),
         (f"listed forms on a post with a form of the first {first} (no blind step once that form "
          f"was revealed): {sum(i['post_ref'] in prefix_posts for i in forms)}"),
+        (f"id-level changes, in no row above: the listed sequences' post_refs (sequences file) | "
+         f"forms of the first {first} whose published row changes (an idea_ref that now names a "
+         f"published form, not its sequence): "
+         f"{sum(rows0[i] != rows1[i] for i in p0.offered if i in rows1)}"),
         ("the store's pre-database checks (AdminStore.publish_bundle's, no database): "
          + (f"REFUSED {refusal}" if refusal else "PASS")),
         f"cut digest with the list: {digest(after.files, after.media)}",

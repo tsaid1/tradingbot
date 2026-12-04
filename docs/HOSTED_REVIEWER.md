@@ -362,7 +362,9 @@ python scripts/hosted_admin.py status
   `REMOTE-<n>`, n its place among those entries in file order (the alias the owner's other tools
   print). Only the REVIEWER entries get a row. The reviewers file is only ever read.
 * The owner's own reviewer identity is `OWNER-REVIEWER`: the one REVIEWER entry of the file
-  whose login has no `@` (or `--owner-entry N`, the N-th REVIEWER entry), with the sign-in
+  whose login has no `@` (or `--owner-entry N`, the N-th REVIEWER entry; while the file lists
+  sequences, only the entry the approver page takes as the owner's, `A.owner_reviewer`, else
+  `OWNER_ENTRY_IS_NOT_THE_APPROVER_PAGE_S`), with the sign-in
   address read from a private file: `--owner-address-file FILE` or the variable
   `HOSTED_OWNER_ADDRESS_FILE`. The file holds the address on one line, has mode 0600, and lies
   outside the repository and outside any synchronised folder (Dropbox, iCloud, OneDrive, Google
@@ -515,7 +517,9 @@ after the prefix (Sequence 21, 22, ...), and "Continue" opens the first listed f
 Every command that takes a list (`publish-bundle`, its check-only, `sync-reviewers`) first prints
 `listed sequences by set: CHECK n | DESIGN m | no set k | inside the first N i` (from the local
 bundle's sets, never published) and the list's canonical sha256, then refuses a DESIGN id
-(`LISTED_SEQUENCE_IS_DESIGN`). `--expect-list-sha256 HEX` refuses any other list (`LIST_DIFFERS`,
+(`LISTED_SEQUENCE_IS_DESIGN`) or any id not of the CHECK set (`LISTED_SEQUENCE_NOT_CHECK`).
+`verify` checks every reviewer row's list against the local sets (`ROW_LIST_REFUSED`) and the
+publication's (`ROW_LIST_NOT_PUBLISHED`), as it re-cuts the publication's own list. `--expect-list-sha256 HEX` refuses any other list (`LIST_DIFFERS`,
 before anything is cut or written; its order included): the HEX is the sha256 of the list file as
 `eval_tools/untouched_check_ids.py` writes it (`shasum -a 256 FILE`). On the real bundle (no
 `--demo`) it is REQUIRED whenever a list is in play (`LIST_SHA256_REQUIRED`).
@@ -534,7 +538,9 @@ quote's target), each by origin (the listed sequences, unlisted sequences beyond
 CHECK and DESIGN, the prefix's sequences, sampled posts, posts of no sequence: context a listed
 form needs from an unlisted sequence is sent, and counted here); stubs, those carrying a market
 code and those whose row changes between the cuts; charts, their bytes and those over the store's
-4 MiB limit; the files' bytes. Then: what is offered, the listed forms
+4 MiB limit; the files' bytes (its "new" is the size difference, not the bytes added). Then: what
+is offered, the id-level changes no row counts (the listed sequences' `post_refs`; the prefix's
+forms whose row changes because an `idea_ref` now names a published form), the listed forms
 on a post with a form of the prefix (once that form was revealed they open at the step after the
 reveal, stored `blind: false`), the store's pre-database checks (those of
 `AdminStore.publish_bundle` that need no database: PASS, or REFUSED and exit 1, after every other
@@ -543,7 +549,8 @@ line), and the two cuts' digests.
 A cut's digest is the sha256 over `<file>\0<sha256>` of its four files in order and
 `media/<name>\0<sha256>` of every image by name. `status` and `verify` print the same digest of
 what the store HOLDS, from its stored hashes; `held-digest [--demo] [--expect HEX]` prints it
-alone and reads only the columns of the schema before the migration, so the prefix alone's digest
+alone, in a READ ONLY transaction (its connection begins so: the server refuses any write),
+and reads only the columns of the schema before the migration, so the prefix alone's digest
 is matched read-only against production (`STORED_DIGEST_DIFFERS` on a mismatch) before the
 migration and before anything is published. `publish-bundle --expect-digest HEX` refuses
 (`CUT_DIGEST_DIFFERS`, nothing uploaded) unless the cut it would upload is the one a check-only
