@@ -71,6 +71,7 @@ from tradingbot.ibkr.session import (
     IbkrSession,
     SessionState,
     _denied,
+    _handshake_problem,
     _Wrapper,
 )
 from tradingbot.ibkr_orders.caps import EXPERIMENTS, PRICE_CONDITION_TYPE, ExperimentCaps
@@ -351,6 +352,9 @@ class _OrderGuardedConnection:
         if msg.startswith(b"API\0"):
             if self._handshake_sent:
                 raise OrderModeViolation("a second API handshake frame is refused")
+            problem = _handshake_problem(msg)  # exactly the SDK's handshake, nothing behind it
+            if problem is not None:
+                raise OrderModeViolation(f"API handshake refused: {problem}")
             self._handshake_sent = True
             return _raw_call(self, "sendMsg", msg)
         if (not self._handshake_sent or len(msg) < 8

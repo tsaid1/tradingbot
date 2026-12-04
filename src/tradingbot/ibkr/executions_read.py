@@ -47,7 +47,6 @@ from ibapi.common import PROTOBUF_MSG_ID
 from ibapi.const import UNSET_DECIMAL
 from ibapi.execution import ExecutionFilter
 from ibapi.message import OUT
-from ibapi.server_versions import MAX_CLIENT_VER, MIN_CLIENT_VER
 
 from tradingbot.ibkr.config import PaperConnectionConfig, validate_config
 from tradingbot.ibkr.errors import (
@@ -57,7 +56,15 @@ from tradingbot.ibkr.errors import (
     SessionStateError,
 )
 from tradingbot.ibkr.identity import check_row_account
-from tradingbot.ibkr.session import IbkrSession, _denied, _outgoing_msg_id, _Wrapper
+from tradingbot.ibkr.session import (
+    HANDSHAKE_PREFIX,
+    HANDSHAKE_VERSION_RANGE,  # noqa: F401 - named here too: the reader's tests read it
+    IbkrSession,
+    _denied,
+    _handshake_problem,
+    _outgoing_msg_id,
+    _Wrapper,
+)
 
 # --- the executions reader's allow-lists, by value -------------------------------------------------
 # Outgoing ids: exactly what the connect path sends (START_API from EClient.connect; REQ_CONFIG from
@@ -135,22 +142,11 @@ def _raw_call(guard: _ExecutionsGuardedConnection, name: str, *args: Any) -> Any
 # the version range ``v<MIN_CLIENT_VER>..<MAX_CLIENT_VER>`` (ibapi 1052.1: ``v100..226``). The SDK
 # appends `` <connectOptions>`` only when options were set, and ``setConnectOptions`` is denied on
 # this client, so it never sends one. Anything else after the four prefix bytes (a second frame,
-# a framed request, options, another range, a length that does not match) is refused.
-HANDSHAKE_PREFIX = b"API\0"
-HANDSHAKE_VERSION_RANGE = b"v%d..%d" % (MIN_CLIENT_VER, MAX_CLIENT_VER)
-
-
-def _check_handshake(msg: bytes) -> None:
-    frame = msg[len(HANDSHAKE_PREFIX):]
-    if len(frame) < 4 or int.from_bytes(frame[:4], "big") != len(frame) - 4:
-        raise ReadOnlyViolation("API handshake refused: not exactly one length-prefixed frame")
-    if frame[4:] != HANDSHAKE_VERSION_RANGE:
-        raise ReadOnlyViolation("API handshake refused: the body is not the SDK's version range")
-
-
+# a framed request, options, another range, a length that does not match) is refused, by the rule
+# every guard shares (``tradingbot.ibkr.session._handshake_problem``), not a copy of it.
 class _ExecutionsGuardedConnection:
     """Stands in for the SDK ``Connection``: allows the one ``API\\0`` handshake, exactly as the
-    SDK builds it (``_check_handshake``), then only well-formed frames whose id is in
+    SDK builds it (the shared ``_handshake_problem``), then only well-formed frames whose id is in
     ``EXECUTIONS_READ_OUT_MESSAGES``. Exposes exactly the five methods the SDK uses and holds no
     reference to the raw connection."""
 
@@ -172,7 +168,9 @@ class _ExecutionsGuardedConnection:
         if msg.startswith(HANDSHAKE_PREFIX):
             if self._handshake_sent:
                 raise ReadOnlyViolation("a second API handshake frame is refused")
-            _check_handshake(msg)
+            problem = _handshake_problem(msg)
+            if problem is not None:
+                raise ReadOnlyViolation(f"API handshake refused: {problem}")
             self._handshake_sent = True
             return _raw_call(self, "sendMsg", msg)
         if (not self._handshake_sent or len(msg) < 8

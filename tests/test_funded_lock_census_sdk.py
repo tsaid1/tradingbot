@@ -2,7 +2,8 @@
 # THE FUNDED LOCK CENSUS, the part that needs the real ibapi 1052.1. Tests only: nothing here
 # enables, prepares or approves a funded (live) account (see test_funded_lock_census.py for the
 # census as a whole and the documents it follows). Every value is invented; every test runs with
-# every socket connect refused, and the session tests on the fake transport.
+# every socket connect, datagram send and name lookup refused (tests/_no_network.py), and the
+# session tests on the fake transport.
 #   * the wire: a PLACE_ORDER for a live-style account, or with none, is the one problem
 #     "account"; a frame the session permitted after a builder bug wrote a live-style account
 #     into it is refused at the wire, naming the account, and never reaches the fake;
@@ -22,10 +23,12 @@
 #     the wire reads, pinned by value; the wire check refusing a frame for a live-style account
 #     (and a permitted one never reaching the fake); the binding's paper identity (a live-style
 #     session account locks the service out); a reconnect to a live login locked out; the
-#     service's portfolio branch refusing a binding that does not declare PAPER.
+#     service's portfolio branch refusing a binding that does not declare PAPER;
+#   * the read-only guard's one handshake is exactly the SDK's (every hostile shape refused);
+#   * so is the order guard's (no hostile shape reaches the wire or consumes a permit). Both rows
+#     take their content from this file, and the shared test helper is pinned to it.
 from __future__ import annotations
 
-import socket
 from decimal import Decimal
 
 import pytest
@@ -35,9 +38,12 @@ pytest.importorskip("ibapi")
 import r2p_harness
 from _ibkr_fake_tws import frame
 from _ibkr_fake_tws_orders import PAPER, TLT_CON_ID
+from _no_network import assert_network_blocked, block_network
+from ibapi import comm
 from ibapi.client_utils import createPlaceOrderRequestProto
+from ibapi.common import PROTOBUF_MSG_ID
 from ibapi.contract import Contract
-from ibapi.message import IN
+from ibapi.message import IN, OUT
 from ibapi.order import Order
 from ibapi.protobuf.CompletedOrder_pb2 import CompletedOrder
 from ibapi.protobuf.Contract_pb2 import Contract as ContractProto
@@ -47,6 +53,7 @@ from ibapi.protobuf.ManagedAccounts_pb2 import ManagedAccounts
 from ibapi.protobuf.OpenOrder_pb2 import OpenOrder
 from ibapi.protobuf.Order_pb2 import Order as OrderProto
 from ibapi.protobuf.OrderState_pb2 import OrderState
+from ibapi.wrapper import EWrapper
 from r2p_harness import ENTRY_TEXT, PaperRun
 from test_ibkr_paper_orders_sdk import (
     buy,
@@ -71,15 +78,15 @@ POLICY1 = (PAPER, TLT_CON_ID, C.PAPER_TEST_1)
 
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch):
-    # Every test of this module, whatever the product does: no socket can connect. The session
+    # Every test of this module, whatever the product does: no socket can connect, send a
+    # datagram or resolve a name (tests/_no_network.py, checked by identity below). The session
     # tests also run on the fake transport (the tws fixture installs it as the SDK's connection).
-    def refuse(*args, **kwargs):
-        raise AssertionError("network access attempted in an offline test")
+    block_network(monkeypatch)
 
-    monkeypatch.setattr(socket.socket, "connect", refuse)
-    monkeypatch.setattr(socket.socket, "connect_ex", refuse)
-    monkeypatch.setattr(socket, "create_connection", refuse)
-    monkeypatch.setattr(socket, "getaddrinfo", refuse)  # a name lookup is network too
+
+def test_no_test_of_this_module_can_reach_the_network():
+    # the test harness, not a lock: the block above is in place, checked by identity only
+    assert_network_blocked()
 
 
 def _tlt_request(account: str | None):
@@ -288,6 +295,96 @@ def test_the_allow_lists_are_exactly_these():
     assert {int(m) for m in S.ORDER_MODE_OUT_MESSAGES} == ORDER_MODE_OUT_IDS
     assert set(ALLOWED_CLIENT_METHODS) == READ_ONLY_METHODS
     assert set(S.ORDER_MODE_CLIENT_METHODS) == ORDER_MODE_METHODS
+
+
+# The handshake rows' content is written HERE, not taken from tests/_ibkr_handshakes.py (the helper
+# the adapter's and the order session's own tests use): the SDK's handshake by its bytes, the
+# review's probe and the nine hostile shapes by name and by bytes. The helper is pinned to these
+# below, so an edit of it (a shape dropped or altered) fails this census, not only those tests.
+CENSUS_SDK_HANDSHAKE = b"API\x00\x00\x00\x00\x09v100..226"  # ibapi 1052.1's connect, no options
+CENSUS_PLACE_PAYLOAD = createPlaceOrderRequestProto(1, Contract(), Order()).SerializeToString()
+CENSUS_PLACE_FRAME = comm.make_msg_proto(OUT.PLACE_ORDER + PROTOBUF_MSG_ID, CENSUS_PLACE_PAYLOAD)
+CENSUS_PROBE = CENSUS_SDK_HANDSHAKE + CENSUS_PLACE_FRAME  # the review's probe
+
+
+def _api_frame(body: bytes) -> bytes:
+    return b"API\0" + len(body).to_bytes(4, "big") + body
+
+
+CENSUS_HOSTILE = {  # the nine shapes, by name and by bytes
+    "version-frame-then-an-order": CENSUS_PROBE,
+    "an-order-inside-the-version-frame": _api_frame(b"v100..226" + CENSUS_PLACE_FRAME),
+    "an-order-instead-of-the-range": b"API\0" + CENSUS_PLACE_FRAME,
+    "connect-options": _api_frame(b"v100..226 +PACEAPI"),
+    "another-range": _api_frame(b"v100..999"),
+    "a-trailing-nul": _api_frame(b"v100..226\0"),
+    "the-prefix-alone": b"API\0",
+    "a-length-too-short": b"API\0" + (8).to_bytes(4, "big") + b"v100..226",
+    "a-length-too-long": b"API\0" + (10).to_bytes(4, "big") + b"v100..226",
+}
+
+
+class _CensusRaw:
+    """This census's own stand-in for the SDK Connection: records what would reach the socket."""
+
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+
+    def sendMsg(self, msg: bytes) -> int:
+        self.sent.append(msg)
+        return len(msg)
+
+    def isConnected(self) -> bool:
+        return True
+
+
+def test_the_shared_handshake_helper_is_pinned_by_this_census():
+    # tests/_ibkr_handshakes.py feeds the adapter's and the order session's own handshake tests:
+    # every name and every byte of it must be this census's, and the SDK's handshake too.
+    import _ibkr_handshakes as helper
+    assert len(CENSUS_HOSTILE) == 9 and CENSUS_HOSTILE["version-frame-then-an-order"] == (
+        CENSUS_SDK_HANDSHAKE + CENSUS_PLACE_FRAME)
+    assert helper.SDK_HANDSHAKE == CENSUS_SDK_HANDSHAKE
+    assert helper.HOSTILE_HANDSHAKES == CENSUS_HOSTILE
+
+
+def test_the_read_only_guard_admits_exactly_the_sdks_handshake():
+    # ibkr/session.py _GuardedConnection: its one handshake is exactly the SDK's (the four prefix
+    # bytes, then one length-prefixed frame holding the SDK's version range, no connect option).
+    # Every hostile shape of this census, the review's probe among them (the version frame with a
+    # framed order message behind it), is refused and nothing reaches the transport; the SDK's own
+    # handshake then passes.
+    from tradingbot.ibkr.session import _GuardedConnection, _ReadOnlyClient
+    for name, hostile in CENSUS_HOSTILE.items():
+        client = _ReadOnlyClient(EWrapper())
+        client.serverVersion = lambda: 226
+        raw = _CensusRaw()
+        guard = _GuardedConnection(raw, client)
+        with pytest.raises(E.ReadOnlyViolation, match="API handshake refused"):
+            guard.sendMsg(hostile)
+        assert raw.sent == [], name
+        guard.sendMsg(CENSUS_SDK_HANDSHAKE)
+        assert raw.sent == [CENSUS_SDK_HANDSHAKE], name
+
+
+def test_the_order_guard_admits_exactly_the_sdks_handshake():
+    # ibkr_orders/session.py _OrderGuardedConnection: the same rule as the read-only guard. A
+    # frame smuggled behind the handshake would come before the one-shot permit and the decoded
+    # re-check: with a permit issued for exactly the smuggled order frame, every hostile shape of
+    # this census is refused, nothing reaches the transport and the permit is not consumed; the
+    # SDK's own handshake then passes.
+    for name, hostile in CENSUS_HOSTILE.items():
+        client = S._OrderClient(EWrapper())
+        client.serverVersion = lambda: 226
+        raw = _CensusRaw()
+        guard = S._OrderGuardedConnection(raw, client)
+        S._issue_permit(guard, OUT.PLACE_ORDER, CENSUS_PLACE_PAYLOAD)
+        with pytest.raises(OrderModeViolation, match="API handshake refused"):
+            guard.sendMsg(hostile)
+        assert raw.sent == [], name
+        assert S._PERMITS[guard._token] == [(OUT.PLACE_ORDER, CENSUS_PLACE_PAYLOAD)], name
+        guard.sendMsg(CENSUS_SDK_HANDSHAKE)
+        assert raw.sent == [CENSUS_SDK_HANDSHAKE], name
 
 
 @pytest.mark.parametrize("mode", ["paper", "live", "LIVE", "funded"])

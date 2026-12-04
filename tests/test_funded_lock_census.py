@@ -10,7 +10,8 @@
 # This module (no broker SDK):
 #   A. THE SETS THAT DEFINE REACH, pinned by value and, where the code could stop consulting the
 #      constant, by behaviour: the paper ports (every port swept), the D prefix (every letter),
-#      the loopback hosts, the profile's trading mode, the connection mode, the runtime modes,
+#      the loopback hosts, the client id's range (1..2**31 - 2: the SDK's unset integer is
+#      refused), the profile's trading mode, the connection mode, the runtime modes,
 #      the BrokerEnvironment members and their classification by G9, the trading and anchor
 #      environments, the risk table's and the mapping anchor's literals, and the experiments'
 #      names (a tripwire: a new experiment must extend this census for its routes).
@@ -28,20 +29,21 @@
 #   C. THE REFERENCE TABLE: locks already pinned by existing tests, listed by node id. It proves
 #      that each named test still exists, not what it asserts: it never counts as a pin.
 # The routes that need the broker SDK are in test_funded_lock_census_sdk.py. No broker, no
-# network (every socket connect is refused), no private file: every config is under tmp_path.
+# network (every socket connect, datagram send and name lookup is refused: tests/_no_network.py),
+# no private file: every config is under tmp_path.
 from __future__ import annotations
 
 import ast
 import hashlib
 import os
 import pwd
-import socket
 import string
 import typing
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from _no_network import assert_network_blocked, block_network
 from _risk_fixture import INVENTED_RISK_TABLE
 from runtime_harness import COMMENTARY, ENTRY, Runtime, post
 from test_ibkr_paper_disabled_by_default import _runtime_raw
@@ -71,14 +73,14 @@ SIMULATED_MODES = ("mock", "shadow")
 
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch):
-    # Every test of this module, whatever the product does: no socket can connect.
-    def refuse(*args, **kwargs):
-        raise AssertionError("network access attempted in an offline test")
+    # Every test of this module, whatever the product does: no socket can connect, send a
+    # datagram or resolve a name (tests/_no_network.py, checked by identity below).
+    block_network(monkeypatch)
 
-    monkeypatch.setattr(socket.socket, "connect", refuse)
-    monkeypatch.setattr(socket.socket, "connect_ex", refuse)
-    monkeypatch.setattr(socket, "create_connection", refuse)
-    monkeypatch.setattr(socket, "getaddrinfo", refuse)  # a name lookup is network too
+
+def test_no_test_of_this_module_can_reach_the_network():
+    # the test harness, not a lock: the block above is in place, checked by identity only
+    assert_network_blocked()
 
 
 # ============================================================ A. the sets that define reach
@@ -212,6 +214,26 @@ def test_only_loopback_ip_literals_pass_the_connection_config():
             continue
         accepted.add(host)
     assert accepted == {"127.0.0.1", "127.255.255.254", "::1"}
+
+
+def test_the_client_id_range_is_1_to_2_31_minus_2():
+    # ibkr/config.py MAX_CLIENT_ID by behaviour, whatever constant the code consults. A CLASS OF
+    # FAULT, not one value: the SDK silently drops from a frame any integer equal to one of its
+    # "unset" sentinels. For the client id (UNSET_INTEGER, 2**31 - 1) START_API would carry no
+    # client id and TWS would read client id 0, the client of the owner's manual orders; the
+    # identity gate checks the account, not the client id, so nothing downstream would notice.
+    # Request ids start about 247 million below the sentinel and cannot reach it in practice;
+    # prices and quantities are bounded by the caps; the configured client id is the only value
+    # at risk, so its range stops one below the sentinel (and 0 stays refused).
+    swept = [-2**31, -1, 0, 1, 2, 17, 2**31 - 3, 2**31 - 2, 2**31 - 1, 2**31, 2**32, 2**63]
+    accepted = set()
+    for value in swept:
+        try:
+            IC.validate_config({**GOOD, "client_id": value})
+        except E.ConfigInvalid:
+            continue
+        accepted.add(value)
+    assert accepted == {1, 2, 17, 2**31 - 3, 2**31 - 2}
 
 
 def test_only_trading_mode_p_passes_the_profile_check(tmp_path):

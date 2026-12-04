@@ -44,7 +44,9 @@ Every key is required and none has a default:
 mode = "paper"                                # must be exactly "paper"
 host = "127.0.0.1"                            # loopback IP literal only (127.0.0.1 or ::1)
 port = 7497                                   # allowlist: 7497 (paper TWS) or 4002 (paper Gateway)
-client_id = 17                                # 1..2^31-1; 0 refused (TWS's manual-order client)
+client_id = 17                                # 1..2^31-2; 0 refused (TWS's manual-order client);
+                                              # 2^31-1 refused (the SDK's unset integer: START_API
+                                              # would carry no client id, read by TWS as 0)
 account = "DU0000000"                         # the one allowlisted paper account (placeholder)
 tws_profile_ini = "/Users/<user>/Jts/jts.ini" # jts.ini of the TWS profile the owner starts
 tws_os_user = "<user>"                        # macOS user that runs that TWS and owns that file
@@ -786,7 +788,8 @@ the two checks the order loader itself applies to its connection part:
 
 1. `read_private_toml`: owner-only, mode 0600, a regular file, not a symlink.
 2. `validate_config` on the connection keys: mode `"paper"`, a loopback host, a paper port, client id
-   1..2^31-1, a paper-style account, `read_only_check = "config-read"`.
+   1 to 2,147,483,646 (1..2^31-2; 2^31-1 is the SDK's unset integer, see section 2), a paper-style
+   account, `read_only_check = "config-read"`.
 
 A file with no `orders` entry is refused, so the read-only `paper.toml` cannot stand in for it.
 Nothing but the connection keys is read from the file: no order key's value is used, printed or

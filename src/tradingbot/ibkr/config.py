@@ -45,6 +45,12 @@ PAPER_PORTS = frozenset({7497, 4002})  # paper TWS, paper IB Gateway
 READ_ONLY_CHECKS = frozenset({"config-read"})  # fail closed: read-only must be verified
 _KEYS = frozenset({"mode", "host", "port", "client_id", "account", "tws_profile_ini", "tws_os_user",
                    "read_only_check"})
+# The largest client id this adapter accepts: 2**31 - 2. The next value, 2**31 - 1, is the SDK's
+# "unset" integer (ibapi.const.UNSET_INTEGER): ibapi's createStartApiRequestProto writes clientId
+# only when isValidIntValue(clientId), so with that value START_API goes out with NO client id
+# and TWS reads client id 0, the client of the owner's manual orders. This module stays SDK-free,
+# so the value is written here; an SDK test pins it to UNSET_INTEGER - 1.
+MAX_CLIENT_ID = 2**31 - 2
 _OS_USER = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 _ACCOUNT_FORMAT = re.compile(r"^[A-Z]{1,3}\d{4,12}$")
 
@@ -105,9 +111,12 @@ def validate_config(data: dict) -> PaperConnectionConfig:
         raise PortNotAllowed(f"port {port} is not a paper default; allowed: {sorted(PAPER_PORTS)}")
 
     client_id = data["client_id"]
-    if not _is_int(client_id) or not 1 <= client_id <= 2**31 - 1:
-        # client id 0 is TWS's special "manual orders" client; refuse it for this adapter.
-        raise ConfigInvalid("client_id must be an integer in 1..2147483647")
+    if not _is_int(client_id) or not 1 <= client_id <= MAX_CLIENT_ID:
+        # client id 0 is TWS's special "manual orders" client; refuse it for this adapter, and
+        # refuse 2147483647 too, which the SDK turns into "no client id" (MAX_CLIENT_ID above).
+        raise ConfigInvalid(f"client_id must be an integer in 1..{MAX_CLIENT_ID} (0 is TWS's "
+                            f"manual-order client; {MAX_CLIENT_ID + 1} is the SDK's unset integer, "
+                            "which it leaves out of START_API)")
 
     account = data["account"]
     if not isinstance(account, str) or not _ACCOUNT_FORMAT.match(account):

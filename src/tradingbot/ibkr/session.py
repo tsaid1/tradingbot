@@ -34,7 +34,11 @@ from ibapi.contract import Contract
 from ibapi.message import OUT
 from ibapi.protobuf.ConfigRequest_pb2 import ConfigRequest
 from ibapi.protobuf.HistoricalDataRequest_pb2 import HistoricalDataRequest
-from ibapi.server_versions import MIN_SERVER_VER_PROTOBUF_HISTORICAL_DATA
+from ibapi.server_versions import (
+    MAX_CLIENT_VER,
+    MIN_CLIENT_VER,
+    MIN_SERVER_VER_PROTOBUF_HISTORICAL_DATA,
+)
 from ibapi.ticktype import TickTypeEnum
 from ibapi.wrapper import EWrapper
 
@@ -199,6 +203,27 @@ def _outgoing_msg_id(frame: bytes, server_version: int | None) -> int | None:
         return None
 
 
+# The one handshake the SDK's connect sends: "API\0", then ONE length-prefixed frame whose body is
+# the version range "v<MIN_CLIENT_VER>..<MAX_CLIENT_VER>" (ibapi 1052.1: "v100..226"). The SDK adds
+# " <connectOptions>" only when options were set; setConnectOptions is in no allow-list of this
+# package, so no session sends one. A guard admits as its handshake exactly these bytes: a second
+# frame, a framed request, options, another range or a length that does not match is refused.
+HANDSHAKE_PREFIX = b"API\0"
+HANDSHAKE_VERSION_RANGE = b"v%d..%d" % (MIN_CLIENT_VER, MAX_CLIENT_VER)
+
+
+def _handshake_problem(msg: bytes) -> str | None:
+    """Why ``msg`` is not exactly the SDK's handshake, or None. Shared by every guard."""
+    if not msg.startswith(HANDSHAKE_PREFIX):
+        return "it does not start with the API prefix"
+    frame = msg[len(HANDSHAKE_PREFIX):]
+    if len(frame) < 4 or int.from_bytes(frame[:4], "big") != len(frame) - 4:
+        return "not exactly one length-prefixed frame"
+    if frame[4:] != HANDSHAKE_VERSION_RANGE:
+        return "the body is not the SDK's version range"
+    return None
+
+
 _HIST_REQUIRED_FIELDS = ("reqId", "contract", "endDateTime", "barSizeSetting", "duration",
                          "whatToShow", "formatDate")
 
@@ -260,7 +285,8 @@ def _raw_call(guard: _GuardedConnection, name: str, *args: Any) -> Any:
 class _GuardedConnection:
     """Stands in for the SDK ``Connection``. Every SDK send path (bound or unbound, base or
     subclass, text or protobuf) ends in ``self.conn.sendMsg(frame)``, so this is the lowest shared
-    choke point: it allows the one initial ``API\\0`` handshake, then only ``ALLOWED_OUT_MESSAGES``.
+    choke point: it allows one initial ``API\\0`` handshake, only if it is exactly the SDK's
+    (``_handshake_problem``), then only ``ALLOWED_OUT_MESSAGES``.
 
     It exposes exactly the five methods the SDK uses (no ``__getattr__`` forwarding, no ``socket``,
     no ``lock``) and holds no reference to the raw connection (see ``_RAW_CONNECTIONS``)."""
@@ -283,6 +309,9 @@ class _GuardedConnection:
         if msg.startswith(b"API\0"):
             if self._handshake_sent:
                 raise ReadOnlyViolation("a second API handshake frame is refused")
+            problem = _handshake_problem(msg)
+            if problem is not None:
+                raise ReadOnlyViolation(f"API handshake refused: {problem}")
             self._handshake_sent = True
             return _raw_call(self, "sendMsg", msg)
         if (not self._handshake_sent or len(msg) < 8

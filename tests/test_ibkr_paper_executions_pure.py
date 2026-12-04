@@ -219,9 +219,9 @@ ORDER_FILES = {
     "b": {"host": "::1", "port": 4002, "client_id": 1, "account": "DF1234",
           "tws_profile_ini": "/Users/other.user/Jts/jts.ini", "tws_os_user": "other.user",
           "orders": "paper-test-2", "stage3_entry_allowance_ticks": 5},
-    # 2**31 - 2: the largest id the SDK sends. 2**31 - 1 passes validate_config but is ibapi's
-    # UNSET_INTEGER, which the SDK leaves out of START_API (TWS would see no client id): a known
-    # gap of the shared validation, reported to the lead, not changed here.
+    # 2**31 - 2: the largest id the SDK sends, and the largest validate_config accepts
+    # (MAX_CLIENT_ID). 2**31 - 1 is ibapi's UNSET_INTEGER, which the SDK leaves out of START_API
+    # (TWS would see no client id); the shared validation refuses it (test_ibkr_client_id_bound.py).
     "c": {"host": "127.0.0.2", "port": 7497, "client_id": 2**31 - 2,
           "account": "DUX999999999999", "tws_profile_ini": "/opt/tws/jts.ini",
           "tws_os_user": "_tws", "orders": "paper-test-3", "stage3_entry_allowance_ticks": 3},

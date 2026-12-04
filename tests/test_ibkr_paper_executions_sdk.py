@@ -492,6 +492,25 @@ def test_a_handshake_that_is_not_exactly_the_sdks_is_refused(name):
     assert raw.sent == [SDK_HANDSHAKE]
 
 
+def test_the_guard_asks_the_handshake_rule_every_guard_shares(monkeypatch):
+    # The reader keeps no handshake rule of its own: its guard asks the one the read-only and order
+    # guards ask (tradingbot.ibkr.session._handshake_problem). By behaviour: with that rule's
+    # version range changed in the session module ONLY, the reader's guard refuses the SDK's
+    # handshake and admits the changed one (a copy of the rule here would do neither).
+    from tradingbot.ibkr import session as RS
+    changed = b"API\0" + comm.make_initial_msg("v100..227")
+    monkeypatch.setattr(RS, "HANDSHAKE_VERSION_RANGE", b"v100..227")
+    c = XR._ExecutionsReadClient(EWrapper())
+    c.serverVersion = lambda: 226
+    raw = _RecordingRaw()
+    guard = XR._ExecutionsGuardedConnection(raw, c)
+    with pytest.raises(ReadOnlyViolation, match="API handshake refused"):
+        guard.sendMsg(SDK_HANDSHAKE)
+    assert raw.sent == [] and not guard._handshake_sent
+    guard.sendMsg(changed)
+    assert raw.sent == [changed]
+
+
 def test_object_graph_of_a_connected_reader_reaches_no_unfiltered_send(tws, cfg_path):
     s = reader(cfg_path)
     s.connect()

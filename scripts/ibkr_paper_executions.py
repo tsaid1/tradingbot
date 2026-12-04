@@ -51,11 +51,11 @@ retries with another id: another id shows another client's view.
 
 THE CONFIG. One private file, the order session's config. It is read with the read-only adapter's
 file-safety checks (owner-only, mode 0600, regular file, no symlink) and its connection validation
-(mode "paper", a loopback host, a paper port, client id 1..2^31-1, a paper-style account), and it
-is refused if it has no `orders` entry. Only its connection keys are used. Every gate of the
-read-only adapter applies: the local preflight (paper profile and listener owner), the identity
-gate (every managed account must be exactly that account) and the read-only verification: TWS's
-"Read-Only API" setting must be ON while this tool runs.
+(mode "paper", a loopback host, a paper port, client id 1 to 2,147,483,646, that is 1..2^31-2,
+a paper-style account), and it is refused if it has no `orders` entry. Only its connection keys
+are used. Every gate of the read-only adapter applies: the local preflight (paper profile and
+listener owner), the identity gate (every managed account must be exactly that account) and the
+read-only verification: TWS's "Read-Only API" setting must be ON while this tool runs.
 
 WHAT IT CAN SEND: the connect path's START_API and config read, and one executions request.
 Nothing else: it cannot place, cancel or modify an order. It writes NOTHING (no journal, state,
