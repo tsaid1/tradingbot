@@ -459,6 +459,26 @@ def test_only_the_scope_is_offered(monkeypatch, local, base):
                             blind=True, reading={}, confidence="LOW")
 
 
+def test_the_scope_with_listed_sequences_is_offered_and_an_unknown_id_refused(monkeypatch,
+                                                                             local, base):
+    path = base / "reviewers.toml"
+    text = path.read_text().replace("scope_sequences = 40", "scope_sequences = 1")
+    path.write_text('additional_sequences = ["scs02"]\n' + text)
+    at = app(monkeypatch, base, "reviewer@example.invalid")  # the demo's scs02 is DESIGN
+    assert [e.value for e in at.error] == [
+        "The adjudication bundle is refused (LISTED_SEQUENCE_IS_DESIGN)."]
+    rewrite(base / "bundle" / "sequences.jsonl",
+            lambda rs: [{**r, "set": "CHECK"} if r["sequence_id"] == "scs02" else r for r in rs])
+    at = app(monkeypatch, base, "reviewer@example.invalid")
+    assert [o.split(":")[0] for o in at.selectbox(key="aw_pick").options] == [
+        "seqB 1", "seqB 2", "scs02 1"]
+    assert f"Scope: first 1 ideas and 1 listed (of {2 + len(SC.SCENARIOS)})" in plain(at)
+    path.write_text('additional_sequences = ["no_such_sequence"]\n' + text)
+    at = app(monkeypatch, base, "reviewer@example.invalid")
+    assert [e.value for e in at.error] == [
+        "The adjudication bundle is refused (LISTED_SEQUENCE_UNKNOWN)."]
+
+
 # ------------------------------------------------------------------ review fixes (C1, C2, S1-S6, n1-n4)
 
 

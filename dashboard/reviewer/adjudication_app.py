@@ -5,7 +5,11 @@ recommendations page (``reviewer_app.py``) as its restricted vocabulary mode.
 
 Per item, three areas kept apart: (1) SOURCE EVIDENCE (FULL access only), (2) THE READER'S READING,
 (3) THE SYSTEM'S READING, hidden under blind-first until an INDEPENDENT reading is saved on
-every form of the post. The form follows the rubric (``runtime/adjudication_rubric.py``, version
+every form of the post. On the APPROVER's page a form of a LISTED sequence (``additional_sequences``)
+is hidden per form until the owner's own reading of it after the reveal exists
+(``A.hidden_from_the_approver``): its system reading never reaches the page's session (the held
+bundle is ``A.without_system_readings``), its records never reach what the page computes, and its
+status is HIDDEN. The form follows the rubric (``runtime/adjudication_rubric.py``, version
 2.2); two static pages show the reviewer guide and the field reference. A select control (a list
 or a multiple choice) shows codes only; the complete meaning of every option is plain text
 beside it or above its rows (``_choices``). Every
@@ -756,8 +760,31 @@ def _amend_defaults(source: dict, amended: dict, ctx, item: dict, bundle: A.Bund
     return {**source, **{f: [] if f in R.LIST_FIELDS else "" for f in reset}}
 
 
-def _approver(base, bundle, session, item, records, writable) -> None:
+def _hidden_form(bundle, item, owner: str | None) -> None:
+    """A listed form the approver's page hides (``A.hidden_from_the_approver``): its place only."""
+    with st.container(border=True):
+        st.subheader("2. The reviewers' readings")
+        _form_header(bundle, item)
+        if owner is None:
+            st.error("Hidden: the reviewers file does not tell which reviewer identity is yours "
+                     "(it needs exactly one REVIEWER entry without '@'), so no form of a listed "
+                     "sequence is shown on this page.")
+        else:
+            st.info(f"Hidden until your own reading of THIS form after the reveal is saved (as "
+                    f"{owner}): the reviewers' readings, the decision and this form's status. A "
+                    "reveal of another form of the same post leaves this one hidden.")
+    with st.container(border=True):
+        st.subheader("3. The system's reading")
+        st.caption("Hidden: a form of a listed sequence, until your own reading of it after the "
+                   "reveal is saved.")
+
+
+def _approver(base, bundle, session, item, records, writable, hidden=frozenset(),
+              owner=None) -> None:
     iid = item["item_id"]
+    if iid in hidden:
+        _hidden_form(bundle, item, owner)
+        return
     with st.container(border=True):
         st.subheader("2. The reviewers' readings")
         _form_header(bundle, item)
@@ -832,28 +859,31 @@ def _approver(base, bundle, session, item, records, writable) -> None:
         _system(bundle, item)
 
 
-def _workspace(base: Path, bundle: A.Bundle, session: A.Session) -> None:
+def _workspace(base: Path, bundle: A.Bundle, session: A.Session, log, hidden: frozenset[str],
+               owner: str | None) -> None:
     st.title("Trading signal adjudication")
     st.text(f"{session.login} ({session.name}): {session.role}, {session.access} access, "
             + ("through the access proxy" if session.via_proxy else "local"))
     if session.access == A.RESTRICTED:
         st.info("Restricted access: the source posts, images and context are not loaded.")
-    log = A.read_annotations(base)
     if not log.ok:
         st.error(f"The annotation log fails verification ({log.problem}): saving is "
                  "disabled." + (" If it is only the head file (a log without one, or a crash "
                                 "between a line and its head), the owner runs: python "
                                 "scripts/adjudication_freeze.py repair-head (then --yes)."
                                 if str(log.problem).startswith("HEAD_") else ""))
-    records = log.records if log.ok else []
+    # The guard: nothing of a hidden form's records reaches what this page computes or shows.
+    records = [r for r in (log.records if log.ok else []) if r.get("item_id") not in hidden]
     if msg := st.session_state.pop("aw_msg", None):
         st.success(msg)
     scoped = A.ordered(bundle, session.scope)
     order = [(sid, i) for sid, items in scoped for i in items]
-    covers_all = session.scope is None or session.scope >= len(bundle.sequences)
+    first, listed = A.scope_parts(session.scope)
+    covers_all = sum(sid is not None for sid, _ in scoped) == len(bundle.sequences)
     st.text(f"Scope: all {len(bundle.sequences)} ideas and the sampled posts" if covers_all
-            else f"Scope: first {session.scope} ideas (of {len(bundle.sequences)})")
-    prog = A.progress(bundle, records, session)
+            else f"Scope: first {first} ideas" + (f" and {len(listed)} listed" if listed else "")
+            + f" (of {len(bundle.sequences)})")
+    prog = A.progress(bundle, records, session, hidden)
     # ``names`` are the item selector's option texts and must never change while a session lasts:
     # the browser holds the chosen option by its text, and a text that changed under it (a status
     # in it, after a save) sends the page to the first item at the next interaction. The status
@@ -895,8 +925,10 @@ def _workspace(base: Path, bundle: A.Bundle, session: A.Session) -> None:
     with st.container(border=True):
         st.subheader("1. Source evidence")
         _evidence(bundle, item)
-    (_reviewer if session.role == A.REVIEWER else _approver)(base, bundle, session, item,
-                                                              records, log.ok)
+    if session.role == A.REVIEWER:
+        _reviewer(base, bundle, session, item, records, log.ok)
+    else:
+        _approver(base, bundle, session, item, records, log.ok, hidden, owner)
 
 
 def _bundle_stamp(root: Path) -> str:
@@ -916,7 +948,8 @@ def _bundle_stamp(root: Path) -> str:
     return hashlib.sha256("\n".join(rows).encode()).hexdigest()
 
 
-def _load(base: Path, access: str) -> A.Bundle:
+def _load(base: Path, access: str, hide=lambda _bundle: frozenset()
+          ) -> tuple[A.Bundle, frozenset[str]]:
     """The validated bundle of this session. The page runs again at every choice, and a FULL
     load reads and hashes every file of the bundle (posts and images: seconds on a real bundle,
     during which the page still shows the state before the choice). So a FULL session validates
@@ -924,17 +957,28 @@ def _load(base: Path, access: str) -> A.Bundle:
     removed or changed (``_bundle_stamp``, taken BEFORE the load: a change during the load is
     seen at the next run) or its access changes, and keeps it in its OWN session state in
     between: never shared with another session, and dropped at every refusal. A RESTRICTED
-    session loads at every run, as before: it opens neither posts nor media, and holds nothing."""
+    session loads at every run, as before: it opens neither posts nor media, and holds nothing.
+    ``hide``: the items this session's page hides, of a bundle (``A.hidden_from_the_approver``,
+    from the bundle's structure only); the bundle returned and held is without their system
+    readings (``A.without_system_readings``), and a change of them loads it again (a form the
+    owner has just read: its system reading is needed now)."""
     if access != A.FULL:
         st.session_state.pop("aw_bundle", None)
-        return A.load_bundle(base / "bundle", access)
+        bundle = A.load_bundle(base / "bundle", access)
+        hidden = hide(bundle)
+        return A.without_system_readings(bundle, hidden), hidden
     stamp = _bundle_stamp(base / "bundle")
     held = st.session_state.get("aw_bundle")
-    if held is None or held[0] != stamp:
-        st.session_state.pop("aw_bundle", None)  # a refused bundle is never kept
-        held = (stamp, A.load_bundle(base / "bundle", access))
-        st.session_state["aw_bundle"] = held
-    return held[1]
+    if held is not None and held[0][0] == stamp:
+        hidden = hide(held[1])
+        if hidden == held[0][1]:
+            return held[1], hidden
+    st.session_state.pop("aw_bundle", None)  # a refused bundle is never kept
+    bundle = A.load_bundle(base / "bundle", access)
+    hidden = hide(bundle)
+    held = ((stamp, hidden), A.without_system_readings(bundle, hidden))
+    st.session_state["aw_bundle"] = held
+    return held[1], hidden
 
 
 def main() -> None:
@@ -959,10 +1003,20 @@ def main() -> None:
                                     st.get_option("server.port"))
     except (A.AdjudicationError, OSError, A.PrivatePathError):
         _refuse("Not authorized.")
+    owner = A.owner_reviewer(reviewers)
+    log = A.read_annotations(base)  # read once: the guard and the page see the same lines
     try:
         if session.access == A.FULL:
             A.check_folders(base, media=True)
-        bundle = _load(base, session.access)
+
+        def hide(b: A.Bundle) -> frozenset[str]:  # an approver's listed forms, per form
+            if session.role != A.APPROVER:
+                return frozenset()
+            return A.hidden_from_the_approver(b, log.records if log.ok else [], session.scope,
+                                              owner)
+
+        bundle, hidden = _load(base, session.access, hide)
+        A.ordered(bundle, session.scope)  # a listed id that is not in the bundle refuses here
     except (A.AdjudicationError, OSError, A.PrivatePathError) as exc:
         _refuse(f"The adjudication bundle is refused ({_code(exc)}).")
     if synced:
@@ -971,7 +1025,7 @@ def main() -> None:
                    "in published mode.")
 
     def adjudication() -> None:
-        _workspace(base, bundle, session)
+        _workspace(base, bundle, session, log, hidden, owner)
 
     st.navigation([st.Page(adjudication, title="Adjudication", default=True),
                    st.Page(GUIDE_PAGE, title="Reviewer guide", url_path="guide"),

@@ -16,8 +16,9 @@ import re
 import subprocess
 import sys
 import types
+from datetime import UTC, datetime
 
-import pytest
+from _history import missing as history_missing
 from hosted_pg import fresh_database
 from hosted_web_site import (  # noqa: F401 - fixtures
     FIRST,
@@ -50,7 +51,7 @@ def _baseline_app():
         out = subprocess.run(["git", "show", f"{BASE}:hosted/reviewer_web/{name}.py"], cwd=REPO,
                              capture_output=True, text=True, check=False)
         if out.returncode:
-            pytest.skip(f"the commit {BASE} is not in this checkout")
+            history_missing(f"the commit {BASE}")
         module = types.ModuleType(f"reviewer_web._at_{BASE}_{name}")
         module.__package__ = "reviewer_web"
         module.__file__ = str(REPO / "hosted" / "reviewer_web" / f"{name}.py")  # its templates
@@ -490,8 +491,23 @@ def _journey(site, app) -> tuple[list[str], list[str], list[dict], str]:  # noqa
     return blind, first, site.records(FIRST), b.shown.text
 
 
-def test_before_the_reveal_and_a_first_assessment_are_the_same_bytes_as_before(
-        tmp_path, store, dsn):  # noqa: F811
+ONE_CLOCK = datetime(2026, 11, 25, 9, 59, 30, tzinfo=UTC)  # the one instant of both runs
+
+
+def _clock(monkeypatch, instant: datetime) -> None:
+    """The time every record of a run is stored with: ``A.datetime.now`` (both runs build their
+    records with today's ``A.build_annotation`` and ``A.build_system_shown``; the code taken
+    from ``BASE`` is the site's pages and forms only, which read the records' ``at``)."""
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant if tz is None else instant.astimezone(tz)
+
+    monkeypatch.setattr(A, "datetime", Fixed)
+
+
+def _two_runs(tmp_path, store, dsn, monkeypatch, old_at: datetime, new_at: datetime):  # noqa: F811
+    """The journey at ``BASE`` on one site and today on another, with their clocks."""
     from reviewer_web.store import AdminStore
 
     old_site = Site(tmp_path / "base", store, dsn)
@@ -499,9 +515,34 @@ def test_before_the_reveal_and_a_first_assessment_are_the_same_bytes_as_before(
     admin = AdminStore(other)
     admin.init_schema()
     new_site = Site(tmp_path / "now", admin, other)
+    _clock(monkeypatch, old_at)
     old = _journey(old_site, _baseline_app().create_app(old_site.store, old_site.outbox,
                                                          old_site.config))
-    new = _journey(new_site, None)
+    _clock(monkeypatch, new_at)
+    return old, _journey(new_site, None)
+
+
+def test_one_clock_for_both_runs_whatever_minute_they_fall_in(tmp_path, store, dsn,  # noqa: F811
+                                                              monkeypatch):
+    """The comparison below once failed when its two runs fell in different minutes ("saved
+    at 19:47 UTC" against "19:46 UTC"). Two runs a minute apart (09:59:59 and 10:00:00, without
+    waiting): the pages differ in the saved minute and in nothing else, so the records' time is
+    the only clock in them; ``test_before_the_reveal...`` runs both on ONE clock."""
+    old, new = _two_runs(tmp_path, store, dsn, monkeypatch,
+                         datetime(2026, 11, 25, 9, 59, 59, tzinfo=UTC),
+                         datetime(2026, 11, 25, 10, 0, 0, tzinfo=UTC))
+    pages = [*zip(old[0], new[0], strict=True), *zip(old[1], new[1], strict=True)]
+    differing = [(a, c) for a, c in pages if _same(a) != _same(c)]
+    assert differing  # the minute shows: the comparison sees it
+    for a, c in differing:
+        assert _same(a).replace("09:59", "HH:MM") == _same(c).replace("10:00", "HH:MM")
+
+
+def test_before_the_reveal_and_a_first_assessment_are_the_same_bytes_as_before(
+        tmp_path, store, dsn, monkeypatch):  # noqa: F811
+    old, new = _two_runs(tmp_path, store, dsn, monkeypatch, ONE_CLOCK, ONE_CLOCK)
+    assert {r["at"] for r in old[2] + new[2]} == {ONE_CLOCK.isoformat()}  # no other clock
+    assert _same(new[1][0]) != _same(new[1][0].replace("</form>", "</form>.", 1))  # a byte
     for k, (a, c) in enumerate(zip(old[0], new[0], strict=True)):
         assert _same(a) == _same(c), ("before the reveal", k)
         assert "ZQSYS" not in a and W.VERDICTS["CONFIRM"] not in a

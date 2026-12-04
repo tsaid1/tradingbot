@@ -22,6 +22,8 @@ jobs:
       LANG: C.UTF-8
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the whole history: two tests read earlier commits from git
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
