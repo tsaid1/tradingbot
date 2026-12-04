@@ -12,7 +12,9 @@
 # 4. a line read 91 s after it was written (written while the service's loop was stopped),
 # 5. an edited file (the last line, already read, edited in place: the break is alerted at the
 #    next poll; the next line the writer appends is refused),
-# 6. a live line (at the head of a new file, started with --new-file; the old one kept).
+# 6. a live line (in a new file, started with --new-file; the old one kept).
+# The session's file is started first as the runbook starts it (--new-file: the writer's own file,
+# its first record at line 1); the opening written again (4, 5) is meant: --again.
 #
 # For each line the test writes one "OPI REHEARSAL" line to the output: its stamp, when the service
 # read it, what was sent for it, and its slack to the 90-second deadline (the stamp plus 90 s, less
@@ -111,6 +113,11 @@ def test_an_operator_session_end_to_end_with_the_products_timings(tmp_path, caps
         s.pre_send_check, s.cancel = pre_send, cancelling
         loop = Loop(run)
         rows: list[dict] = []
+        # the session's file, as the runbook starts it before the start (the harness's empty file
+        # is not the writer's own): one line, its first record
+        run.posts.unlink()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            assert script.main(["--config", str(cfg), "--new-file"]) == 0
 
         def write(text: str, *args: str) -> dict:
             out, err = io.StringIO(), io.StringIO()
@@ -189,7 +196,7 @@ def test_an_operator_session_end_to_end_with_the_products_timings(tmp_path, caps
             # ---------------------------------------------------- 4. read 91 s after it was written
             loop.stop()
             since = mark()
-            w4 = write(ENTRY_TEXT)
+            w4 = write(ENTRY_TEXT, "--again")  # the opening again, meant: not a repeat by slip
             run.advance(91)
             loop.start()
             wait_for("the late line decided", lambda: signal(w4["source_id"]))
@@ -197,15 +204,15 @@ def test_an_operator_session_end_to_end_with_the_products_timings(tmp_path, caps
             assert r4["outcome"] == "OPEN BLOCK ['SOURCE_STALE_OR_FUTURE']", r4
             assert r4["sent"] == [] and r4["read_after_ms"] >= 91000
             # ---------------------------------------------------- 5. an edited file
-            head, last = run.posts.read_bytes()[:-1].rsplit(b"\n", 1)  # line 4 only
+            head, last = run.posts.read_bytes()[:-1].rsplit(b"\n", 1)  # line 5 (the last) only
             run.posts.write_bytes(head + b"\n" + last.replace(b"We are", b"Wx are") + b"\n")
             wait_for("the break alerted", lambda: [k for k, _, _ in run.notifier.sent
                                                    if k == O.CHAIN_BROKEN])
             since = mark()
-            w5 = write(ENTRY_TEXT)  # the file alone looks whole: its last line was edited
+            w5 = write(ENTRY_TEXT, "--again")  # the file alone looks whole: its last line edited
             wait_for("the line after the edit refused", lambda: refusal(w5["source_id"]))
-            r5 = record("5 after the edited line 4", w5, w5["source_id"], since)
-            assert r5["outcome"].startswith(f"REFUSED {O.CHAIN_BROKEN}: line 4, already read")
+            r5 = record("5 after the edited line 5", w5, w5["source_id"], since)
+            assert r5["outcome"].startswith(f"REFUSED {O.CHAIN_BROKEN}: line 5, already read")
             assert r5["sent"] == []
             # ---------------------------------------------------- 6. a live line, in a new file
             out = io.StringIO()
@@ -231,8 +238,10 @@ def test_an_operator_session_end_to_end_with_the_products_timings(tmp_path, caps
         assert run.submissions() == 5  # three frames of the opening, the amendment, the close
         assert run.tws.count("CANCEL_ORDER") == 2
         (new_file,) = [e["detail"] for e in run.service.store.events() if e["event"] == O.NEW_FILE]
-        assert new_file["file"] is None and new_file["old_file"] == w1["file"]  # not the writer's
-        assert (new_file["old_lines_read"], new_file["old_broken"]["line"]) == (5, 4)
+        # the new file's first line is the writer's first record; the live line follows it
+        assert new_file["file"] not in (None, w1["file"]) and new_file["old_file"] == w1["file"]
+        assert (new_file["old_lines_read"], new_file["old_broken"]["line"]) == (6, 5)
+        assert new_file["old_unread"] == []  # a broken file: no line of it left to read
         alerted = [k for k, _, _ in run.notifier.sent]
         assert alerted.count(O.NEW_FILE) == 1 and alerted.count(O.CHAIN_BROKEN) == 2
         assert alerted.count(P.OPERATOR_LINE_REFUSED) == 2  # lines 5 and the live line

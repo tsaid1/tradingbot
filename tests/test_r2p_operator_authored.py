@@ -337,9 +337,8 @@ def config_file(tmp_path: Path, instructions: str | None = "operator", mode: str
     """An INVENTED paper runtime config (its order config is never read by the writer)."""
     from runtime_harness import required_toml
     posts = tmp_path / "posts.jsonl"
-    if not posts.exists():
-        posts.write_text("")
-    os.chmod(posts, 0o600)
+    if not posts.exists():  # the session's file as the writer starts it: its first record only
+        O.start_operator_file(posts, tmp_path / "state" / "runtime.sqlite3")
     table = ""
     if mode == "paper":
         table = f'[paper]\norder_config = "{tmp_path / "paper_orders.toml"}"\n' + (
@@ -409,19 +408,19 @@ def test_the_writer_takes_no_time_and_stamps_both_times_from_the_machine_clock(t
     out = writer(cfg, "--help")
     assert out.returncode == 0 and "NO time argument" in out.stdout
     assert "--at" not in out.stdout and "--published" not in out.stdout
-    assert posts.read_bytes() == b""
+    assert [ln.record for ln in lines_of(posts)] == ["new_file"]  # nothing written
     before = datetime.now(UTC)
     out = writer(cfg, CLOSE_TEXT)
     after = datetime.now(UTC)
     assert out.returncode == 0, out.stderr
-    (line,) = lines_of(posts)
+    (_, line) = lines_of(posts)  # after the first record
     post = line.post
     assert before <= post.published_at == post.received_at <= after
     assert post.published_at.utcoffset() == timedelta(0)
     assert (post.provenance, post.author_id, post.revision, post.text) == (
         Provenance.OPERATOR_AUTHORED, OPERATOR_AUTHOR_ID, 1, CLOSE_TEXT)
     written = json.loads(out.stdout.splitlines()[0])
-    assert (written["seq"], written["sha256"], written["text"]) == (1, line.sha256, CLOSE_TEXT)
+    assert (written["seq"], written["sha256"], written["text"]) == (2, line.sha256, CLOSE_TEXT)
 
 
 def test_the_writer_appends_exactly_one_chained_line_with_one_write(tmp_path, monkeypatch):
@@ -484,7 +483,7 @@ def test_two_writers_at_once_are_serialised_each_chaining_to_the_other(tmp_path)
                                 env=ENV, cwd=REPO, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True)
         time.sleep(1.0)
-        assert proc.poll() is None and len(lines_of(posts)) == 1  # waiting, nothing written
+        assert proc.poll() is None and len(lines_of(posts)) == 2  # waiting, nothing written
     finally:
         fcntl.flock(holder, fcntl.LOCK_UN)
         os.close(holder)
@@ -505,9 +504,9 @@ def test_two_writers_at_once_are_serialised_each_chaining_to_the_other(tmp_path)
     for t in threads:
         t.join(60)
     assert errors == []
-    lines = lines_of(posts)
-    assert len(lines) == 22 and O.chain_break(lines) is None
-    assert [ln.envelope["seq"] for ln in lines] == list(range(1, 23))
+    lines = lines_of(posts)  # the first record, then 22 instructions
+    assert len(lines) == 23 and O.chain_break(lines) is None
+    assert [ln.envelope["seq"] for ln in lines] == list(range(1, 24))
 
 
 def test_the_writer_refuses_a_broken_chain_and_an_incomplete_last_line(tmp_path):
@@ -570,11 +569,15 @@ def test_a_new_file_keeps_the_old_one_as_evidence(tmp_path):
     assert kept.parent == posts.parent and kept.name.startswith("posts.jsonl.")
     assert kept.name.endswith(O.KEPT_SUFFIX)
     assert kept.read_bytes() == old and os.stat(kept).st_mode & 0o777 == 0o600
-    assert posts.read_bytes() == b"" and os.stat(posts).st_mode & 0o777 == 0o600
+    # the new file holds one line, the writer's first record, no instruction (brief OPW, B)
+    (record,) = lines_of(posts)
+    assert record.record == "new_file" and record.post is None
+    assert os.stat(posts).st_mode & 0o777 == 0o600
     assert writer(cfg, STOP_MOVE_TEXT).returncode == 0
-    (line,) = lines_of(posts)
-    assert line.envelope["seq"] == 1 and line.envelope["prev"] == O.GENESIS
-    assert line.envelope["file"] != old_id
+    (record, line) = lines_of(posts)
+    assert record.envelope["seq"] == 1 and record.envelope["prev"] == O.GENESIS
+    assert line.envelope["seq"] == 2 and line.envelope["prev"] == record.sha256
+    assert line.envelope["file"] == record.envelope["file"] != old_id
 
 
 @pytest.mark.parametrize("config", ["a live paper session", "no instructions key", "mock mode"])
@@ -586,7 +589,7 @@ def test_the_writer_writes_only_for_an_operator_session(tmp_path, config):
            "mock mode": lambda: config_file(tmp_path, mode="mock")}[config]()
     out = writer(cfg, CLOSE_TEXT)
     assert out.returncode == 2 and "instructions = \"operator\"" in out.stderr, out
-    assert (tmp_path / "posts.jsonl").read_bytes() == b""
+    assert [ln.record for ln in lines_of(tmp_path / "posts.jsonl")] == ["new_file"]
 
 
 # ------------------------------------------------------------------ the reader

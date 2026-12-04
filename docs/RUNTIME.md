@@ -609,7 +609,35 @@ evidence of what the publisher said. Timeline spend stays at $0: nothing is read
   chain is broken or whose last line is incomplete, an empty instruction, and a machine clock that
   reads earlier than the last line's stamp (the clock stepped back: write again once it has
   passed). `--new-file` keeps the current file as evidence (renamed `<file>.<UTC time>.kept`
-  beside it, untouched) and starts an empty private one.
+  beside it, untouched) and starts a new private one.
+- *The writer's guards* (brief OPW; the runtime reviewer's round 5, (d) and (e4), and the
+  merges' review, section 3). Each is the writer's: the reader and the decision path do not
+  look at them.
+  - A REPEATED INSTRUCTION is refused: a text identical to an earlier instruction of the same
+    file (the instruction's text as the chain records it, compared exactly), naming that line's
+    number and stamp, nothing written. An instruction written twice is acted on twice wherever
+    the session's rules allow it: a reduction reduces again, and an opening written again after
+    its idea closed opens a new idea (on `paper-runtime-1`, one opening per journal absorbed
+    that; on the portfolio it would not). `--again` writes it when it is meant; the service
+    then acts on it again, and the journal labels it (`PAPER_OPERATOR_REPEATED_INSTRUCTION`:
+    its line and `repeat_of`, the latest earlier line with that text, never the text: the same
+    text as line N, not that line N acted, which the lock may have refused; once per line,
+    whoever wrote it, nothing else changed). With no text
+    argument the writer reads the instruction from standard input (a prompt), so that it never
+    enters the shell's history and no recalled command can write it again.
+  - `--new-file` NEVER LOSES A LINE SILENTLY. Under the writer's lock it counts the lines of the
+    current file that the session's runtime store does not show as read, and refuses while there
+    are any, naming them (as before: wait one cycle). With `--force` it starts the new file
+    anyway, and those lines are never read: the writer prints their numbers, and the new file's
+    first line, its FIRST RECORD (not an instruction), keeps the old file's id, its last line and
+    those numbers, or "unknown" when no runtime store exists to say what was read. The owner
+    acknowledges them with `--acknowledge-unread` (an acknowledgment record in the chain).
+  - NOT ITS OWN FILE: the writer writes only into its own chain. A file at the config's path that
+    it did not start (empty: every file it starts holds its first record; or a first line that is
+    not the writer's, the S&P 500 collector's delivery file for one) is refused for an
+    instruction, the acknowledgment and `--new-file` alike, nothing written or changed; only
+    `--new-file --force` moves such a file aside, untouched, and starts the writer's own. A file
+    the writer wrote before first records existed (its first line an instruction) is its own.
 - *At read* (the session's source, `OperatorLineSource`). Only complete lines are read: a line
   still being written is waited for, never refused and never acted on. The chain is verified from
   the first line at every poll, and the line before the cursor must still be the line read there
@@ -623,7 +651,17 @@ evidence of what the publisher said. Timeline spend stays at $0: nothing is read
   path (another inode: `--new-file` moves the old one aside) whose first line is not the first
   line read so far; it is read from its first line and journaled (`PAPER_OPERATOR_NEW_FILE`);
   while it is still empty, nothing is read and nothing is broken. The same file emptied or cut
-  short in place is a break ("lines were removed"): only `--new-file` starts a new file.
+  short in place is a break ("lines were removed"): only `--new-file` starts a new file. The two
+  records (the first record, the acknowledgment) are never handed on as instructions; one not as
+  the writer writes it (a first record anywhere but line 1, a field of its own, a second
+  acknowledgment, an acknowledgment of other lines) breaks the chain at its line. The new-file
+  notice carries the first record's last line and unread lines. A file whose first record names
+  unread lines (or says their reading is unknown), not acknowledged before any break, is
+  journaled (`PAPER_OPERATOR_LINES_NEVER_READ`: their numbers, never their text) every time
+  the service opens it, at each start and at the switch to it, and alerted as ONE open alert
+  for that file: notified at each opening, repeated on the session's schedule, resolved when
+  the acknowledgment is read (`PAPER_OPERATOR_UNREAD_ACKNOWLEDGED`, journaled once). A file
+  without records reads as before.
 - *The 90 seconds.* An admitted operator line is decided as a live line is: at the clock's now
   when it is read, never as history, and never if stamped before the service's first start. The
   gateway's signal-age rule (-5 s to +90 s) counts from its stamp, and the opening's send deadline
@@ -954,11 +992,13 @@ In it the owner also states that he accepts:
 - The clock is synchronised (network time on): the index's freshness is measured against it, and
   a clock running behind exchange time would hide stale data.
 - The replay file is empty or holds only this session's posts, private (mode 0600), the owner's
-  own.
+  own (an operator session: the file the writer started for it, its first record and this
+  session's lines).
 - The alert channel is watched for the whole session: `PAPER_HALT`,
   `PAPER_WORKING_ORDER_WHILE_FLAT`, `PAPER_SENT_RECORD_NOT_WRITTEN`, `PAPER_REPLAY_LINE_NOT_LIVE`
   (a live session) or `PAPER_OPERATOR_LINE_REFUSED`, `PAPER_OPERATOR_CHAIN_BROKEN` and
-  `PAPER_OPERATOR_NEW_FILE` (an operator session), `UNPROTECTED_POSITION`, the broker alerts and
+  `PAPER_OPERATOR_NEW_FILE` and `PAPER_OPERATOR_LINES_NEVER_READ` (an operator session),
+  `UNPROTECTED_POSITION`, the broker alerts and
   the watchdog's `HEARTBEAT_STALE`.
 - An operator session only: its three preconditions hold, for the whole session (the operator
   session's paragraph below): nothing running as your user writes the instruction file but your
@@ -1007,26 +1047,62 @@ the product cannot check them:
 
 What you do:
 
+- Keep the operator's file in a folder of its own: never in the S&P 500 collector's folder, and
+  never point an operator config's `[source] file` at the collector's delivery file. The writer
+  refuses a file it did not start (below), but a forced new file would move the collector's file
+  aside.
 - Before the start, create the session's file: `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python
   scripts/paper_operator_line.py --config <paper runtime config> --new-file` (an earlier file at
-  that path is kept as evidence, renamed `<file>.<UTC time>.kept`). Use a state directory no live
-  session used (it is refused otherwise, and the reverse).
+  that path is kept as evidence, renamed `<file>.<UTC time>.kept`). The new file holds one line,
+  its first record, and no instruction. Use a state directory no live session used (it is refused
+  otherwise, and the reverse).
 - To give an instruction while the service runs: `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python
-  scripts/paper_operator_line.py --config <paper runtime config> '<the instruction>'`, the text in
-  SINGLE quotes (in double quotes the shell would replace `$SPX` with nothing). It prints the line
-  it wrote, its number and its stamp. The 90 seconds run from that stamp: the service reads the
-  file every cycle (`cadence_seconds`), so a line is normally read within one cycle; one read
-  later than 90 s after its stamp is blocked and not acted on. Never edit the file, never write a
-  time: the writer has no time argument.
+  scripts/paper_operator_line.py --config <paper runtime config>`, then type the instruction at
+  its prompt and press Enter. Typed there, the text never enters the shell's history, needs no
+  quoting, and no recalled command can write it again. (The text may also be given as one
+  argument, in SINGLE quotes: in double quotes the shell would replace `$SPX` with nothing.) It
+  prints the line it wrote, its number and its stamp. The 90 seconds run from that stamp: the
+  service reads the file every cycle (`cadence_seconds`), so a line is normally read within one
+  cycle; one read later than 90 s after its stamp is blocked and not acted on. Never edit the
+  file, never write a time: the writer has no time argument. Never re-run an earlier writer
+  command from the shell's history.
+- The writer says "the same instruction as line N, written at T": nothing was written. That
+  instruction is already in the file and was (or will be) acted on. Write it again only if you
+  mean a second one (a second reduction, a new opening after the first idea closed): the same
+  command with `--again`.
+- The writer says "is not this writer's operator file" or "is empty and was not started by this
+  writer": nothing was written or changed. Check the config's `[source] file`. If it names another
+  program's file (the collector's), correct the config. If it really is the session's operator
+  file (for example an empty file an older writer started, before first records existed), start
+  it anew with `--new-file --force`: the file found there is kept aside, untouched.
 - `PAPER_OPERATOR_LINE_REFUSED`: that line was not acted on; if the instruction still stands,
   write it again (a new line). `PAPER_OPERATOR_CHAIN_BROKEN`: the file was changed; every later
   line of it is refused. Start a new file (`--new-file`; the old one is kept as evidence) and
   write the instruction again. The writer itself refuses a broken file. Nothing in a refused line
-  was acted on. Start a new file only after the service has read every line of the old one (or
-  after a break): a line of the old file not yet read is never read (`PAPER_OPERATOR_NEW_FILE`
-  names how far the old file was read). `--new-file` refuses while the service's store shows such
-  a line (wait one cycle and run it again; `--force` starts the new file anyway). While the old file is moved aside and the new one created,
-  one poll may find no file (a source failure, retried at the next cycle; nothing is decided).
+  was acted on.
+- Start a new file only after the service has read every line of the old one (or after a
+  break). `--new-file` refuses while the service's store shows a line not yet read, and names it:
+  wait one cycle and run it again. While the service runs, wait; do not force. `--force` (a
+  service stopped or hung) starts the new file anyway: the lines it names are NEVER read, nothing
+  of them acts. The writer prints their numbers; the new file's first record keeps them; the
+  service alerts `PAPER_OPERATOR_LINES_NEVER_READ` with their numbers at once (at each start,
+  and when it switches to the file) and repeats it on the session's schedule until you
+  acknowledge it. Then: write again any instruction among them
+  that still stands (the kept file holds them, by number), and acknowledge: `... --config <paper
+  runtime config> --acknowledge-unread`. The alert then stops (`PAPER_OPERATOR_UNREAD_ACKNOWLEDGED`
+  is journaled). With no runtime store at the moment (before the session's first start), the
+  writer cannot know what was read: it says so, the first record keeps "unread: unknown", and
+  the service alerts that the same way until you acknowledge it, once you have checked the old
+  file's lines (an instruction of an earlier session's file can no longer act: it is older than
+  this session's first start). While the old file is moved aside and the new one created, one
+  poll may find no file (a source failure, retried at the next cycle; nothing is decided).
+- A SECOND NEW FILE over those lines is refused while you have not acknowledged them: a new file
+  would end their alert without an acknowledgment. The writer says "acknowledge first
+  (--acknowledge-unread), then start the new file": do that. If the file is broken, an
+  acknowledgment after the break does not count, and the writer says "use --force": only
+  `--new-file --force` then starts the new file. Forced, that alert ends WITHOUT an
+  acknowledgment: the journal shows its `PAPER_OPERATOR_LINES_NEVER_READ` rows and no
+  `PAPER_OPERATOR_UNREAD_ACKNOWLEDGED`, and the writer says so.
 - The results are evidence about execution, never about the publisher: the session's records say
   so (above).
 
