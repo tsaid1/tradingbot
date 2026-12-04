@@ -37,6 +37,9 @@ HALT_CLEARED = "HALT_CLEARED"
 ENTRY_UNKNOWN_OUTCOME = "ENTRY_UNKNOWN_OUTCOME"
 REVERSAL = "LEDGER_REVERSAL"
 EXIT_REFUSED = "EXIT_REFUSED"
+# A delivery session (paper mode on the collector's delivery file): a refused exit or amendment
+# of a family the ledger does not hold, told once and never re-sent (A9).
+EXIT_REFUSED_NOT_HELD = "EXIT_REFUSED_NOT_HELD"
 EXECUTION_EXCEPTION = "EXECUTION_EXCEPTION"
 # A publisher exit arrived while an entry's acknowledgement was unknown (nothing sent for it).
 EXIT_WHILE_ENTRY_UNKNOWN = "EXIT_WHILE_ENTRY_UNKNOWN"

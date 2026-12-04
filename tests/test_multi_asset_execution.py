@@ -7,6 +7,7 @@ execution page section and the demo script.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from datetime import timedelta
@@ -83,15 +84,29 @@ def test_unapproved_families_never_reach_the_broker(demo_results):
                        for c in r.coverage)
 
 
+def _bytecode_under_src() -> set[tuple[str, int]]:
+    return {(str(p), p.stat().st_mtime_ns) for p in (REPO / "src").rglob("*.pyc")}
+
+
 def test_the_demo_script_exits_zero(tmp_path):
-    out = subprocess.run(
-        [sys.executable, str(REPO / "scripts" / "run_mock_multi_asset_demo.py"),
-         "--state-dir", str(tmp_path / "demo")],
-        capture_output=True, text=True, env={"PYTHONPATH": str(REPO / "src")}, timeout=300,
-        check=False,
-    )
+    """The child writes no bytecode under ``src`` (the review of d68dd24, section 8: a cache file
+    there makes a paper session's checkout unclean for its build record): it runs with -B and
+    PYTHONDONTWRITEBYTECODE=1 (asserted on the call itself), and no ``.pyc`` under ``src`` appears or
+    changes while it runs. THE LIMIT (the review of 6c6dcdf, section 8): that last check reads the
+    whole of ``src``, so in a parallel run (pytest-xdist: PYTEST_XDIST_WORKER set) another worker
+    could write there meanwhile; it is then left out, and only the call's own flags are checked."""
+    command = [sys.executable, "-B", str(REPO / "scripts" / "run_mock_multi_asset_demo.py"),
+               "--state-dir", str(tmp_path / "demo")]
+    env = {"PYTHONPATH": str(REPO / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
+    assert command[1] == "-B" and env["PYTHONDONTWRITEBYTECODE"] == "1"
+    alone = os.environ.get("PYTEST_XDIST_WORKER") is None
+    before = _bytecode_under_src() if alone else None
+    out = subprocess.run(command, capture_output=True, text=True, env=env, timeout=300,
+                         check=False)
     assert out.returncode == 0, out.stdout + out.stderr
     assert "8/8 scenarios passed" in out.stdout
+    if alone:
+        assert _bytecode_under_src() == before
 
 
 # ------------------------------------------------------------------ reference-triggered exits

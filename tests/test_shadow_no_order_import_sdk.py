@@ -185,7 +185,7 @@ def _run(tmp_path: Path, inject: bool = False) -> subprocess.CompletedProcess:
            "SHADOW_PROBE_INJECT": "1" if inject else "0"}
     env.pop("TRADINGBOT_BLOCK_IBAPI", None)
     return subprocess.run(
-        [sys.executable, "-I", str(script), str(work), str(ROOT / "tests"),
+        [sys.executable, "-I", "-B", str(script), str(work), str(ROOT / "tests"),
          str(ROOT / "config" / "instrument_mapping.toml"), str(ROOT / "src")],
         env=env, capture_output=True, text=True, check=False, timeout=300, cwd=tmp_path)
 

@@ -28,8 +28,28 @@ import sys
 sys.dont_write_bytecode = True
 
 from tradingbot.execution.coordinator import ExecutionStoreLocked
+from tradingbot.ibkr.errors import ConfigError as OrderConfigError
 from tradingbot.runtime.app import build_service, with_replay_source
 from tradingbot.runtime.config import DEFAULT_CONFIG_PATH, ConfigError, load_config
+
+# The collector's delivery file as the source with the session marked a rehearsal (N3).
+REHEARSAL_BANNER = ("REHEARSAL: this session acts on the posts of an S&P 500 collector in TEST "
+                    "MODE (invented posts); it is never a session on the publisher's own posts")
+
+
+def paper_banner(inputs: dict) -> list[str]:
+    """The start message of a paper session, for its approval to name (docs/RUNTIME.md): the
+    session inputs, a line of its own when the session is marked a rehearsal, and, with the
+    collector's delivery file as the source, the notification channels (F3)."""
+    lines = ["paper session inputs (SHA-256): " + json.dumps(inputs, sort_keys=True)]
+    if inputs.get("delivery_rehearsal") is True:
+        lines.append(REHEARSAL_BANNER)
+    channels = inputs.get("delivery_notify_channels")
+    if channels is not None:
+        lines.append("NOTIFICATION CHANNELS: " + (", ".join(channels) or "none") + (
+            "" if "macos" in channels else
+            " (none of them shows on the screen: [notify] macos = true adds the macOS banner)"))
+    return lines
 
 
 def running_banner(config, service) -> str:
@@ -70,13 +90,15 @@ def main(argv: list[str] | None = None) -> int:
                 raise ConfigError("--source must be replay:<file>")
             config = with_replay_source(config, value)
         service = build_service(config, allow_candidate_lexicon=args.allow_candidate_lexicon)
-    except (ConfigError, ExecutionStoreLocked) as exc:
+    # the order config's loader raises the read-only adapter's own ConfigError (SDK-free), not
+    # the runtime's: an unreadable or invalid order config is refused as any config error is
+    except (ConfigError, OrderConfigError, ExecutionStoreLocked) as exc:
         print(f"refusing to start: {exc}", file=sys.stderr)
         return 2
 
     if config.mode == "paper":  # for the session's approval to name (docs/RUNTIME.md)
-        print("paper session inputs (SHA-256): " + json.dumps(service.paper_inputs,
-                                                             sort_keys=True), flush=True)
+        for line in paper_banner(service.paper_inputs):
+            print(line, flush=True)
     stopping = {"flag": False}
 
     def stop(signum, _frame):

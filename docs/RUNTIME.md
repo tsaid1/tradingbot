@@ -509,7 +509,9 @@ the setup the owner approved for the index, with one share; an explicit entry pr
 
 **The locks.** The `[paper]` table is accepted only with `mode = "paper"`, and paper mode requires
 it. The private order config can only name the experiment, and paper mode accepts only
-`paper-runtime-1` (checked before the broker SDK is imported, by the binding and by the service).
+`paper-runtime-1` or `paper-portfolio-1` (checked before the broker SDK is imported, by the binding
+and by the service; the portfolio: "Paper portfolio mode", below); the collector's delivery file
+(`format = "sp500_delivery"`) is the source of `paper-runtime-1` only.
 Paper mode refuses a what-if mapping, a candidate lexicon, any source but a local replay file (and
 in it any line not of the session's one kind: the provenance lock, below), and any broker but this
 binding;
@@ -549,6 +551,7 @@ file = "<private folder>/session-posts.jsonl"                  # the owner's own
 # file = "<the collector's private root>/delivery.jsonl"
 # format = "sp500_delivery"
 # expected_author_id = "<the publisher's numeric id>"
+# rehearsal = false   # true only for a rehearsal on a collector in test mode (invented posts)
 [execution]
 expected_account = "<the paper account>"
 ```
@@ -698,14 +701,20 @@ file instead of the owner's own replay file:
 - What the runtime takes: only `POST` lines are posts; the collector's event lines
   (`START_POINT`, `START`, `STOP`, `GAP`, `GAP_END`) are never posts (below); an unterminated last
   line is a write in progress and is read once complete; a version whose post id is already on an
-  earlier line is skipped (the collector's own rule), also across a restart of either side; any
-  other line stops the source (below).
+  earlier line with the same content (its receipt time aside) is skipped (the collector's own
+  rule), also across a restart of either side, while one with OTHER content stops the source at
+  the later line (`SAME_ID_OTHER_CONTENT`: two contents under one id mean one is not what X served);
+  any other line stops the source (below).
 - A bad line (not UTF-8, not JSON, nested too deep, not an object, an unknown kind, a missing or
-  invalid field, a check that is not a boolean, a line longer than 256 KiB): the valid posts before
+  invalid field, a check that is not a boolean, a line longer than 256 KiB; a post whose text is
+  longer than the post model's 20,000 characters, which the message says in those words beside its
+  code `INVALID_FIELD:text`, X allowing longer posts): the valid posts before
   it are handed out first, then the source STOPS at that line, with the same plain-words alert and
   journal as a replaced file (below). The message names the line and its code, never its content;
   for an unknown kind it says the collector may have been updated (this runtime then needs the
-  same update). Nothing at or after the line is read until it is repaired. Every exception while
+  same update). Nothing at or after the line is read. The remedy is the HALT and the end of the
+  session; the collector's file is left exactly as it is (it is the sealed review's input and the
+  collector's own record: no message of the runtime tells the owner to change it). Every exception while
   reading is this source's own error, never the cycle's (`UNEXPECTED:<type>` when it is not a
   line's). A file larger than 16 MiB is not read at all (`FILE_TOO_LARGE`).
 - What travels unchanged: the version's post id, the root's source id, the revision, the
@@ -743,15 +752,27 @@ file instead of the owner's own replay file:
   plain words (`DELIVERY_SOURCE_STOPPED`, open while the stop lasts, then on the usual re-alert
   schedule) and the stop is journaled once (`DELIVERY_SOURCE_STOPPED`; `DELIVERY_SOURCE_RESUMED`
   when the original file is put back). Only the content counts: the same bytes under a new inode
-  are the same file.
+  are the same file. When reading resumes after any stop, the owner is told ONCE
+  (`DELIVERY_SOURCE_RESUMED`, "the runtime reads posts again"): the line reading resumed at, and
+  that the posts read now may be decided late (one read beyond the signal-age limit after its
+  publication is refused as stale, a publisher close included).
 - The collector's own lines. Each event line is journaled once (`DELIVERY_COLLECTOR_EVENT`: its
   line number, kind, codes and times; a value that is not a code is replaced, never copied), and
   the collector's state they show is alerted in plain words while it lasts: STOPPED
   (`DELIVERY_COLLECTOR_STOPPED`: a `STOP` after its last `START`, or no `START` at all; a stopped
   collector is not "no posts"), its READS FAILING (`DELIVERY_COLLECTOR_GAP`: a `GAP` not yet
   followed by a `GAP_END`; posts then arrive late and are refused as stale), or a run in TEST MODE
-  (`DELIVERY_COLLECTOR_TEST_MODE`: a `START` with `test = true`; its posts are invented, and the
-  session acts on them like any other). The source keeps reading meanwhile. A collector that dies
+  (`DELIVERY_COLLECTOR_TEST_MODE`: a `START` with `test = true`; its posts are invented). The
+  source keeps reading meanwhile, with one exception: a session on the publisher's own posts never
+  acts on an invented one. The posts of the CURRENT run while it is in test mode STOP the source at
+  the first of them (`COLLECTOR_TEST_MODE_POST`); the posts of a test-mode run that has ENDED (a
+  later `START` has `test = false`), wherever they lie in the file, are read past: never handed to
+  the runtime's decisions whatever time they carry, journaled once each
+  (`DELIVERY_POST_READ_PAST`, code `TEST_MODE_RUN_ENDED`) and told once. Both hold unless the
+  session is marked a rehearsal (`[source] rehearsal = true`, false by default,
+  accepted with this format only; the session inputs record `delivery_rehearsal` and the start
+  message adds a `REHEARSAL` line). A `START` whose `test` is not a real boolean stops the source
+  as a bad line (`NOT_A_BOOLEAN:test`). A collector that dies
   without writing its `STOP` (a crash, a kill, the machine asleep) still looks like a quiet
   publisher: the file carries no heartbeat of the collector.
 
@@ -999,7 +1020,10 @@ In it the owner also states that he accepts:
   (a live session) or `PAPER_OPERATOR_LINE_REFUSED`, `PAPER_OPERATOR_CHAIN_BROKEN` and
   `PAPER_OPERATOR_NEW_FILE` and `PAPER_OPERATOR_LINES_NEVER_READ` (an operator session),
   `UNPROTECTED_POSITION`, the broker alerts and
-  the watchdog's `HEARTBEAT_STALE`.
+  the watchdog's `HEARTBEAT_STALE`; with the collector's delivery file, also
+  `DELIVERY_SOURCE_STOPPED`, `DELIVERY_SOURCE_RESUMED` and the collector's
+  `DELIVERY_COLLECTOR_STOPPED`, `DELIVERY_COLLECTOR_GAP` and
+  `DELIVERY_COLLECTOR_TEST_MODE` (below).
 - An operator session only: its three preconditions hold, for the whole session (the operator
   session's paragraph below): nothing running as your user writes the instruction file but your
   own writer (the agents and workers that run under your account are processes running as your
@@ -1109,6 +1133,19 @@ What you do:
 **A session that follows the collector's delivery file** (`format = "sp500_delivery"`, above)
 instead of the owner's own replay file:
 
+- The collector's file is the source of the one-share experiment `paper-runtime-1` ONLY, one input
+  per session (the owner's DECIDED 100). With an order config naming any other experiment
+  (`paper-portfolio-1` among them) the start is refused (`DELIVERY_FILE_ONE_SHARE_EXPERIMENT_ONLY`)
+  at the first read of the order config, before anything is built or connected (the delivery
+  file is not even read for its digest), and the service refuses that source with any other
+  binding. Nor is it ever read together with operator-authored lines: a config with this format
+  and `[paper] instructions = "operator"` is refused when it is parsed, before any connection
+  (`DELIVERY_FILE_NOT_WITH_OPERATOR_LINES`: a session reads one input). And it is read only as
+  declared: a config of the owner's own format (no `format`; live or operator, either experiment)
+  that names it is refused at start (`DELIVERY_FILE_NOT_DECLARED`) when the file's first complete
+  line, judged by the delivery source's own parser, is one of the collector's: right after the
+  file's digest, before the state directory or the runtime store exists (an empty file passes:
+  "Before the start, the format", below).
 - The collector writes every line. The session's runtime reads the timeline never: its paid reads
   stay the collector's alone, under the owner's allowance.
 - The delivery file's digest at start (`PAPER_SESSION_INPUTS`) covers only the posts delivered
@@ -1146,6 +1183,152 @@ instead of the owner's own replay file:
   lifecycle table labels the row a duplicate and leaves it out of the latency table; its coverage
   table counts it as one more signal (and execution) of its family. In paper mode that coverage
   table is empty (the paper mapping is not read there).
+- The Execution page in paper mode shows a red "Mapping file unreadable: ..." where its coverage
+  table would be. That is EXPECTED: the page's coverage view uses the ordinary mapping loader,
+  which refuses the committed paper mapping. It says nothing about the session's own mapping,
+  which the runtime loaded by its digest at start (`PAPER_SESSION_INPUTS`).
+- Before the session, the preflight of the delivery file, read only, on the session's exact
+  commit: `PYTHONPATH=src python -B scripts/dlv_preflight.py <the [source] file of the session's
+  runtime config>`. It reads that one file through the source's own owner-only rule and parser and
+  prints codes and numbers only (never a post's text, id, author or time): the file's size against
+  the 16 MiB cap, the lines by kind, whether every line passes (the whole file is judged at every
+  poll, history included: a line that fails stops the session at its first poll) and, if not, the
+  first failing line's number and code, the collector's `tool_version` and `window` values, and the
+  distribution of the id-time offsets against the 2 s tolerance. It writes nothing. Running it on
+  the real file is the owner's decision; the approval names its output.
+- One runtime per delivery file. Nothing in the delivery file can lock it (the runtime only reads
+  it), so two runtimes following it would each decide. The approval names the one runtime, its
+  runtime config and its order config, and BEFORE THE START the owner checks: exactly one order
+  config names the experiment (`orders = "paper-runtime-1"`), and no other service process is
+  running (`pgrep -fl scripts/run_service.py` prints nothing). What the fake SDK session shows: a
+  second runtime on the FIRST one's order config is refused at its start (the experiment's journal
+  is held under an exclusive lock for the session's life; the start ends with a `CounterLocked`
+  traceback, not a plain refusal). A second runtime with its OWN order config, on the SAME account:
+  its opening was refused before any frame by the order session's pre-trade guard
+  (`SUBMISSION_COUNT_MISMATCH`: the broker showed the first runtime's three orders of the
+  experiment, its own journal none), and its reconciliation then flagged the account
+  (`RECONCILIATION_DISCREPANCY`: the broker holds a share its ledger does not;
+  `PAPER_WORKING_ORDER_WHILE_FLAT` for the first runtime's exits), while the first runtime (the
+  same client id: the fake models one client) saw nothing wrong. Those two alerts, from a runtime
+  that did not open the share, are the after-the-fact sign of a second runtime on the account. The
+  guard counts the broker's orders once per session, at its first submission's reads; with that
+  count taken before the first runtime placed (as when both read the post in the same second), the
+  second opening was still refused, by the position cap (`POSITION_CAP`: the account's position and
+  working buys are read again at every submission). Two openings would need both runtimes to read
+  the account before either's entry shows at the broker: not shown on the fakes, and nothing else
+  in software prevents it (a finding for the runtime's reviewer). Both runtimes give the post's
+  orders the same references, and the second took the first's fill for its own refused opening's
+  (its ledger then holds the share): with two shares at the account, the reconciliation's
+  comparison of each contract's ledger with the broker is the check after the fact, not shown on
+  the fakes.
+- Before the start, the format: the runtime config's `[source]` says `format = "sp500_delivery"`,
+  and the start message shows it: its session inputs carry `delivery_rehearsal` (false) and a
+  `NOTIFICATION CHANNELS:` line follows, which appear with the delivery format only. A config
+  that names the delivery file without the format, live or operator, either experiment, is
+  refused at start (`DELIVERY_FILE_NOT_DECLARED`, before anything is written) as soon as the
+  file's first complete line is one of the collector's. A file with no such line at start
+  passes (an empty file, one with no complete line yet, or one whose first line the delivery
+  source's own parser would itself stop at: a kind this runtime does not know, a line that is not
+  valid), and nothing the collector writes to it is acted on: a live
+  config reads nothing of it (every poll refused); an operator config (`[paper] instructions =
+  "operator"`) reads its lines through the operator reader and refuses every one (none is the
+  writer's chain). The delivery format's own checks (every path the runtime writes, the order
+  config's state directory included, kept outside the delivery file's folder, among them) apply
+  to neither: keep such a session's paths out of that
+  folder by hand.
+- The collector, around a session. Never update the collector before or during a session unless
+  this runtime was updated first: a collector that writes a line of a kind or shape this runtime
+  does not know stops the source (`UNKNOWN_KIND` and the like), and the session ends. One update is
+  accepted early: the heartbeat line `ALIVE` (read past, never journaled, no alert yet). The
+  approval names the collector's tree. A session on the publisher's own posts never runs on a
+  collector in TEST MODE; `[source] rehearsal = true` is for a rehearsal only.
+- A collector that crashes is NOT seen by the runtime. It writes `STOP` only on an orderly stop,
+  never on a crash, a kill or the machine sleeping: the delivery file then simply stops growing,
+  which looks like a quiet publisher. No opening is then delivered (safe), and no publisher close
+  either (the share's exits stay at the broker, as with a close refused as stale). So, for the
+  whole session, the owner watches the collector itself: its terminal, or its hourly `ALIVE`
+  print, at the interval the approval states, and the session has the time bound the approval
+  states. A collector found dead: engage the HALT and end the session (the exits are still at the
+  broker; close the share in TWS, exits first, if it must not stay open).
+- When the source STOPS (the alert `DELIVERY_SOURCE_STOPPED`, "Delivery file: the runtime stopped
+  reading posts", at once, then on the re-alert schedule; its message opens with what to do, then
+  the line and its code, and names the file last). The runtime reads no post at or after that line; nothing decided is undone; the
+  share and its exits at the broker are unchanged; a publisher close delivered after the stop is
+  not read and the exits stay. The generic "Repeated source failure" (`SOURCE_FAILURE`) follows
+  after three failed polls: it is the same stop, not a second problem. What the owner does:
+  - a bad line, a post of a collector in test mode, a second line of one post id with other
+    content, a file too large, an unexpected error: engage the HALT and end the session. Leave the
+    collector's file exactly as it is: it is the sealed review's input and the collector's own
+    record, and no message of the runtime ever tells the owner to change it. A post longer than the
+    model's 20,000 characters or one whose times disagree with its id's is such a line (one post
+    stops the whole source; the session's approval accepts this, or a later change refuses that
+    line alone);
+  - a file shortened, rotated or replaced (`FILE_SHRUNK`, `FILE_REWRITTEN`), or missing
+    (`FILE_MISSING`, alerted at once): engage the HALT and end the session, unless the file was
+    changed by MISTAKE: then put the collector's original file back instead (a restoration; never
+    against a rotation or replacement the collector made itself, which restoring would fight);
+  - a state without its prefix: start the session again with a new state directory.
+  When reading resumes after a stop (the original file put back, or a test-mode run ended), the
+  owner is told once (`DELIVERY_SOURCE_RESUMED`): the line reading resumed at, and that the posts
+  read now may be decided late (refused as stale beyond the signal-age limit, a publisher close
+  included): check the journal and the position in TWS. A "Still open: Delivery file: the runtime
+  stopped reading posts" that arrives AFTER a "reads posts again" notice is a NEW stop, not the old
+  one re-sent (the shared alerting titles a re-opened alert so): its message gives the new cause.
+  A cause that changes while the source stays stopped is told once more ("still stopped, for
+  another cause").
+- Refused exits in a delivery session (every post of the publisher arrives, most of them of
+  families the session never holds). Each one the session can place is classified once, the
+  first time it can place it, from the ledger at that moment: one of the family the ledger holds
+  keeps its alert (`EXIT_REFUSED`, re-sent on the schedule) under the title "HELD FAMILY: exit or
+  amendment of <family> (you hold <contract>) not executed", fixed from then on (the family, not
+  the idea: an exit of another idea of that family is titled the same). One judged quiet is told
+  ONCE (`EXIT_REFUSED_NOT_HELD`) and never re-sent, its exception kept in the journal and on the
+  Execution page: an exit of an asset the mapping ties to no family it carries (the session can
+  hold only those families), or of a family the mapping carries that the ledger did not hold when
+  the refusal was classified (no opening of the bot's working then); a share of that family
+  opened afterwards does not make it loud again. Where the session cannot place it so, the
+  refusal keeps the common title and is re-sent on the schedule, never told once: when its
+  action has no journal row (or one naming neither a family nor an asset): a close that names no
+  asset, none taken from an earlier clause, is one; when it was placed in a family the mapping
+  does not carry (an exit of an open idea whose family left the mapping); when it was placed in a
+  family the mapping carries while a share the ledger holds has mapping terms that are missing or
+  cannot be read, so that share's family is unknown (until they can be read: the refusal is then
+  classified from the ledger at that moment, or returns to the class it had); when it was placed
+  in a family the mapping carries while an opening or add the bot sent may still fill (written,
+  sent with its outcome unknown, or working) or has filled without its share in the ledger yet (a
+  fill not yet read by the bot, or read as its order's status before its execution is applied,
+  included: a close or amendment of that idea can be refused meanwhile, its entry's cancel
+  unconfirmed, the close held before it is bound to the idea, or the post refused as a whole),
+  until none is left so: it is then classified from the ledger at that moment, the held family's
+  title if the ledger then holds the family, told once if it does not (one classified before
+  that opening began keeps its class); and when the mapping placed it in no family while its asset
+  contains one of the names the mapping ties to a family it carries (the family's code, its other
+  roots, its aliases, those the private lexicon files under it included, its traded and reference
+  symbols: SPX and SPY for the one-share experiment; whole words, any case; if a carried family's
+  traded or reference symbol cannot be read, every asset placed in no family counts so). A name
+  read as the asset that the mapping does not carry, even a ticker glued to its name ($SPXW,
+  $SPXL), is not one of them: a close of the held share written so is told once as not held.
+  Glued to digits (SPX500) or without its dollar sign (SPXW), a name is not read as an asset at
+  all: such a close names no asset and is re-sent. A close with no asset of its own takes the
+  asset of the nearest earlier clause of the same post that names one (a position summary's own
+  lines and, in a summary post, its commentary excepted), if any, and is judged by it. While a
+  share is held, read every `EXIT_REFUSED_NOT_HELD`. Posts are handled in the delivery file's
+  order, not by their publication time: a close handled before the entry it closes is told once
+  as not held, and the entry may then open the share. When a share is opened, read also the
+  `EXIT_REFUSED_NOT_HELD` notices received just before it. A close refused after its netting (no
+  usable quote once both exits are cancelled) is not such a refusal: it arrives as
+  `UNPROTECTED_POSITION` and "Exit without quote" (both re-sent). None of these alerts can be
+  acknowledged in paper mode.
+- The alerts reach the owner only through the channels `[notify]` names in his runtime config.
+  Every kind goes to every channel named (there is no severity and no filter). The defaults are the
+  notifications log and the alerts file (the dashboard's Exceptions page), which push nothing to
+  the screen: for a pushed notification the config needs `macos = true` (or `"macos"` in
+  `channels`); the start message names the channels in effect (`NOTIFICATION CHANNELS:`) and says
+  when none shows on the screen. The macOS banner shows the title, the kind and the first 240
+  characters of the message: every delivery message opens with what to do and names the file only
+  after those 240 characters; its full text is in the log, the alerts file and the dashboard. Every delivery alert names the delivery file's full path on every
+  channel; whether pushed alerts may carry it, and whether delivery alerts may reach the owner while
+  the review is sealed, are the owner's decisions.
 
 **Liveness, for the whole session.** There is no background thread: the exits are watched (a sold
 exit's sibling secured, an entry cancelled at its deadline, the reconciliation rule, the HALT and

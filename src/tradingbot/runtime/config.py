@@ -59,6 +59,23 @@ OPERATOR_REVIEW_LOG_REFUSED_TEXT = (
 # writes, nor its halt switch, may lie in the delivery file's folder (the collector's private
 # folder, which the owner's sealed review reads). Refused with this code before anything is built.
 DELIVERY_WRITE_PATH_REFUSED = "DELIVERY_WRITE_PATH_INSIDE_COLLECTOR_FOLDER"
+# The collector's delivery file is the one-share experiment's source only (the owner's words,
+# DECIDED 100: "available only to the one-share paper-runtime-1 experiment, one input per
+# session"): a paper config whose order config names any other experiment is refused with this
+# code before anything is built or connected (``runtime.paper.delivery_problem``).
+DELIVERY_EXPERIMENT_REFUSED = "DELIVERY_FILE_ONE_SHARE_EXPERIMENT_ONLY"
+# One input per session (DECIDED 100): the collector's delivery file is never read together with
+# operator-authored lines. Refused with this code when the config is parsed, before any connection.
+DELIVERY_OPERATOR_REFUSED = "DELIVERY_FILE_NOT_WITH_OPERATOR_LINES"
+DELIVERY_OPERATOR_REFUSED_TEXT = (
+    f"{DELIVERY_OPERATOR_REFUSED}: a session reads one input: the S&P 500 collector's delivery "
+    f"file ([source] format = \"{DELIVERY_FORMAT}\") or the owner's own operator lines ([paper] "
+    "instructions = \"operator\"), never both; refusing to start")
+# THE GUARD (the delivery reviewer's reply_5, section 3: DECIDED 100 made literal): a paper
+# config whose source file's first complete line is one of the collector's delivery lines, judged
+# by the delivery source's own parser, is refused at start unless it declares the delivery format
+# (which then holds it to paper-runtime-1). Refused with this code before anything is written.
+DELIVERY_UNDECLARED_REFUSED = "DELIVERY_FILE_NOT_DECLARED"
 
 
 class ConfigError(ValueError):
@@ -132,11 +149,19 @@ class ReplaySourceConfig(StrictModel):
     # only, DECIDED 78): the S&P 500 collector's delivery file, followed live
     # (runtime.sources.DeliveryFileSource; always read as a private file; no compression).
     format: Literal["posts", "sp500_delivery"] = "posts"
+    # The delivery format only (N3, the review of d68dd24): true marks the session a REHEARSAL,
+    # which may act on the posts of a collector started in test mode (invented posts). False, the
+    # default: the delivery source stops at the first post of a test-mode run. The key is refused
+    # for every other format (whatever its value); the session inputs and the start message say
+    # whether it is set.
+    rehearsal: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def _delivery_is_live(self):
         if self.format == DELIVERY_FORMAT and self.compression is not None:
             raise ValueError("the sp500_delivery file is followed live: no compression")
+        if "rehearsal" in self.model_fields_set and self.format != DELIVERY_FORMAT:
+            raise ValueError(f"rehearsal is a key of the {DELIVERY_FORMAT} format only")
         return self
 
 
@@ -468,6 +493,16 @@ def _check_mode_tables(raw: dict) -> None:
                           f"shadow account {account!r}")
 
 
+def _one_input_problem(raw: dict) -> str | None:
+    """ONE INPUT PER SESSION (the owner's DECIDED 100; reply_9, section 2): a paper config that
+    names the collector's delivery file together with operator instructions, or None."""
+    paper, source = raw.get("paper"), raw.get("source")
+    if isinstance(paper, dict) and paper.get("instructions") == "operator" \
+            and isinstance(source, dict) and source.get("format") == DELIVERY_FORMAT:
+        return DELIVERY_OPERATOR_REFUSED_TEXT
+    return None
+
+
 def _check_paper_tables(raw: dict) -> None:
     if not isinstance(raw.get("paper"), dict) or "order_config" not in raw["paper"]:
         raise ConfigError("mode = \"paper\" needs [paper] order_config (the private order config "
@@ -479,6 +514,9 @@ def _check_paper_tables(raw: dict) -> None:
                           "default: lines written live) or \"operator\" (lines the owner writes "
                           f"through scripts/paper_operator_line.py), one kind per session; not "
                           f"{kind!r}")
+    problem = _one_input_problem(raw)  # the collector's file never with operator lines
+    if problem:
+        raise ConfigError(problem)
     interpreter = raw.get("interpreter")
     if kind == "operator" and isinstance(interpreter, dict) \
             and interpreter.get("review_log_path") is not None:

@@ -33,10 +33,23 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from tradingbot.execution.broker import BrokerEnvironment, TimeInForce, broker_environment
-from tradingbot.runtime.config import DELIVERY_WRITE_PATH_REFUSED, path_inside
+from tradingbot.runtime.config import (
+    DELIVERY_EXPERIMENT_REFUSED,
+    DELIVERY_FORMAT,
+    DELIVERY_OPERATOR_REFUSED_TEXT,
+    DELIVERY_UNDECLARED_REFUSED,
+    DELIVERY_WRITE_PATH_REFUSED,
+    path_inside,
+)
 from tradingbot.runtime.mapping import PAPER_MODE, MappingPolicy
 from tradingbot.runtime.operator_lines import OperatorLineSource
-from tradingbot.runtime.sources import PrivateFileError, ReplayFileSource, read_private_file
+from tradingbot.runtime.sources import (
+    DeliveryFileSource,
+    PrivateFileError,
+    ReplayFileSource,
+    first_line_is_delivery,
+    read_private_file,
+)
 from tradingbot.source_events import Provenance
 
 EXPERIMENT_NAME = "paper-runtime-1"
@@ -114,6 +127,97 @@ def order_capable_problem(mode: str, broker) -> str | None:
     return None
 
 
+def delivery_problem(config) -> str | None:
+    """THE COLLECTOR's FILE FOR THE ONE-SHARE EXPERIMENT ONLY (the owner's DECIDED 100): why this
+    paper config may not follow the S&P 500 collector's delivery file, or None. Every other source
+    (``format = "posts"``): None at once, nothing read. With the delivery format, the experiment
+    its private order config names (``load_order_config``: 0600, owner; read only) must be
+    ``paper-runtime-1``. The runtime config never names the experiment (only the order config's
+    path), so the first read of the order config is the earliest point at which it is known:
+    ``runtime.app.build_service`` calls this right after it has found the ``[paper]`` table,
+    before the replay file's digest, the state directory, the runtime store, the build record
+    and any session. A failure to read the order config is raised as it is (``build_broker``
+    would raise it). One input per session: with operator instructions it is refused before
+    any read (the parse refuses it; again here for a config built around the parser)."""
+    if getattr(getattr(config, "source", None), "format", None) != DELIVERY_FORMAT:
+        return None
+    if instructions(config) == INSTRUCTIONS_OPERATOR:
+        return DELIVERY_OPERATOR_REFUSED_TEXT
+    from tradingbot.ibkr_orders.config import load_order_config
+    name = load_order_config(config.paper.order_config).experiment.name
+    if name == EXPERIMENT_NAME:
+        return None
+    return (f"{DELIVERY_EXPERIMENT_REFUSED}: the S&P 500 collector's delivery file ([source] "
+            f"format = \"{DELIVERY_FORMAT}\") is the source of the one-share experiment "
+            f"{EXPERIMENT_NAME!r} only, one input per session; the order config names {name!r}. "
+            "Nothing was built or connected")
+
+
+def delivery_source_problem(broker, source) -> str | None:
+    """The service's re-check of ``delivery_problem`` (a service built in code skips the
+    assembly): the collector's delivery file (a ``DeliveryFileSource``) with any binding but
+    paper-runtime-1's is refused, or None. Every other source: None."""
+    if not isinstance(source, DeliveryFileSource):
+        return None
+    name = getattr(getattr(broker, "experiment", None), "name", None)
+    if name == EXPERIMENT_NAME:
+        return None
+    return (f"{DELIVERY_EXPERIMENT_REFUSED}: the S&P 500 collector's delivery file is the source "
+            f"of the one-share experiment {EXPERIMENT_NAME!r} only; this binding serves {name!r}")
+
+
+def _undeclared_delivery_text(path) -> str:
+    return (f"{DELIVERY_UNDECLARED_REFUSED}: name the owner's own replay file as [source] file, or, "
+            f"for a session of {EXPERIMENT_NAME!r} on the S&P 500 collector's file, declare it with "
+            f"[source] format = \"{DELIVERY_FORMAT}\". The source file {path} is the collector's "
+            "delivery file (its first complete line is one of the collector's), which no other "
+            "format reads. Nothing was built or written")
+
+
+def undeclared_delivery_problem(config) -> str | None:
+    """THE GUARD (the delivery reviewer's reply_5, section 3, and reply_6: DECIDED 100 made
+    literal): the collector's delivery file is read only as declared. A config that declares the
+    delivery format: None (``delivery_problem`` holds it to paper-runtime-1). Any other paper
+    config, live or operator, either experiment: its source file's first complete line is judged
+    by the delivery source's own parser (``sources.first_line_is_delivery``), and a delivery line
+    is refused. ``runtime.app.build_service`` calls this right after the replay file's digest,
+    which has checked that the file is the user's own (0600) and read it whole: before the state
+    directory, the runtime store, the build record and any session, so nothing is written. An
+    empty file, or one whose first line is not complete yet, passes (nothing is judged; what the
+    collector writes to it later is acted on by no other format: the replay reader stops at a
+    delivery line, the operator reader refuses it). A failure to read: ``PaperStartRefused``, as
+    the digest's."""
+    if getattr(getattr(config, "source", None), "format", None) == DELIVERY_FORMAT:
+        return None
+    path = config.source.file
+    try:
+        data = read_private_file(path)
+    except PrivateFileError as exc:
+        raise PaperStartRefused(f"the replay file {exc}") from None
+    except OSError as exc:
+        raise PaperStartRefused(f"the replay file {path} cannot be read: "
+                                f"{type(exc).__name__}") from None
+    return _undeclared_delivery_text(path) if first_line_is_delivery(data) else None
+
+
+def undeclared_delivery_source_problem(source) -> str | None:
+    """The service's re-check of ``undeclared_delivery_problem`` (a service built in code skips
+    the assembly): a replay or operator source, not the delivery source, whose file's first
+    complete line is a delivery line is refused. A source with no file (a stand-in whose type
+    alone is checked), a file it cannot read here, or one that is not the user's own: None (its
+    reader refuses it at every poll, as before)."""
+    if isinstance(source, DeliveryFileSource) or not isinstance(source, ReplayFileSource):
+        return None
+    path = getattr(source, "path", None)
+    if path is None:
+        return None
+    try:
+        data = read_private_file(path)
+    except (PrivateFileError, OSError):
+        return None
+    return _undeclared_delivery_text(path) if first_line_is_delivery(data) else None
+
+
 def service_problem(*, broker, source, allow_what_if_mapping: bool,
                     allow_candidate_lexicon: bool,
                     instructions: str = INSTRUCTIONS_LIVE) -> str | None:
@@ -131,6 +235,12 @@ def service_problem(*, broker, source, allow_what_if_mapping: bool,
     if (instructions == INSTRUCTIONS_OPERATOR) != isinstance(source, OperatorLineSource):
         return ("an operator session reads its replay file through the operator line reader, and "
                 "only an operator session does (runtime.operator_lines)")
+    problem = delivery_source_problem(broker, source)  # the collector's file: paper-runtime-1's
+    if problem:  # only (DECIDED 100), before the bindings are told apart below
+        return problem
+    problem = undeclared_delivery_source_problem(source)  # the collector's file read only as
+    if problem:  # declared (the guard)
+        return problem
     from tradingbot.ibkr_orders.caps import EXPERIMENTS
     from tradingbot.ibkr_orders.portfolio_binding import PortfolioPaperBroker
     from tradingbot.ibkr_orders.runtime_binding import IndexExitPaperBroker
@@ -318,7 +428,11 @@ def session_inputs(config, *, lexicon_sha256: str | None, replay_sha256: str,
     """What the session's approval names (the review's section 1): the SHA-256 of the runtime
     config as it was read and parsed (None: not read from a file), of the lexicon as parsed (None:
     no lexicon), of the replay file at start, and the committed mapping's. An operator session
-    also names its kind (``instructions``); a live session's inputs are exactly as before."""
+    also names its kind (``instructions``); a live session on the owner's own replay file has
+    exactly those five keys, as before.
+    With the collector's delivery file as the source, and only then, whether the session is
+    marked a rehearsal (``delivery_rehearsal``; N3, the review of d68dd24) and the notification
+    channels its alerts go to (``delivery_notify_channels``; F3, the review of 6c6dcdf)."""
     inputs = {"experiment": experiment,
               "runtime_config_sha256": getattr(config, "source_sha256", None),
               "lexicon_sha256": lexicon_sha256, "replay_file_sha256": replay_sha256,
@@ -326,6 +440,15 @@ def session_inputs(config, *, lexicon_sha256: str | None, replay_sha256: str,
     if instructions(config) == INSTRUCTIONS_OPERATOR:
         inputs["instructions"] = INSTRUCTIONS_OPERATOR
         inputs["evidence"] = OPERATOR_EVIDENCE
+    source = getattr(config, "source", None)
+    if getattr(source, "format", None) == DELIVERY_FORMAT:  # nothing added for any other source
+        inputs["delivery_rehearsal"] = source.rehearsal is True
+        # F3 (the review of 6c6dcdf, section 3): the channels the alerts go to, as the notifier
+        # is built from the config (runtime.app.build_notifier), so the approval names them
+        # from what the runtime printed
+        notify = config.notify
+        inputs["delivery_notify_channels"] = list(dict.fromkeys(
+            [*notify.channels, *(["macos"] if notify.macos else [])]))
     return inputs
 
 
@@ -595,9 +718,12 @@ def working_while_flat(coordinator, broker) -> list[tuple[str, str]]:
 def build_broker(order_config: Path, *, state_dir: Path, session_factory=None,
                  refuse_inside: Path | None = None):
     """The assembly of paper mode (``runtime.app.build_service``): the private order config
-    (``load_order_config``: 0600, owner, paper only; it must name ``paper-runtime-1``), the BUILD
-    RECORD (``build_problem``: this checkout's record in paper-runtime-1's own evidence directory;
-    refused otherwise, before any session), the order session (exactly ``PaperOrderSession``;
+    (``load_order_config``: 0600, owner, paper only; it must name ``paper-runtime-1`` or
+    ``paper-portfolio-1``, and ``paper-runtime-1`` only with the collector's delivery file as the
+    source, as ``delivery_problem`` checked before this), the BUILD
+    RECORD (``build_problem``: this checkout's record in the named experiment's own evidence
+    directory, ``build_record_path``; refused otherwise, before any session), the order session
+    (exactly ``PaperOrderSession``;
     ``session_factory`` is a test seam whose result must still be one), connected (identity gate,
     order-mode check, contract, baseline), then the binding (the index resolved once; what it
     sends recorded in ``state_dir``). Anything that fails disconnects the session.

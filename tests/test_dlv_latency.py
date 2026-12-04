@@ -82,5 +82,8 @@ def test_the_latency_chain_script_at_the_tests_timings(tmp_path):
     assert ev["polls"] >= 3 and ev["max_age_when_decided_s"] < RULE_SECONDS
     # the real loop: each cycle is followed by its cadence's wait, never more often
     assert 1 <= ev["cycles"] <= ev["loop_seconds"] / 0.5 + 2
+    # N8 (the review of d68dd24): the override took effect: every wait the loop computed between
+    # two cycles is the runtime cadence asked for (a loop still at the 5 s default would show 5)
+    assert ev["loop_delays_s"] == {"count": ev["cycles"], "min": 0.5, "max": 0.5}
     text = "\n".join(printed)
     assert ENTRY_TEXT not in text and REDUCE_TEXT not in text

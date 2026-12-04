@@ -96,6 +96,7 @@ from tradingbot.runtime import paper as P
 from tradingbot.runtime import vocab_review
 from tradingbot.runtime.alerts import Alerter
 from tradingbot.runtime.config import (
+    DELIVERY_FORMAT,
     OPERATOR_REVIEW_LOG_REFUSED_TEXT,
     ConfigError,
     RuntimeConfig,
@@ -191,6 +192,31 @@ SEPARATELY_ALERTED = frozenset(
 )
 # Held signals of these kinds for an exit or amendment are alerted as refused exits.
 REFUSED_SIGNAL_KINDS = frozenset({"SIGNAL_REFUSED", "SIGNAL_REJECTED", "SIGNAL_HOLD", "SIGNAL_BLOCK"})
+# A delivery session only (step 5): each refused exit's class and title, fixed when it is first
+# seen (exception id -> its held-family title, or the mark of a family not held, told once). A
+# refusal whose family the session cannot tell (DLV7, ``_exception_family``) is never stored: it
+# keeps the common title and is re-sent, and a stored mark is not honoured for it.
+EXIT_REFUSED_CLASSIFIED_KEY = "exit_refusals_classified"
+EXIT_REFUSED_NOT_HELD_MARK = "NOT_HELD"
+# Why a refused exit's family is UNRESOLVED (DLV7): the session cannot say no held share is at
+# stake, so the refusal is never told once as not held.
+EXIT_FAMILY_NOTHING_RECORDED = "NOTHING_RECORDED"
+EXIT_FAMILY_NOT_CARRIED = "FAMILY_NOT_CARRIED"
+EXIT_FAMILY_NAMES_A_CARRIED_FAMILY = "ASSET_NAMES_A_CARRIED_FAMILY"
+EXIT_FAMILY_NAMES_UNREADABLE = "NAMES_UNREADABLE"
+EXIT_FAMILY_HELD_TERMS_UNREADABLE = "HELD_TERMS_UNREADABLE"  # DLV8 (R1)
+EXIT_FAMILY_OPENING_WORKING = "OPENING_WORKING"  # DLV9 (the delivery reviewer's 3(a))
+EXIT_FAMILY_OPENING_FILL_UNAPPLIED = "OPENING_FILL_UNAPPLIED"  # DLV10 (the reviewer's C2)
+# DLV9 and DLV10: while one of these is the only reason, a class stored before is kept (step 5).
+_KEEPS_A_STORED_CLASS = frozenset({None, EXIT_FAMILY_OPENING_WORKING,
+                                   EXIT_FAMILY_OPENING_FILL_UNAPPLIED})
+# DLV9: the coordinator's states of an opening or add that may still fill: written ahead and not
+# yet known sent, of unknown outcome, or acknowledged and working (a fill the coordinator has not
+# yet read and applied included: it leaves WORKING only when the coordinator records the end).
+_OPENING_MAY_FILL = frozenset({IntentState.RECORDED, IntentState.UNRESOLVED, IntentState.WORKING})
+# The journal's mapping family is also recorded when nothing matched: the asset looked up, with
+# this reason (runtime.mapping, MappingPolicy._resolve). Such an action is placed in no family.
+_NOT_MAPPED_REASON = "SOURCE_ASSET_NOT_MAPPED"
 # Journal events that describe something adopted from the broker after a reconnect.
 ADOPTED_EVENTS = frozenset(
     {"FILL", "INTENT_FILLED", "INTENT_CANCELLED", "INTENT_REJECTED", "ADOPTED_FROM_BROKER",
@@ -206,9 +232,12 @@ MAX_BACKOFF_EXPONENT = 32
 # (raised by the operator's own step, ``RuntimeService._operator_notices``; never under "PAPER:",
 # which the paper step sweeps).
 OPERATOR_NEVER_READ_PREFIX = "OPERATOR_LINES_NEVER_READ:"
-# The conditions a source names itself (``alert_conditions``), alerted under this prefix. Only the
-# collector's delivery file names any (runtime.sources.DeliveryFileSource); no other source has
-# the method, so for every other source and mode nothing is raised or resolved under it.
+# The conditions a source names itself (``alert_conditions``), alerted under this prefix, and its
+# one-off events (``alert_events``), notified once under ``EVENT:`` + this prefix. Only the
+# collector's delivery file names any (runtime.sources.DeliveryFileSource); no other source class
+# has either method or ``alert_events_written`` (tests/test_dlv_shared.py, test_only_the_delivery_
+# source_has_the_services_delivery_hooks: OperatorLineSource included), so for every other source
+# and mode nothing is raised, notified or resolved.
 SOURCE_CONDITION_PREFIX = "SOURCE_CONDITION:"
 FAILURE_KIND = {
     "source": N.SOURCE_FAILURE,
@@ -647,6 +676,12 @@ class RuntimeService:
         """An OPERATOR_AUTHORED line in an operator session (the only one its lock admits): decided
         as a live line is, at the clock's now, and never before the first start."""
         return self.operator and post.provenance == Provenance.OPERATOR_AUTHORED
+
+    @property
+    def _delivery_session(self) -> bool:
+        """Paper mode on the collector's delivery file (``format = "sp500_delivery"``): every post
+        of the publisher arrives, so step 5's refused exits are classified (A9)."""
+        return self.paper and getattr(self.config.source, "format", None) == DELIVERY_FORMAT
 
     def close(self) -> None:
         """Release the execution store lock (one live coordinator per store). Shadow mode: close
@@ -2124,19 +2159,61 @@ class RuntimeService:
             )
         self.alerter.sweep("BROKER:", keep, now)
         # 5. Exits and amendments the gateway or the coordinator refused (halted ones are
-        #    notified at once as HALTED_ACTION_REFUSED).
+        #    notified at once as HALTED_ACTION_REFUSED). In a DELIVERY SESSION only (paper mode
+        #    on the collector's delivery file, where every post of the publisher arrives; A9 as
+        #    the reviews of 6c6dcdf and 2fece86 ask): each refusal is classified ONCE, the first
+        #    time the session can place it (_exception_family), from the ledger at that moment.
+        #    One of a family the ledger holds keeps today's key and schedule under its own title,
+        #    fixed then; one judged quiet (an asset the mapping ties to no family it carries, or
+        #    a carried family the ledger did not hold then, no opening of the bot's working) is
+        #    told ONCE (EXIT_REFUSED_NOT_HELD) and never re-sent (its exception stays in the
+        #    journal and on the Execution page). One the session cannot place (DLV7 to DLV10: a
+        #    family it cannot tell, a held share's terms missing or unreadable, an opening that
+        #    may still fill or whose fill is not yet applied) keeps the common title and is
+        #    re-sent: never classified while so, never stored. Every other session: as before.
         keep = set()
+        delivery = self._delivery_session
+        held = self._held_families() if delivery else {}
+        classified = dict(self.store.get(EXIT_REFUSED_CLASSIFIED_KEY, {}) or {}) if delivery \
+            else {}
+        newly = False
         for e in self.store.exceptions(open_only=True):
             action = (e["detail"] or "").split(" ", 1)[0]
             if e["kind"] in REFUSED_SIGNAL_KINDS and action in ("REDUCE", "CLOSE", "MODIFY"):
                 key = f"EXIT_REFUSED:{e['id']}"
+                message = (f"held signal {e['id']} {e['kind']} {action} source {e['source_id']} "
+                           f"r{e['revision']} {e['action_id']} ref {e['order_ref'] or '-'}: "
+                           f"{', '.join(e['reasons'])}")
+                title = "Exit or amendment not executed"
+                if delivery:
+                    family, unresolved = self._exception_family(e)
+                    # an unresolved family: the common title, re-sent; a stored mark (an old
+                    # store's NOT_HELD included) is not honoured for it, except while an opening
+                    # may still fill or its fill is not yet applied (DLV9, DLV10): a refusal
+                    # classified before that opening began keeps its class (first sight, A9: its
+                    # post came before the opening's, so it cannot concern it)
+                    fixed = classified.get(str(e["id"])) if unresolved in _KEEPS_A_STORED_CLASS \
+                        else None
+                    if fixed is None and not unresolved:  # first seen: classified, for good
+                        fixed = (f"HELD FAMILY: exit or amendment of {family} (you hold "
+                                 f"{held[family]}) not executed" if family in held
+                                 else EXIT_REFUSED_NOT_HELD_MARK)
+                        classified[str(e["id"])], newly = fixed, True
+                        if fixed == EXIT_REFUSED_NOT_HELD_MARK:
+                            self.alerter.event(
+                                f"EVENT:EXIT_NOT_HELD:{e['id']}", N.EXIT_REFUSED_NOT_HELD,
+                                "Exit or amendment not executed (a family not held; told once)",
+                                f"{message}. This session holds no share of its family: told "
+                                "once, never re-sent; its exception stays in the journal and on "
+                                "the Execution page", now)
+                    if fixed == EXIT_REFUSED_NOT_HELD_MARK:
+                        continue
+                    if fixed is not None:
+                        title = fixed
                 keep.add(key)
-                self.alerter.raise_(
-                    key, N.EXIT_REFUSED, "Exit or amendment not executed",
-                    f"held signal {e['id']} {e['kind']} {action} source {e['source_id']} "
-                    f"r{e['revision']} {e['action_id']} ref {e['order_ref'] or '-'}: "
-                    f"{', '.join(e['reasons'])}", now,
-                )
+                self.alerter.raise_(key, N.EXIT_REFUSED, title, message, now)
+        if newly:
+            self.store.put(EXIT_REFUSED_CLASSIFIED_KEY, classified, now)
         self.alerter.sweep("EXIT_REFUSED:", keep, now)
         # 6. Open positions whose family lost its approval (exits and protection only).
         keep = set()
@@ -2198,12 +2275,123 @@ class RuntimeService:
         # 9. The conditions the source itself names (only a source with ``alert_conditions``).
         self._raise_source_conditions(now)
 
+    def _held_families(self) -> dict[str, str]:
+        """A delivery session, step 5 (A9): the mapping family of each position the ledger holds
+        (quantity above zero, its recorded mapping terms, as step 6 reads them) and its contract."""
+        out = {}
+        for p in self.coordinator.ledger():
+            if p.quantity <= 0 or not p.mapping_terms:
+                continue
+            try:
+                family = FamilyMapping.model_validate_json(p.mapping_terms).family
+            except ValueError:
+                continue
+            out[family] = p.contract_key or "-"
+        return out
+
+    def _exception_family(self, e: dict) -> tuple[str | None, str | None]:
+        """A delivery session, step 5: the family of a held signal's action (family level: an
+        idea-level test would need the action's idea journaled), and why it is UNRESOLVED, or
+        None when it is resolved (DLV7: the cautious side, the runtime reviewer's finding).
+
+        Resolved, so step 5 may compare it with the ledger:
+        - the journal row's mapping family is one the mapping carries (``self.mapping.entries``),
+          every position the ledger holds (quantity above zero) has readable mapping terms, no
+          opening works and every filled opening's fills are in the ledger;
+        - the mapping placed the action in no family (no family recorded, or only the asset it
+          looked up with ``SOURCE_ASSET_NOT_MAPPED``) and its asset names no family the mapping
+          carries: no held share is possible, since the session holds only carried families.
+        Unresolved (the common title, re-sent, never told once as not held):
+        - NOTHING_RECORDED: no journal row, or one with neither a family nor an asset;
+        - HELD_TERMS_UNREADABLE (DLV8, the runtime reviewer's R1): a family the mapping carries
+          while a position the ledger holds has mapping terms missing or unreadable (the
+          positions ``_held_families`` skips: their family cannot be told). The terms are written
+          after the opening's write-ahead (``_record_idea_mappings``), so a crash or an exception
+          between the two leaves such a position until its post is handled again; the refusal is
+          classified once the terms can be read;
+        - OPENING_WORKING (DLV9, the delivery reviewer's 3(a)): a family the mapping carries while
+          an opening or add the coordinator sent may still fill (its intent RECORDED, UNRESOLVED
+          or WORKING, ``_OPENING_MAY_FILL``; a fill not yet applied leaves it WORKING): a close or
+          amendment of that idea can be refused meanwhile (its entry's cancel unconfirmed, a
+          close the gateway holds before binding it, a post-level source block), and the share
+          may then be held. Any working opening counts, whatever its family: only a SUPPORTED
+          decision reaches the coordinator, so every opening is of a carried family. The refusal
+          is classified once none works;
+        - OPENING_FILL_UNAPPLIED (DLV10, the delivery reviewer's C2): a family the mapping carries
+          while an opening or add is FILLED by its broker status but the fills the store holds
+          for it are below its quantity: the sync reads the executions before the orders, so an
+          order filled between the two reads (or reported Filled before its execution) is FILLED
+          with its share not yet in the ledger until the next sync applies it. Ends on its own;
+          one share: a CANCELLED opening is unfilled; several shares: not covered here;
+        - FAMILY_NOT_CARRIED: a family recorded for any other reason (an exit bound to an open
+          idea's recorded family) that the mapping does not carry;
+        - ASSET_NAMES_A_CARRIED_FAMILY: placed in no family while its asset is one of the names
+          the mapping ties to a family it carries (``MappingPolicy.vocabulary`` for the carried
+          families only: the family's code, its reference and traded symbols, its other roots,
+          its aliases and the private lexicon's filed under it, its key in any case and with or
+          without ".OPT"; DLV8: a lexicon alias of a family the mapping does not carry is not one
+          of them), compared case-insensitively on whole tokens;
+        - NAMES_UNREADABLE: placed in no family while a carried family's reference or traded
+          symbol cannot be read: every such asset, for the whole session."""
+        row = next((a for a in (self.store.signal_actions(e["signal_seq"])
+                                if e.get("signal_seq") else ())
+                    if a["action_id"] == e["action_id"]), None)
+        if row is None or not (row["mapping_family"] or row["asset"]):
+            return None, EXIT_FAMILY_NOTHING_RECORDED
+        carried = self.mapping.entries
+        recorded = row["mapping_family"]
+        if recorded in carried:
+            for p in self.coordinator.ledger():
+                if p.quantity <= 0:
+                    continue
+                try:  # as _held_families reads them: missing terms are unreadable too
+                    FamilyMapping.model_validate_json(p.mapping_terms or "")
+                except ValueError:
+                    return recorded, EXIT_FAMILY_HELD_TERMS_UNREADABLE
+            if any(i.action in (Action.OPEN, Action.ADD)
+                   for i in self.coordinator.store.intents(_OPENING_MAY_FILL)):
+                return recorded, EXIT_FAMILY_OPENING_WORKING
+            store = self.coordinator.store  # DLV10: FILLED by its status, its share not applied
+            if any(i.action in (Action.OPEN, Action.ADD)
+                   and store.filled_quantity(i.order_ref) < i.quantity
+                   for i in store.intents(frozenset({IntentState.FILLED}))):
+                return recorded, EXIT_FAMILY_OPENING_FILL_UNAPPLIED
+            return recorded, None
+        if recorded and row["mapping_reason"] != _NOT_MAPPED_REASON:
+            return recorded, EXIT_FAMILY_NOT_CARRIED
+        asset = row["asset"] or recorded
+        try:
+            readable = all(m.reference is not None and m.execution is not None
+                           if isinstance(m, FamilyMapping) else bool(m.broker_symbol)
+                           for m in carried.values())
+            # the carried families' names only (DLV8); a key compared in any case and with or
+            # without its ".OPT" (DLV9: the lexicon's keys are not checked against the mapping)
+            ours = {f.casefold().removesuffix(".opt") for f in carried}
+            names = [re.findall(r"[0-9a-z&]+", n.casefold())
+                     for family, (codes, aliases) in self.mapping.vocabulary().items()
+                     if family.casefold().removesuffix(".opt") in ours
+                     for n in (*codes, *aliases)] if readable else None
+        except Exception:  # noqa: BLE001 - a name that cannot be read: the cautious side
+            names = None
+        if names is None:
+            return asset, EXIT_FAMILY_NAMES_UNREADABLE
+        words = re.findall(r"[0-9a-z&]+", asset.casefold())
+        if any(n and words[i:i + len(n)] == n for n in names
+               for i in range(len(words) - len(n) + 1)):
+            return asset, EXIT_FAMILY_NAMES_A_CARRIED_FAMILY
+        return asset, None
+
     def _raise_source_conditions(self, now: datetime) -> None:
         """A source that defines ``alert_conditions()`` (key -> (kind, title, message), the
         conditions true at its last poll) has each raised under ``SOURCE_CONDITION_PREFIX`` +
-        key, on the usual schedule, and resolved once it no longer names it. Only the collector's
-        delivery file defines it (``runtime.sources.DeliveryFileSource``): for every other source
-        this returns at once and no alert is raised or resolved."""
+        key, on the usual schedule, and resolved once it no longer names it. Such a source may
+        also define ``alert_events()`` (one-off facts, each (key, kind, title, message)): each is
+        notified once (``Alerter.event``, key ``EVENT:`` + ``SOURCE_CONDITION_PREFIX`` + key;
+        retried while no channel accepts it), and only then is the source told which it may
+        forget (``alert_events_written``, when it defines it; F6, the review of 6c6dcdf), so a
+        failure in between hands them out again rather than losing them. Only the
+        collector's delivery file defines them (``runtime.sources.DeliveryFileSource``): for every
+        other source this returns at once and nothing is raised, notified or resolved."""
         conditions = getattr(self.source, "alert_conditions", None)
         if conditions is None:
             return
@@ -2212,6 +2400,13 @@ class RuntimeService:
             keep.add(SOURCE_CONDITION_PREFIX + key)
             self.alerter.raise_(SOURCE_CONDITION_PREFIX + key, kind, title, message, now)
         self.alerter.sweep(SOURCE_CONDITION_PREFIX, keep, now)
+        events = getattr(self.source, "alert_events", None)
+        taken = list(events()) if events is not None else []
+        for key, kind, title, message in taken:
+            self.alerter.event(f"EVENT:{SOURCE_CONDITION_PREFIX}{key}", kind, title, message, now)
+        written = getattr(self.source, "alert_events_written", None)
+        if taken and written is not None:  # F6: only once the alerter has written them all
+            written([key for key, *_ in taken])
 
     def _heartbeat(self, report: CycleReport) -> None:
         now = self.clock()

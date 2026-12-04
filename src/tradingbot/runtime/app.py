@@ -19,6 +19,7 @@ from tradingbot.models import AssetClass, Instrument
 from tradingbot.runtime import paper
 from tradingbot.runtime.config import (
     DELIVERY_FORMAT,
+    DELIVERY_OPERATOR_REFUSED_TEXT,
     ConfigError,
     ReplaySourceConfig,
     RuntimeConfig,
@@ -75,8 +76,11 @@ def build_source(
             problem = delivery_write_path_problem(config)  # again, for a config built around
             if problem:  # the parser (C5)
                 raise ConfigError(problem)
+            if paper.instructions(config) == paper.INSTRUCTIONS_OPERATOR:  # one input per
+                raise ConfigError(DELIVERY_OPERATOR_REFUSED_TEXT)  # session (DECIDED 100), again
             return DeliveryFileSource(src.file, store, clock=clock,
-                                      expected_author_id=src.expected_author_id)
+                                      expected_author_id=src.expected_author_id,
+                                      rehearsal=src.rehearsal)  # N3: false unless marked
         if config.mode == paper.PAPER_MODE \
                 and paper.instructions(config) == paper.INSTRUCTIONS_OPERATOR:
             # an operator session: the one writer's chain, read private (runtime.operator_lines)
@@ -187,10 +191,18 @@ def build_service(
             raise ConfigError("a candidate lexicon never runs in paper mode")
         if getattr(config, "paper", None) is None:
             raise ConfigError("paper mode needs its [paper] table")
+        problem = paper.delivery_problem(config)  # the collector's file: paper-runtime-1 only
+        if problem:  # (DECIDED 100), first: before anything is built or connected
+            raise ConfigError(f"paper mode: {problem}")
         try:  # the instruction source: the user's own file, not readable by others (0600)
             paper.replay_file_sha256(config.source.file)
+            # THE GUARD: the collector's file named without its format, refused before anything
+            # is written (the state directory and the runtime store come after it)
+            problem = paper.undeclared_delivery_problem(config)
         except paper.PaperStartRefused as exc:
             raise ConfigError(f"paper mode: {exc}") from None
+        if problem:
+            raise ConfigError(f"paper mode: {problem}")
     config.paths.state_dir.mkdir(parents=True, exist_ok=True)
     if config.interpreter.lexicon_path is not None and not config.interpreter.lexicon_path.exists():
         raise ConfigError("interpreter.lexicon_path is set but the file does not exist")

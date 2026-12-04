@@ -121,8 +121,10 @@ def run_chain(out: Path, *, collector_cadence: float, runtime_cadence: float, po
         f"sleeps), {posts} posts, one per {spacing:g} s slot at a random phase (seed {seed}), "
         f"session timings {'the product' if product_timings else 'the tests'}'s; "
         f"{evidence['uptime_before']}")
-    with PaperRun(out / "runtime", source=handoff.source_table(), pin_decisions=False,
-                  product_timings=product_timings) as run:
+    # The stand-in writes invented posts as the collector's test mode does (its START says test):
+    # the session is a rehearsal (N3; otherwise the source stops at the first of them).
+    with PaperRun(out / "runtime", source={**handoff.source_table(), "rehearsal": True},
+                  pin_decisions=False, product_timings=product_timings) as run:
         run.config.service.cadence_seconds = runtime_cadence  # the loop's own cadence
         if product_timings:  # the index prints every second, as the connection's proofs
             from _ibkr_fake_tws_spx import ticker
@@ -148,6 +150,11 @@ def run_chain(out: Path, *, collector_cadence: float, runtime_cadence: float, po
                     and all(decided.get(w["post_id"]) for w in collector.written)) \
                 or time.monotonic() > deadline or collector.error is not None
 
+        # N8 (the review of d68dd24): every delay the real loop computes between its cycles, so
+        # the evidence shows the cadence override took effect (not only an upper bound on cycles)
+        delays: list[float] = []
+        computed = run.service.next_delay
+        run.service.next_delay = lambda: delays.append(computed()) or delays[-1]
         collector.start()
         cycles, started = run.service.cycles, time.monotonic()
         try:
@@ -155,6 +162,8 @@ def run_chain(out: Path, *, collector_cadence: float, runtime_cadence: float, po
         finally:
             evidence["cycles"] = run.service.cycles - cycles
             evidence["loop_seconds"] = time.monotonic() - started
+            evidence["loop_delays_s"] = {"count": len(delays), "min": min(delays, default=None),
+                                         "max": max(delays, default=None)}
             collector.halt.set()
             collector.join(timeout=10)
             ticking = getattr(run.tws, "index_ticker", None)
