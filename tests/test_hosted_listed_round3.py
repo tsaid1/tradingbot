@@ -6,16 +6,18 @@ from __future__ import annotations
 
 import re
 
-import psycopg
 import pytest
-from hosted_pg import dsn, require_the_site  # noqa: F401 - fixtures
+from hosted_pg import require_the_site
+
+require_the_site()  # before any import of the site's packages: else the module is skipped
+
+import psycopg
+from hosted_pg import dsn  # noqa: F401 - fixtures
 from psycopg import sql
 from test_hosted_admin import cli  # noqa: F401 - fixture
 from test_hosted_listed_owed import FOLDER, cutover, hosted, op, raise_, reveal, unpaste  # noqa: F401
 
 from tradingbot.runtime import adjudication as A
-
-require_the_site()
 
 
 def _sql(op, statement: str, *values) -> None:  # noqa: F811
