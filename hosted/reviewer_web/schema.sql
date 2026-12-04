@@ -183,6 +183,14 @@ CREATE TABLE IF NOT EXISTS database_kind (
     marked_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- The sequences offered BEYOND the first scope_sequences: the reviewers file's optional
+-- additional_sequences (sequence ids, offered in review order). On a reviewer row: what that
+-- reviewer is offered; on a bundle row: what the published files carry content for. Empty, the
+-- value of every row written before this column existed: the first scope_sequences alone,
+-- exactly as before.
+ALTER TABLE reviewer ADD COLUMN IF NOT EXISTS listed_sequences TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE bundle ADD COLUMN IF NOT EXISTS listed_sequences TEXT[] NOT NULL DEFAULT '{}';
+
 -- ---------------------------------------------------------------------------------------------
 -- WEB's section (sign-in codes, sessions, rate limits, queued mail) starts below this line.
 -- ---------------------------------------------------------------------------------------------

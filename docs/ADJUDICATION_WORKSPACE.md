@@ -80,12 +80,22 @@ NOT_APPLICABLE. `contract_month`: FRONT, NEXT, NAMED, NOT_STATED, NOT_APPLICABLE
 # reviewers.toml (chmod 600)
 remote_full_context_authorized = false   # true only after the publisher's permission
 scope_sequences = 20                     # the first 20 balanced ideas; raise to cover all
+additional_sequences = ["S0123456789ab"] # optional: these sequences too, beyond the first 20
 [[reviewer]]
 login = "you@example.com"
 name = "Owner"
 role = "APPROVER"        # REVIEWER or APPROVER
 access = "FULL"          # FULL or RESTRICTED
 ```
+
+`additional_sequences` (optional, at most 100 distinct sequence ids) offers those sequences as
+well as the first `scope_sequences`, after them, in review order; nothing else beyond the prefix
+(the 40 sampled posts still come only once every sequence is offered). An id inside the prefix is
+offered once, where the prefix offers it. The line belongs ABOVE the first `[[reviewer]]`: below it
+TOML makes it a key of that entry, which is refused (`REVIEWERS_FILE_ENTRY`), never ignored. An id
+that is no sequence of the bundle refuses the session (`LISTED_SEQUENCE_UNKNOWN`). Every tool that
+reads this file must run code that knows the key before the line is added: an older one refuses
+the whole file (`REVIEWERS_FILE_UNREADABLE`).
 
 ## Who sees and does what
 

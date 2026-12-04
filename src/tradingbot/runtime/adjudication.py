@@ -109,6 +109,7 @@ LEVELS = R.LEVELS  # the price table: reading[LEVELS] = [{row, role, exactness, 
 #                                                         month_named}]
 fields_for = R.fields_for
 DEFAULT_SCOPE = 20
+MAX_ADDITIONAL_SEQUENCES = 100  # the reviewers file's ``additional_sequences``
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _CODE = re.compile(r"^[A-Z][A-Z0-9_:.]{0,63}$")
@@ -530,14 +531,53 @@ def read_media(bundle: Bundle, post_ref: str, name: str) -> bytes:
     return data
 
 
-def ordered(bundle: Bundle, scope: int | None = None) -> list[tuple[str | None, list[dict]]]:
+@dataclass(frozen=True)
+class Scope:
+    """The sequences offered: the first ``first`` in review order and, beyond them, the ``listed``
+    ones (the reviewers file's ``additional_sequences``), all in review order. A listed id inside
+    the first ``first`` is offered once, where the prefix offers it. Only ever built by
+    ``scope_of`` with at least one listed id: a scope without a list stays the plain ``int``."""
+
+    first: int
+    listed: tuple[str, ...]
+
+    def __str__(self) -> str:
+        return f"{self.first} and {len(self.listed)} listed"
+
+
+def scope_of(first: int, listed=()) -> int | Scope:
+    """The scope of a reviewers file or of a hosted reviewer row: the plain prefix count when
+    nothing is listed (every reader then sees exactly what it saw before the list existed), else
+    a ``Scope``."""
+    return Scope(first, tuple(listed)) if listed else first
+
+
+def scope_parts(scope: int | Scope | None) -> tuple[int | None, tuple[str, ...]]:
+    """(the prefix count, the listed ids) of a scope; (None, ()) for no scope (everything)."""
+    return (scope.first, scope.listed) if isinstance(scope, Scope) else (scope, ())
+
+
+def scope_text(scope: int | Scope | None) -> str:
+    """A scope in the words the operator tools print: "20", or "20 and 27 listed"."""
+    return "all" if scope is None else str(scope)
+
+
+def ordered(bundle: Bundle, scope: int | Scope | None = None
+            ) -> list[tuple[str | None, list[dict]]]:
     """Items by sequence in ``review_order`` (a balanced round-robin: any prefix is a balanced
     sample), each sequence's label-only items with it, then the items of no sequence (the
     sampled label-only posts). Within a sequence: in time order (the post's place in the
     sequence's time-ordered ``post_refs``), then slot, then order. With ``scope``: only the
-    first ``scope`` sequences, and the items of no sequence only once the scope covers all."""
+    first ``scope`` sequences (a ``Scope``: and its listed ones, in review order), and the items
+    of no sequence only once the scope covers all. A listed id that is no sequence of the bundle
+    refuses (LISTED_SEQUENCE_UNKNOWN)."""
     out = []
-    shown = bundle.sequences if scope is None else bundle.sequences[:scope]
+    first, listed = scope_parts(scope)
+    if listed and not set(listed) <= {s["sequence_id"] for s in bundle.sequences}:
+        raise AdjudicationError("LISTED_SEQUENCE_UNKNOWN")
+    wanted = set(listed)
+    shown = bundle.sequences if scope is None else [
+        s for k, s in enumerate(bundle.sequences) if k < first or s["sequence_id"] in wanted]
     for s in shown:  # already in review_order
         refs = s["post_refs"]
         mine = [i for i in bundle.items.values() if i["sequence_id"] == s["sequence_id"]]
@@ -545,7 +585,7 @@ def ordered(bundle: Bundle, scope: int | None = None) -> list[tuple[str | None, 
                                  i["slot"] or 0, i["order_in_sequence"] or 0))
         out.append((s["sequence_id"], mine))
     rest = [i for i in bundle.items.values() if i["sequence_id"] is None]
-    if scope is not None and scope < len(bundle.sequences):
+    if len(shown) < len(bundle.sequences):
         rest = []
     return out + ([(None, rest)] if rest else [])
 
@@ -888,6 +928,12 @@ class Reviewers:
     entries: dict[str, Reviewer]  # casefolded login -> entry
     remote_full_context_authorized: bool = False
     scope_sequences: int = DEFAULT_SCOPE
+    additional_sequences: tuple[str, ...] = ()  # sequences offered beyond the first N
+
+    @property
+    def scope(self) -> int | Scope:
+        """The scope a session of this file is offered (``scope_of``)."""
+        return scope_of(self.scope_sequences, self.additional_sequences)
 
 
 def load_reviewers(path: str | Path) -> Reviewers:
@@ -901,7 +947,13 @@ def load_reviewers(path: str | Path) -> Reviewers:
         access = "FULL"     # or RESTRICTED
 
     plus ``scope_sequences = 20`` (default): only the first that many sequences in review order
-    are offered (the sampled label-only posts once it covers all).
+    are offered (the sampled label-only posts once it covers all); and, optionally,
+    ``additional_sequences = ["<sequence id>", ...]``: at most 100 distinct sequence ids offered
+    as well, beyond that prefix, in review order (absent or empty: none; an id inside the prefix
+    is offered once). The line goes at the top of the file, above the first ``[[reviewer]]``:
+    below it TOML makes it a key of that entry, which is refused (REVIEWERS_FILE_ENTRY), never
+    ignored. An id that is not a sequence of the bundle refuses wherever the bundle is read with
+    this scope (LISTED_SEQUENCE_UNKNOWN).
     """
     data = _read_private(path, "reviewers file")
     if data is None:
@@ -913,18 +965,31 @@ def load_reviewers(path: str | Path) -> Reviewers:
     switch = raw.get("remote_full_context_authorized", False)
     scope = raw.get("scope_sequences", DEFAULT_SCOPE)
     if not isinstance(switch, bool) or not set(raw) <= {
-            "remote_full_context_authorized", "reviewer", "scope_sequences"} or isinstance(
+            "remote_full_context_authorized", "reviewer", "scope_sequences",
+            "additional_sequences"} or isinstance(
             scope, bool) or not isinstance(scope, int) or scope < 1:
         raise AdjudicationError("REVIEWERS_FILE_UNREADABLE")
+    listed = listed_sequences(raw.get("additional_sequences", []))
     entries = {}
     for r in raw.get("reviewer") or []:
         login, name = r.get("login"), r.get("name", "")
+        if "additional_sequences" in r:  # written below a [[reviewer]]: refused, never ignored
+            raise AdjudicationError("REVIEWERS_FILE_ENTRY")
         if not (isinstance(login, str) and login.strip() and isinstance(name, str)) \
                 or r.get("role") not in (REVIEWER, APPROVER) \
                 or r.get("access") not in (FULL, RESTRICTED) or login.casefold() in entries:
             raise AdjudicationError("REVIEWERS_FILE_ENTRY")
         entries[login.casefold()] = Reviewer(login, name, r["role"], r["access"])
-    return Reviewers(entries, switch, scope)
+    return Reviewers(entries, switch, scope, listed)
+
+
+def listed_sequences(raw) -> tuple[str, ...]:
+    """The value of ``additional_sequences`` (the reviewers file's, or a file of that one line):
+    a list of at most 100 distinct ids of the bundle's id shape; else REVIEWERS_FILE_UNREADABLE."""
+    if not isinstance(raw, list) or len(raw) > MAX_ADDITIONAL_SEQUENCES or not all(
+            isinstance(i, str) and _ID.fullmatch(i) for i in raw) or len(set(raw)) != len(raw):
+        raise AdjudicationError("REVIEWERS_FILE_UNREADABLE")
+    return tuple(raw)
 
 
 @dataclass(frozen=True)
@@ -934,7 +999,9 @@ class Session:
     role: str
     access: str  # the EFFECTIVE access of this session
     via_proxy: bool
-    scope: int | None = None  # sequences offered (reviewers file); None: all (tools, tests)
+    # Sequences offered (reviewers file): the first N, or a ``Scope`` with listed ones (``scope_of``);
+    # None: all (tools, tests).
+    scope: int | Scope | None = None
 
 
 def resolve_session(headers, env, reviewers: Reviewers, port: int) -> Session:
@@ -953,7 +1020,7 @@ def resolve_session(headers, env, reviewers: Reviewers, port: int) -> Session:
     access = entry.access if (not ident.via_proxy or reviewers.remote_full_context_authorized) \
         else RESTRICTED
     return Session(entry.login, entry.name, entry.role, access, ident.via_proxy,
-                   reviewers.scope_sequences)
+                   reviewers.scope)
 
 
 # ------------------------------------------------------------------ the annotation log

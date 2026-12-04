@@ -850,9 +850,11 @@ def _workspace(base: Path, bundle: A.Bundle, session: A.Session) -> None:
         st.success(msg)
     scoped = A.ordered(bundle, session.scope)
     order = [(sid, i) for sid, items in scoped for i in items]
-    covers_all = session.scope is None or session.scope >= len(bundle.sequences)
+    first, listed = A.scope_parts(session.scope)
+    covers_all = sum(sid is not None for sid, _ in scoped) == len(bundle.sequences)
     st.text(f"Scope: all {len(bundle.sequences)} ideas and the sampled posts" if covers_all
-            else f"Scope: first {session.scope} ideas (of {len(bundle.sequences)})")
+            else f"Scope: first {first} ideas" + (f" and {len(listed)} listed" if listed else "")
+            + f" (of {len(bundle.sequences)})")
     prog = A.progress(bundle, records, session)
     # ``names`` are the item selector's option texts and must never change while a session lasts:
     # the browser holds the chosen option by its text, and a text that changed under it (a status
@@ -963,6 +965,7 @@ def main() -> None:
         if session.access == A.FULL:
             A.check_folders(base, media=True)
         bundle = _load(base, session.access)
+        A.ordered(bundle, session.scope)  # a listed id that is not in the bundle refuses here
     except (A.AdjudicationError, OSError, A.PrivatePathError) as exc:
         _refuse(f"The adjudication bundle is refused ({_code(exc)}).")
     if synced:

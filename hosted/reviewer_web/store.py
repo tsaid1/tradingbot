@@ -22,6 +22,10 @@ connection and commits with the block (one connection per request).
 #   GENESIS, the head of an empty local log.
 # * ``bundle.scope_sequences`` (an added column): how many sequences the published files carry
 #   content for, so the operator tool can refuse a reviewer scope beyond it.
+# * ``reviewer.listed_sequences`` and ``bundle.listed_sequences`` (added columns, empty by
+#   default): the sequences offered, or carried, beyond the first ``scope_sequences`` (the
+#   reviewers file's ``additional_sequences``). A row's session scope is
+#   ``A.scope_of(scope_sequences, listed_sequences)``: the plain count while the list is empty.
 # * ``event.origin`` has a third value, RETURN: an approver's LOCAL decision to return a reading,
 #   stored by the operator tool (``push-returns``) under the reviewer whose reading it returns,
 #   so ``records_of`` serves it to that reviewer only. It is an APPROVAL record of the log's
@@ -72,6 +76,8 @@ import psycopg
 from tradingbot.runtime import adjudication as A
 from tradingbot.runtime.vocab_recommend import GENESIS, encode_line
 
+from . import cut as C
+
 SCHEMA_SQL = Path(__file__).with_name("schema.sql")
 LOCK_KEY = 7_203_001  # pg_advisory_xact_lock: one writer of ``event`` at a time
 HOSTED_BASE = 1_000_000  # a HOSTED line's seq is HOSTED_BASE + n (n = 1, 2, ...)
@@ -79,7 +85,7 @@ RETURN_BASE = 2_000_000  # a RETURN line's seq: RETURN_BASE + twice its local li
 TEST_BASE = 3_000_000  # a TEST line's seq is TEST_BASE + n: the test identities' own stream
 TEST_GENESIS = hashlib.sha256(b"tradingbot.hosted.test-stream/1").hexdigest()  # its first prev
 LEGACY, HOSTED, RETURN, TEST = "LEGACY", "HOSTED", "RETURN", "TEST"
-MAX_MEDIA_BYTES = 4 * 1024 * 1024
+MAX_MEDIA_BYTES = C.MAX_MEDIA_BYTES  # of one image (reviewer_web/cut.py)
 MAIL_KINDS = ("INVITE_CONTINUE", "INVITE_START")
 MAIL_TRIES = 3  # of one queued message
 MAIL_SENT = "SENT"
@@ -90,11 +96,9 @@ _MAIL_DUE = ("q.sent_at IS NULL AND q.attempts < 3"
 # Whom the site invites: only a row that can sign in and has something to read.
 _MAIL_FOR = ("r.revoked_at IS NULL AND NOT r.is_test AND r.role = 'REVIEWER'"
              " AND r.access = 'FULL' AND r.bundle_id IS NOT NULL")
-_IMAGE_TYPES = dict(zip(A._MAGIC, ("image/png", "image/jpeg", "image/gif", "image/gif"),
-                        strict=True))
 
 _REVIEWER = ("SELECT id, alias, login, login_shown, name, role, access, scope_sequences, is_test,"
-             " revoked_at IS NOT NULL, bundle_id, sign_in, address FROM reviewer")
+             " revoked_at IS NOT NULL, bundle_id, sign_in, address, listed_sequences FROM reviewer")
 OWNER_REVIEWER = "OWNER-REVIEWER"  # the alias of the owner's own reviewer identity
 # The phases the site writes: never an approval (approval, return and freeze stay local).
 SITE_PHASES = (A.INDEPENDENT, A.AFTER_REVEAL, A.SYSTEM_SHOWN)
@@ -127,10 +131,19 @@ class ReviewerRow:
     bundle_id: str | None = None  # the bundle this reviewer works on (None: not assigned yet)
     sign_in: str | None = None  # casefolded: the address whose codes open this identity
     address: str | None = None  # as given: where this identity's codes and invitations go
+    # The sequences offered beyond the first ``scope_sequences`` (the reviewers file's
+    # ``additional_sequences``); empty for every row written before the column existed.
+    listed_sequences: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        object.__setattr__(self, "listed_sequences", tuple(self.listed_sequences or ()))
+
+    @property
+    def scope(self) -> int | A.Scope:
+        return A.scope_of(self.scope_sequences, self.listed_sequences)
 
     def session(self) -> A.Session:
-        return A.Session(self.login_shown, self.name, self.role, self.access, True,
-                         self.scope_sequences)
+        return A.Session(self.login_shown, self.name, self.role, self.access, True, self.scope)
 
 
 @dataclass(frozen=True)
@@ -152,11 +165,7 @@ def annotator_login(line: bytes) -> str | None:
     return who.get("login") if isinstance(who, dict) else None
 
 
-def image_type(data: bytes) -> str | None:
-    """The content type of an image the workspace serves (PNG, JPEG, GIF, WEBP), else None."""
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    return next((t for magic, t in _IMAGE_TYPES.items() if data.startswith(magic)), None)
+image_type = C.image_type  # the content type of an image (PNG, JPEG, GIF, WEBP), else None
 
 
 class EventLine(NamedTuple):
@@ -490,7 +499,8 @@ class AdminStore(Store):
     def upsert_reviewer(self, alias: str, login: str, *, name: str = "",
                         role: str = A.REVIEWER, access: str = A.FULL,
                         scope_sequences: int = A.DEFAULT_SCOPE, is_test: bool = False,
-                        bundle_id: str | None = None, address: str | None = None) -> ReviewerRow:
+                        bundle_id: str | None = None, address: str | None = None,
+                        listed_sequences=()) -> ReviewerRow:
         """Insert the reviewer, or update the name, role, access, scope and bundle of the row
         that holds this alias AND this sign-in; its spelling too, but only while the row has no
         event (its records are found by that exact spelling). Anything else is refused: a row
@@ -505,8 +515,13 @@ class AdminStore(Store):
         ``address``: where this identity's codes go, when it is not the login itself (the
         owner's reviewer identity, whose login is the local identity string). An address holds
         at most one identity of each kind, a real one and a test identity
-        (ADDRESS_HELD_BY_ANOTHER_IDENTITY)."""
+        (ADDRESS_HELD_BY_ANOTHER_IDENTITY).
+
+        ``listed_sequences``: the sequences offered beyond the first ``scope_sequences`` (the
+        reviewers file's ``additional_sequences``); the scope is written whole, so () clears a
+        list."""
         key = login.casefold()
+        listed = list(A.listed_sequences(list(listed_sequences)))
         address = (address if address is not None else login).strip()
         with self.connection() as conn:
             held = conn.execute(
@@ -536,16 +551,16 @@ class AdminStore(Store):
                 conn.execute(
                     "UPDATE reviewer SET login_shown = %s, name = %s, role = %s, access = %s,"
                     " scope_sequences = %s, bundle_id = COALESCE(%s, bundle_id), sign_in = %s,"
-                    " address = %s WHERE alias = %s",
+                    " address = %s, listed_sequences = %s WHERE alias = %s",
                     (login, name, role, access, scope_sequences, bundle_id, address.casefold(),
-                     address, alias))
+                     address, listed, alias))
             else:
                 conn.execute(
                     "INSERT INTO reviewer (alias, login, login_shown, name, role, access,"
-                    " scope_sequences, is_test, bundle_id, sign_in, address)"
-                    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    " scope_sequences, is_test, bundle_id, sign_in, address, listed_sequences)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                     (alias, key, login, name, role, access, scope_sequences, is_test, bundle_id,
-                     address.casefold(), address))
+                     address.casefold(), address, listed))
             return self.reviewer_by_login(login)
 
     def sync_reviewers(self, reviewers: A.Reviewers, *,
@@ -553,7 +568,8 @@ class AdminStore(Store):
                        skip: str | None = None) -> list[ReviewerRow]:
         """The remote reviewers of the owner's reviewers file. An entry whose login contains
         ``@`` is REMOTE-<n>, n its place among those entries in file order (the alias the
-        owner's other tools print); the REVIEWER ones are stored, with the file's scope, the
+        owner's other tools print); the REVIEWER ones are stored, with the file's scope (its
+        prefix and its listed sequences), the
         access a remote session has by that file (RESTRICTED unless
         ``remote_full_context_authorized``) and ``bundle_id`` (as ``upsert_reviewer`` reads it).
         Never deletes. ``skip``: the login of the owner's own reviewer entry (its row is
@@ -567,7 +583,7 @@ class AdminStore(Store):
                         f"REMOTE-{n}", entry.login, name=entry.name, role=entry.role,
                         access=entry.access if reviewers.remote_full_context_authorized
                         else A.RESTRICTED, scope_sequences=reviewers.scope_sequences,
-                        bundle_id=bundle_id))
+                        bundle_id=bundle_id, listed_sequences=reviewers.additional_sequences))
         return out
 
     def stamp_imported(self, ids) -> None:
@@ -593,15 +609,20 @@ class AdminStore(Store):
         """Per reviewer row: alias, scope, bundle, the times the operator's ``status`` prints
         and the number of web sessions (the web app's ``web_session``)."""
         keys = ("alias", "is_test", "scope_sequences", "bundle_id", "invited_at",
-                "first_sign_in_at", "revoked_at", "first_hosted_at", "sessions")
+                "first_sign_in_at", "revoked_at", "first_hosted_at", "sessions",
+                "listed_sequences")
         with self.connection() as conn:
             rows = conn.execute(
                 "SELECT r.alias, r.is_test, r.scope_sequences, r.bundle_id, r.invited_at,"
                 " r.first_sign_in_at, r.revoked_at, (SELECT min(e.at) FROM event e"
                 " WHERE e.reviewer_id = r.id AND e.origin = 'HOSTED'), (SELECT count(*)"
-                " FROM web_session w WHERE w.reviewer_id = r.id) FROM reviewer r ORDER BY r.id"
-            ).fetchall()
-        return [dict(zip(keys, row, strict=True)) for row in rows]
+                " FROM web_session w WHERE w.reviewer_id = r.id), r.listed_sequences"
+                " FROM reviewer r ORDER BY r.id").fetchall()
+        out = [dict(zip(keys, row, strict=True)) for row in rows]
+        for r in out:
+            r["listed_sequences"] = tuple(r["listed_sequences"])
+            r["scope"] = A.scope_of(r["scope_sequences"], r["listed_sequences"])
+        return out
 
     def set_revoked(self, alias: str, revoked: bool) -> int:
         """Set or clear ``revoked_at`` and delete that reviewer's web sessions and sign-in codes
@@ -664,30 +685,22 @@ class AdminStore(Store):
 
     def publish_bundle(self, manifest: bytes, sequences: bytes, items: bytes, posts: bytes,
                        media: dict[str, bytes], *, is_demo: bool, source_sequences: int,
-                       scope_sequences: int | None = None) -> A.Bundle:
+                       scope_sequences: int | None = None, listed_sequences=()) -> A.Bundle:
         """Validate the four files as the site will load them, store them with exactly the
         images their posts list (``media``: name -> bytes) and mark the bundle active, in one
         transaction. It becomes THE active bundle of its kind (real, or invented with
         ``is_demo``); the active bundle of the other kind stays. ``source_sequences``: the
         sequences of the local bundle; ``scope_sequences``: how many of them, in review order,
-        these files carry content for (default: all). A bundle already stored under this id is
+        these files carry content for (default: all), and ``listed_sequences`` the ones beyond
+        them they carry content for too (default: none). A bundle already stored under this id is
         replaced (a larger scope of the same local bundle keeps its bundle_id), but never as a
         real bundle while a test identity works on it."""
-        bundle = A.bundle_from_bytes(manifest, sequences, items, posts, access=A.FULL)
-        listed: dict[str, str] = {}
-        for ref, post in bundle.posts.items():
-            for name in post["media"]:
-                listed.setdefault(name, ref)
-        if set(listed) != set(media):
-            raise A.AdjudicationError("MEDIA_NOT_AS_LISTED")
-        rows = []
-        for name, ref in listed.items():
-            if len(media[name]) > MAX_MEDIA_BYTES:
-                raise A.AdjudicationError("MEDIA_TOO_LARGE")
-            kind = image_type(media[name])
-            if kind is None:
-                raise A.AdjudicationError("MEDIA_NOT_AN_IMAGE")
-            rows.append((bundle.bundle_id, name, ref, kind, media[name], sha256(media[name])))
+        # The checks of a publication, before anything is stored (reviewer_web/cut.py: the same
+        # function a check-only runs without a database).
+        bundle, checked = C.validate(manifest, sequences, items, posts, media)
+        offered = list(A.listed_sequences(list(listed_sequences)))
+        rows = [(bundle.bundle_id, name, ref, kind, data, digest)
+                for name, ref, kind, data, digest in checked]
         with self.connection() as conn:
             if not is_demo and conn.execute(
                     "SELECT 1 FROM reviewer WHERE is_test AND bundle_id = %s LIMIT 1",
@@ -697,15 +710,16 @@ class AdminStore(Store):
                          " AND bundle_id <> %s", (is_demo, bundle.bundle_id))
             conn.execute(
                 "INSERT INTO bundle (bundle_id, manifest, sequences, items, posts, is_demo,"
-                " source_sequences, scope_sequences, published_at, active)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp(), TRUE)"
+                " source_sequences, scope_sequences, listed_sequences, published_at, active)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp(), TRUE)"
                 " ON CONFLICT (bundle_id) DO UPDATE SET manifest = EXCLUDED.manifest,"
                 " sequences = EXCLUDED.sequences, items = EXCLUDED.items, posts = EXCLUDED.posts,"
                 " is_demo = EXCLUDED.is_demo, source_sequences = EXCLUDED.source_sequences,"
                 " scope_sequences = EXCLUDED.scope_sequences,"
+                " listed_sequences = EXCLUDED.listed_sequences,"
                 " published_at = EXCLUDED.published_at, active = TRUE",
                 (bundle.bundle_id, manifest, sequences, items, posts, is_demo, source_sequences,
-                 source_sequences if scope_sequences is None else scope_sequences))
+                 source_sequences if scope_sequences is None else scope_sequences, offered))
             conn.execute("DELETE FROM media WHERE bundle_id = %s", (bundle.bundle_id,))
             if rows:
                 conn.cursor().executemany(
@@ -717,16 +731,21 @@ class AdminStore(Store):
         """The active real bundle's row, or with ``demo`` the active invented one's, without
         its content: id, flags, scope and sizes."""
         keys = ("bundle_id", "is_demo", "published_at", "source_sequences", "scope_sequences",
-                "bytes", "images", "image_bytes")
+                "bytes", "images", "image_bytes", "listed_sequences")
         with self.connection() as conn:
             row = conn.execute(
                 "SELECT b.bundle_id, b.is_demo, b.published_at, b.source_sequences,"
                 " b.scope_sequences, octet_length(b.manifest) + octet_length(b.sequences)"
                 " + octet_length(b.items) + octet_length(b.posts), count(m.name),"
-                " COALESCE(sum(octet_length(m.bytes)), 0)::bigint FROM bundle b"
+                " COALESCE(sum(octet_length(m.bytes)), 0)::bigint, b.listed_sequences FROM bundle b"
                 " LEFT JOIN media m ON m.bundle_id = b.bundle_id WHERE b.active"
                 " AND b.is_demo = %s GROUP BY b.bundle_id", (demo,)).fetchone()
-        return row and dict(zip(keys, row, strict=True))
+        if not row:
+            return None
+        out = dict(zip(keys, row, strict=True))
+        out["listed_sequences"] = tuple(out["listed_sequences"])
+        out["scope"] = A.scope_of(out["scope_sequences"], out["listed_sequences"])
+        return out
 
     def published_files(self, bundle_id: str) -> tuple[list[str], dict[str, str]]:
         """(the sha256 of the four stored files, {image name: sha256 of its stored bytes}) of a

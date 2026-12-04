@@ -500,6 +500,31 @@ To raise the scope: raise `scope_sequences` in `reviewers.toml`, then `publish-b
 `sync-reviewers` (in that order; the other order is refused). To lower it: `sync-reviewers`
 first.
 
+#### Listed sequences
+
+`additional_sequences` in `reviewers.toml` (docs/ADJUDICATION_WORKSPACE.md) offers chosen
+sequences beyond the first `scope_sequences`, and the publication carries exactly their material
+besides the prefix's: their forms (read keys only), their own posts whole, the earlier posts their
+forms show (time and text), the images of their own posts, and, of a form that is not offered but
+shares a listed form's post, its place among the post's forms only. A reviewer row and a
+publication keep the list in `listed_sequences` (empty: the prefix alone, as before). The order is
+the same: add the list, `publish-bundle`, `sync-reviewers`; remove it, `sync-reviewers` first.
+The rows' lines then read `scope 20 and 27 listed`; the dashboard numbers the listed sequences
+after the prefix (Sequence 21, 22, ...), and "Continue" opens the first listed form not done.
+
+`publish-bundle --check-only --listed FILE` cuts and checks "the file's prefix plus the sequences
+FILE lists" (FILE: the one line `additional_sequences = [...]`, mode 0600, as
+`eval_tools/untouched_check_ids.py` writes it) before the reviewers file holds the line; it is
+refused without `--check-only`. With a list, `publish-bundle` prints three more lines: what is
+offered (forms of the prefix and of the listed sequences, listed ids inside the prefix), how many
+listed forms lie on a post with a form of the prefix (once that form was revealed, they open at
+the step after the reveal and are stored `blind: false`), how many share a post with a form that
+is not offered, and what would leave the Mac beyond the prefix's publication: new posts whole, new
+earlier posts (time and text) and new charts, with their bytes.
+
+The schema adds `reviewer.listed_sequences` and `bundle.listed_sequences` (`init-db`, every
+statement can be run again): run it BEFORE the site's code that reads them is deployed.
+
 ### The events
 
 Every annotation line is one row of `event`. A trigger refuses every UPDATE, DELETE and TRUNCATE
@@ -583,6 +608,16 @@ python scripts/hosted_admin.py verify
 lines, exactly the three lines the folder script printed (`REMOTE-1: completed 3 of m; next
 s02a RETURNED`, ...). A preview that held an earlier rehearsal is started again from an empty
 schema: `import-log` refuses an anchor it did not write from this folder's log.
+
+The raise to listed sequences is rehearsed the same way with
+`scripts/hosted_listed_rehearsal_folder.py DIR`: a prefix of 5 finished by REMOTE-1 and
+OWNER-REVIEWER (with one differing form decided and one not), CHECK and DESIGN alternating beyond
+it, two-form posts split across sequences (one form in the prefix and one listed; both listed; one
+listed and one not), a chart on a listed post, and `DIR/listed_sequences.toml`. Take it through
+the cutover above at the prefix; then `publish-bundle --check-only --listed DIR/listed_sequences.toml`,
+add the file's line at the top of `DIR/reviewers.toml`, `publish-bundle`, `sync-reviewers`,
+`parity` (it must print the folder script's AFTER lines) and `verify`. The same sequence runs
+offline in `tests/test_hosted_listed_sequences.py`.
 
 ### Cutover
 

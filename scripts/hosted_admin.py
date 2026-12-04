@@ -6,7 +6,7 @@
     python scripts/hosted_admin.py restore-access ALIAS
     python scripts/hosted_admin.py invite ALIAS --kind continue|start
     python scripts/hosted_admin.py unlock ALIAS
-    python scripts/hosted_admin.py publish-bundle [--check-only] [--demo DIR]
+    python scripts/hosted_admin.py publish-bundle [--check-only [--listed FILE]] [--demo DIR]
     python scripts/hosted_admin.py import-log [--snapshots DIR]
     python scripts/hosted_admin.py parity
     python scripts/hosted_admin.py export --out FILE
@@ -30,13 +30,13 @@ lines before the failure (run it again: it appends the rest).
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import importlib
 import json
 import os
 import re
 import secrets
 import sys
+import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -52,6 +52,7 @@ from tradingbot.runtime.vocab_review import PrivateDir, PrivatePathError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hosted"))
 S = importlib.import_module("reviewer_web.store")  # the deployed layout: a top-level package
+C = importlib.import_module("reviewer_web.cut")  # the cut: pure (no driver, no store)
 AUTH = importlib.import_module("reviewer_web.auth")  # the sign-in counters (invite, unlock)
 HOSTED, LEGACY, RETURN, TEST, sha256 = S.HOSTED, S.LEGACY, S.RETURN, S.TEST, S.sha256
 HOSTED_BASE, RETURN_BASE, TEST_BASE = S.HOSTED_BASE, S.RETURN_BASE, S.TEST_BASE
@@ -63,29 +64,12 @@ REPO = Path(__file__).resolve().parents[1]
 SYNCED = ("dropbox", "cloudstorage", "icloud", "onedrive", "google drive", "mobile documents")
 EXPORT_SCHEMA = "tradingbot.hosted.export/1"
 SNAPSHOTS, LOG, WHAT = "hosted_snapshots", "annotations.jsonl", "annotation log"
-BUNDLE_FILES = ("manifest.json", "sequences.jsonl", "items.jsonl", "posts.jsonl")
-# What is published of a line: the keys the loader reads (``adjudication._item``, ``_ai``,
-# ``_levels``, ``_holds``, ``_mapping``, ``_post``) and a page or a check of the site uses.
-# Nothing else of a line leaves the Mac; ``parity_problems`` compares the loaded result with the
-# full bundle's, so a key that matters and is missing here fails the publication.
-ITEM_KEYS = ("item_id", "kind", "sequence_id", "post_ref", "slot", "order_in_sequence",
-             "context_refs", "ai", "holds", "mapping")  # not ``set``: no page shows it
-STUB_KEYS = ("item_id", "kind", "post_ref", "slot", "order_in_sequence")  # form numbering
-AI_KEYS = ("post_label", "action", "family", "instrument_as_read", "side", "effect", "timing",
-           "explicit", "ambiguities", "idea_ref")
-AI_PARTS = {"entry": ("price", "role", "exactness"), "stop": ("price",),
-            "amendment": ("field", "from", "to"),
-            "position_context": ("state", "side", "last_stop")}
-AI_LISTS = {"targets": ("price",),
-            "levels": ("n", "price", "role", "exactness", "contract_month")}
-HOLD_KEYS = ("status", "reasons")
-MAPPING_KEYS = ("reference_series", "proposed_execution_instrument", "basis_treatment",
-                "approved")
-POST_KEYS = ("post_ref", "published_at", "text", "media", "revision", "numbers", "reply_to",
-             "quotes")  # a form's own post
-CONTEXT_KEYS = ("post_ref", "published_at", "text")  # a post shown as context: its text only
-MANIFEST_KEYS = ("schema", "bundle_id", "families")
-STUB_TIME = "1970-01-01T00:00:00+00:00"  # of a post that is named by its id only
+# The cut and its keys live in reviewer_web/cut.py (pure: a tool with no database address in
+# reach makes the same cut); bound here under their names of before.
+BUNDLE_FILES, ITEM_KEYS, STUB_KEYS, AI_KEYS = C.BUNDLE_FILES, C.ITEM_KEYS, C.STUB_KEYS, C.AI_KEYS
+AI_PARTS, AI_LISTS, HOLD_KEYS, MAPPING_KEYS = C.AI_PARTS, C.AI_LISTS, C.HOLD_KEYS, C.MAPPING_KEYS
+POST_KEYS, CONTEXT_KEYS = C.POST_KEYS, C.CONTEXT_KEYS
+MANIFEST_KEYS, STUB_TIME = C.MANIFEST_KEYS, C.STUB_TIME
 TEST_ALIAS = re.compile(r"^TEST-[0-9]{1,3}$")
 APPROVER_SHOWN = "approver"  # all a reviewer learns of who returned a reading
 WITHDRAWN = "WITHDRAWN"  # the decision of a line that clears a pushed return (never RETURN)
@@ -136,115 +120,12 @@ def _counts(values) -> str:
 # ------------------------------------------------------------------ the part of the bundle
 
 
-def _json_lines(data: bytes) -> list[tuple[str, dict]]:
-    """(line, row) of a bundle file, split exactly as the loader splits it."""
-    return [(line, json.loads(line)) for line in data.decode("utf-8").splitlines()
-            if line.strip()]
+_json_lines, _jsonl, _dump, _keep = C._json_lines, C._jsonl, C._dump, C._keep
+_read_keys = C._read_keys
+subset = C.subset  # the cut (reviewer_web/cut.py); called by this name, so a test can replace it
 
 
-def _jsonl(lines) -> bytes:
-    return "".join(f"{line}\n" for line in lines).encode("utf-8")
-
-
-def _dump(row: dict) -> str:
-    return json.dumps(row, ensure_ascii=False, sort_keys=True)
-
-
-def _keep(raw, keys):
-    return {k: raw[k] for k in keys if k in raw} if isinstance(raw, dict) else raw
-
-
-def _read_keys(row: dict) -> dict:
-    """An item line with the keys the loader reads, at every level."""
-    out = _keep(row, ITEM_KEYS)
-    ai = out.get("ai")
-    if isinstance(ai, dict):
-        out["ai"] = {
-            **_keep(ai, AI_KEYS),
-            **{k: _keep(ai[k], keys) for k, keys in AI_PARTS.items() if k in ai},
-            **{k: [_keep(x, keys) for x in ai[k]] if isinstance(ai[k], list) else ai[k]
-               for k, keys in AI_LISTS.items() if k in ai}}
-    if isinstance(out.get("holds"), dict):
-        out["holds"] = {k: _keep(v, HOLD_KEYS) for k, v in out["holds"].items()}
-    if "mapping" in out:
-        out["mapping"] = _keep(out["mapping"], MAPPING_KEYS)
-    return out
-
-
-def subset(base: Path, scope: int) -> tuple[A.Bundle, list[bytes], dict[str, bytes]]:
-    """(the verified local bundle, the four files of its published part, that part's images).
-
-    The part holds what a page of a reviewer of the first ``scope`` sequences shows or a check
-    of the site reads, and nothing else:
-
-    * the items ``ordered(bundle, scope)`` offers (those of no sequence only when the scope
-      covers every sequence), with the keys the loader reads (``ITEM_KEYS`` and below);
-    * the OWN post of each such item whole (text, numbers, links) and its images: the only
-      images a page shows; a post shown as context with its time and text only; a post that is
-      only named (the target of an own post's reply or quote) as a stub without text;
-    * EVERY sequence id with its place in the review order (the ``idea`` choices and the scope
-      rule read them), nothing else of a sequence outside the scope;
-    * an instruction item outside the scope that shares its post with an item inside it, as a
-      stub: its place among the post's forms ("form k of m" counts it), and its market only when
-      it comes before a form in scope (``position_compared`` reads the earlier forms' markets);
-    * a system reading that refers (``ai.idea_ref``) to an item left out refers to that item's
-      sequence instead, which reads as the same idea association;
-    * of the manifest: schema, the ORIGINAL ``bundle_id`` (the records carry it), the families.
-
-    ``parity_problems`` proves that none of this changes what the reviewer sees."""
-    root = base / "bundle"
-    full = A.load_bundle(root, A.FULL)
-    raw = [A._read(root, name) for name in BUNDLE_FILES]
-    if A.bundle_from_bytes(*raw, access=A.FULL) != dataclasses.replace(full, root=None):
-        raise refused("BUNDLE_CHANGED_WHILE_READ")
-    shown = [i for _sid, items in A.ordered(full, scope) for i in items]
-    ids = {i["item_id"] for i in shown}
-    own = {i["post_ref"] for i in shown}
-    context = {r for i in shown for r in i["context_refs"]} - own
-    named = {full.posts[r][k] for r in own for k in ("reply_to", "quotes")
-             if full.posts[r][k]} - own - context
-    forms = {i["post_ref"] for i in shown if i["kind"] == "INSTRUCTION"}
-    numbered = {i for i, x in full.items.items() if i not in ids
-                and x["kind"] == "INSTRUCTION" and x["post_ref"] in forms}
-    before = set()  # stubs that come before a form in scope: their market is read
-    for item in shown:
-        for form in A.post_forms(full, item):
-            if form["item_id"] == item["item_id"]:
-                break
-            before.add(form["item_id"])
-    in_scope = {s["sequence_id"] for s in full.sequences[:scope]}
-    sequences = [_dump({"sequence_id": s["sequence_id"], "review_order": s["review_order"],
-                        "post_refs": [r for r in s["post_refs"] if r in own]
-                        if s["sequence_id"] in in_scope else []}) for s in full.sequences]
-    items = []
-    for _line, row in _json_lines(raw[2]):
-        if row["item_id"] in ids:
-            row = _read_keys(row)
-            ref = (row.get("ai") or {}).get("idea_ref")
-            gone = ref in full.items and ref not in ids | numbered
-            if gone and full.items[ref]["sequence_id"] is not None:
-                row["ai"] = {**row["ai"], "idea_ref": full.items[ref]["sequence_id"]}
-            items.append(_dump(row))
-        elif row["item_id"] in numbered:
-            market = {"ai": {"family": (row.get("ai") or {}).get("family")}} \
-                if row["item_id"] in before else {}
-            items.append(_dump({**_keep(row, STUB_KEYS), **market}))
-    posts = []
-    for _line, row in _json_lines(raw[3]):
-        ref = row.get("post_ref")
-        if ref in own:
-            posts.append(_dump(_keep(row, POST_KEYS)))
-        elif ref in context:
-            posts.append(_dump(_keep(row, CONTEXT_KEYS)))
-        elif ref in named:
-            posts.append(_dump({"post_ref": ref, "published_at": STUB_TIME, "text": ""}))
-    media = {name: A.read_media(full, ref, name)
-             for ref in sorted(own) for name in full.posts[ref]["media"]}
-    manifest = json.dumps(_keep(full.manifest, MANIFEST_KEYS), sort_keys=True).encode("utf-8")
-    return full, [manifest, _jsonl(sequences), _jsonl(items), _jsonl(posts)], media
-
-
-def _shown(bundle: A.Bundle, item: dict, scope: int, image) -> dict:
+def _shown(bundle: A.Bundle, item: dict, scope: int | A.Scope, image) -> dict:
     """What the site shows a reviewer of this scope for one item, or reads to check a save, per
     check, computed by the functions the workspace itself uses. ``image(post, name)``: the bytes
     of an image, or None."""
@@ -272,7 +153,7 @@ def _shown(bundle: A.Bundle, item: dict, scope: int, image) -> dict:
 
 
 def parity_problems(full: A.Bundle, part: A.Bundle, media: dict[str, bytes],
-                    scope: int) -> list[tuple[str, str]]:
+                    scope: int | A.Scope) -> list[tuple[str, str]]:
     """(check, item id) wherever the published part would show a reviewer of ``scope`` anything
     other than the full bundle does, an image included: every image a page shows must be in the
     publication with the sha256 of the local file. Empty: identical for every item in scope."""
@@ -292,16 +173,43 @@ def parity_problems(full: A.Bundle, part: A.Bundle, media: dict[str, bytes],
     return out
 
 
-def _scope_fits(published: dict | None, scope: int) -> bool:
-    return published is None or scope <= published["scope_sequences"] \
-        or published["scope_sequences"] >= published["source_sequences"]
+def _scope_fits(published: dict | None, scope: int | A.Scope) -> bool:
+    """Whether a reviewer of ``scope`` is offered only what the publication carries content
+    for: it covers every sequence, or the scope's prefix lies within its prefix and the scope's
+    listed sequences among its listed ones."""
+    if published is None or published["scope_sequences"] >= published["source_sequences"]:
+        return True
+    first, listed = A.scope_parts(scope)
+    return first <= published["scope_sequences"] and set(listed) <= set(
+        published.get("listed_sequences") or ())
+
+
+def read_listed(path: str) -> tuple[str, ...]:
+    """The ids of a file of the one line ``additional_sequences = [...]`` (mode 0600, as
+    ``eval_tools/untouched_check_ids.py`` writes it): refused unless it holds exactly that key
+    with a list the reviewers file would accept (LISTED_FILE_UNREADABLE)."""
+    data = V._read_private(Path(path).expanduser(), "list of sequences")
+    try:
+        raw = tomllib.loads((data or b"").decode("utf-8"))
+        if data is None or set(raw) != {"additional_sequences"}:
+            raise ValueError
+        return A.listed_sequences(raw["additional_sequences"])
+    except (ValueError, UnicodeDecodeError, A.AdjudicationError):
+        raise refused("LISTED_FILE_UNREADABLE") from None
 
 
 def cmd_publish_bundle(args) -> int:
     base = Path(args.demo).expanduser() if args.demo else _base(args)
     reviewers = A.load_reviewers(base / "reviewers.toml")
     A.check_folders(base, media=True)
-    scope = reviewers.scope_sequences
+    scope = reviewers.scope
+    if args.listed:  # the cut "the file's prefix plus this list", before the file holds it
+        if not args.check_only:
+            raise refused("LISTED_FILE_ONLY_WITH_CHECK_ONLY")
+        if reviewers.additional_sequences:
+            raise refused("REVIEWERS_FILE_ALREADY_LISTS_SEQUENCES")
+        scope = A.scope_of(reviewers.scope_sequences, read_listed(args.listed))
+    first, listed = A.scope_parts(scope)
     full, files, media = subset(base, scope)
     if bool(args.demo) != (full.manifest.get("product_commit") == "demo"):
         raise refused("NOT_A_DEMO_BUNDLE" if args.demo else "DEMO_BUNDLE_NEEDS_DEMO_FLAG")
@@ -312,7 +220,8 @@ def cmd_publish_bundle(args) -> int:
     offered = [i for _sid, items in A.ordered(part, scope) for i in items]
     shown, texts = len(offered), sum(bool(p["text"]) for p in part.posts.values())
     images = {(i["post_ref"], name) for i in offered for name in full.posts[i["post_ref"]]["media"]}
-    print(f"bundle {full.bundle_id[:12]}: scope {min(scope, len(full.sequences))} of "
+    print(f"bundle {full.bundle_id[:12]}: scope {min(first, len(full.sequences))}"
+          + (f" and {len(listed)} listed" if listed else "") + " of "
           f"{len(full.sequences)} sequence(s); items {shown} shown, {len(part.items) - shown} "
           f"kept for form numbering, {len(full.items) - len(part.items)} left out; posts "
           f"{texts} with text and {len(part.posts) - texts} named only, of {len(full.posts)}; "
@@ -325,21 +234,30 @@ def cmd_publish_bundle(args) -> int:
               "sha256 of the local file; no other image is published"
               if {name for _ref, name in images} == set(media)
               else "images: MORE than the pages show would be published")
+    if listed:  # what the list adds, read off the two cuts (reviewer_web/cut.py)
+        _full0, files0, media0 = subset(base, first)
+        for line in C.transfer_lines(full, scope, (files0, media0), (files, media)):
+            print(line)
+        if C.store_refusal(files, media):
+            return 1  # the store would refuse it (its line says why): nothing is uploaded
     for check, item_id in problems[:40]:
         print(f"  differs: {check} of {item_id}")
     if problems or {name for _ref, name in images} != set(media):
         return 1
     if args.check_only:
-        print("checked only: nothing uploaded")
+        print("checked only: nothing uploaded" + (
+            " (the list is the --listed file's, not the reviewers file's)" if args.listed else ""))
         return 0
     store = _store()
+    cut = {"scope_sequences": first, "listed_sequences": listed,
+           "source_sequences": len(full.sequences)}
     with store.exclusive():
-        if scope < len(full.sequences) and any(
-                r.bundle_id == full.bundle_id and r.scope_sequences > scope
-                for r in store.reviewers()):
+        if any(r.bundle_id == full.bundle_id and not _scope_fits(cut, r.scope)
+               for r in store.reviewers()):
             raise refused("SCOPE_BELOW_A_REVIEWER")  # sync-reviewers first
         store.publish_bundle(*files, media, is_demo=bool(args.demo),
-                             source_sequences=len(full.sequences), scope_sequences=scope)
+                             source_sequences=len(full.sequences), scope_sequences=first,
+                             listed_sequences=listed)
     print(f"published and active: bundle {full.bundle_id[:12]}, "
           + ("demonstration data (for test identities; the real bundle stays)" if args.demo
              else "the real bundle (the demonstration bundle stays)"))
@@ -427,6 +345,7 @@ def cmd_sync_reviewers(args) -> int:
                 raise refused("NO_DEMO_BUNDLE_PUBLISHED")  # publish-bundle --demo DIR first
             rows = [store.upsert_reviewer(alias, login, name=alias, is_test=True,
                                           scope_sequences=demo["scope_sequences"],
+                                          listed_sequences=demo["listed_sequences"],
                                           bundle_id=demo["bundle_id"])]
     else:
         reviewers = A.load_reviewers(_base(args) / "reviewers.toml")
@@ -438,7 +357,7 @@ def cmd_sync_reviewers(args) -> int:
             if args.demo and not args.force and store.published(demo=False) is not None:
                 # It would move the reviewers from the real forms to the invented ones.
                 raise refused("REAL_BUNDLE_IS_PUBLISHED")
-            if not _scope_fits(bundle, reviewers.scope_sequences):
+            if not _scope_fits(bundle, reviewers.scope):
                 raise refused("SCOPE_NOT_PUBLISHED")  # publish-bundle first
             # A row with lines keeps its spelling: the site finds a reviewer's history by it.
             written = {e["alias"] for e in store.events()}
@@ -469,6 +388,7 @@ def cmd_sync_reviewers(args) -> int:
                     OWNER_REVIEWER, owner.login, name=owner.name, role=A.REVIEWER,
                     access=owner.access if reviewers.remote_full_context_authorized
                     else A.RESTRICTED, scope_sequences=reviewers.scope_sequences,
+                    listed_sequences=reviewers.additional_sequences,
                     bundle_id=bundle["bundle_id"], address=address or held.address))
             elif owner is not None and not args.without_owner:
                 print(f"{OWNER_REVIEWER}: not written: no sign-in address file (--owner-address-"
@@ -482,7 +402,7 @@ def cmd_sync_reviewers(args) -> int:
     for r in store.reviewers():
         shared[r.sign_in] = shared.get(r.sign_in, 0) + 1
     for r in rows:
-        print(f"{r.alias}: id {r.id}, {r.role}, {r.access}, scope {r.scope_sequences}, bundle "
+        print(f"{r.alias}: id {r.id}, {r.role}, {r.access}, scope {A.scope_text(r.scope)}, bundle "
               f"{r.bundle_id[:12]}" + (" (demonstration data)" if args.demo or r.is_test else "")
               + (", test identity" if r.is_test else "") + (", REVOKED" if r.revoked else "")
               + (f"; its sign-in address opens {shared[r.sign_in]} identities"
@@ -876,7 +796,7 @@ def _print_bundle(published: dict | None, kind: str) -> None:
         print(f"{kind} bundle: none published")
         return
     print(f"{kind} bundle {published['bundle_id'][:12]}: published "
-          f"{_time(published['published_at'])}, scope {published['scope_sequences']} of "
+          f"{_time(published['published_at'])}, scope {A.scope_text(published['scope'])} of "
           f"{published['source_sequences']} sequence(s), {published['bytes']} bytes, "
           f"{published['images']} image(s) {published['image_bytes']} bytes")
 
@@ -899,7 +819,7 @@ def cmd_status(_args) -> int:
             continue  # see test-report
         mine = [e for e in events if e["alias"] == r["alias"]]
         print(f"{r['alias']}: bundle {(r['bundle_id'] or '-')[:12]}, scope "
-              f"{r['scope_sequences']}, invited {_time(r['invited_at'])}, first sign-in "
+              f"{A.scope_text(r['scope'])}, invited {_time(r['invited_at'])}, first sign-in "
               f"{_time(r['first_sign_in_at'])}, first hosted save {_time(r['first_hosted_at'])}, "
               f"revoked {_time(r['revoked_at'])}"
               + (f", sign-in address shared by {shared[r['alias']]} identities"
@@ -930,7 +850,7 @@ def cmd_test_report(args) -> int:
         events = [e for e in store.events() if e["alias"] == row.alias]
         bundle, records = store.bundle_for(row), store.records_of(row)
     print(f"{row.alias} (test identity): bundle {bundle.bundle_id[:12]} (demonstration data), "
-          f"scope {row.scope_sequences}, first sign-in {_time(status['first_sign_in_at'])}, web "
+          f"scope {A.scope_text(row.scope)}, first sign-in {_time(status['first_sign_in_at'])}, web "
           f"sessions {status['sessions']}, revoked {_time(status['revoked_at'])}")
     print(f"events: {len(events)}")
     for e in events:
@@ -999,7 +919,7 @@ def published_problems(store, base: Path) -> list[str]:
             return ["PUBLISHED_BUNDLE_IS_NOT_THIS_FOLDER_S"]
         print("published files: no active bundle is this folder's: not compared")
         return []
-    _full, files, media = subset(base, mine["scope_sequences"])
+    _full, files, media = subset(base, mine["scope"])
     stored_files, stored_media = store.published_files(local_id)
     files_differ = sum(a != b for a, b in zip([sha256(f) for f in files], stored_files,
                                               strict=False)) + abs(len(files) - len(stored_files))
@@ -1542,6 +1462,10 @@ def main(argv: list[str] | None = None) -> int:
     p = command("publish-bundle", cmd_publish_bundle,
                 "publish the part of the local bundle the scope needs, after a parity check")
     p.add_argument("--check-only", action="store_true", help="cut and check; upload nothing")
+    p.add_argument("--listed", metavar="FILE",
+                   help="with --check-only: cut for the reviewers file's prefix plus the "
+                        "sequences this file lists (the one line additional_sequences = [...], "
+                        "mode 0600) before the reviewers file holds them")
     p.add_argument("--demo", metavar="DIR", help="publish the invented demo folder DIR instead")
     p = command("import-log", cmd_import_log,
                 "snapshot the local log and import the remote reviewers' lines")

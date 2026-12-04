@@ -213,7 +213,8 @@ def test_reviewers_are_found_by_casefolded_login_and_a_revoked_one_says_so(store
         "login_shown": "reviewer@example.invalid", "name": "Reviewer Example",
         "role": A.REVIEWER, "access": A.FULL, "scope_sequences": 40, "is_test": False,
         "revoked": False, "bundle_id": bundle.bundle_id,
-        "sign_in": "reviewer@example.invalid", "address": "reviewer@example.invalid"}
+        "sign_in": "reviewer@example.invalid", "address": "reviewer@example.invalid",
+        "listed_sequences": ()}  # no list in the demo file: the prefix alone, as before
     assert row.session() == A.Session("reviewer@example.invalid", "Reviewer Example", A.REVIEWER,
                                       A.FULL, True, 40)
     assert store.reviewer_by_login("mallory@example.invalid") is None
