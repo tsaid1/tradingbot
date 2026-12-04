@@ -512,15 +512,43 @@ the same: add the list, `publish-bundle`, `sync-reviewers`; remove it, `sync-rev
 The rows' lines then read `scope 20 and 27 listed`; the dashboard numbers the listed sequences
 after the prefix (Sequence 21, 22, ...), and "Continue" opens the first listed form not done.
 
+Every command that takes a list (`publish-bundle`, its check-only, `sync-reviewers`) first prints
+`listed sequences by set: CHECK n | DESIGN m | no set k | inside the first N i` (from the local
+bundle's sets, never published) and the list's canonical sha256, then refuses a DESIGN id
+(`LISTED_SEQUENCE_IS_DESIGN`). `--expect-list-sha256 HEX` refuses any other list (`LIST_DIFFERS`,
+before anything is cut or written; its order included): the HEX is the sha256 of the list file as
+`eval_tools/untouched_check_ids.py` writes it (`shasum -a 256 FILE`). On the real bundle (no
+`--demo`) it is REQUIRED whenever a list is in play (`LIST_SHA256_REQUIRED`).
+
 `publish-bundle --check-only --listed FILE` cuts and checks "the file's prefix plus the sequences
 FILE lists" (FILE: the one line `additional_sequences = [...]`, mode 0600, as
 `eval_tools/untouched_check_ids.py` writes it) before the reviewers file holds the line; it is
-refused without `--check-only`. With a list, `publish-bundle` prints three more lines: what is
-offered (forms of the prefix and of the listed sequences, listed ids inside the prefix), how many
-listed forms lie on a post with a form of the prefix (once that form was revealed, they open at
-the step after the reveal and are stored `blind: false`), how many share a post with a form that
-is not offered, and what would leave the Mac beyond the prefix's publication: new posts whole, new
-earlier posts (time and text) and new charts, with their bytes.
+refused without `--check-only`. With a list, `publish-bundle` reads the bundle once, makes the
+cut of the prefix alone and the cut with the list (`hosted/reviewer_web/cut.py`, which imports
+no database code) and prints the transfer accounting in three columns: the prefix alone (what is
+published today), with the list (what a publish re-sends in all, the prefix included) and new
+(what the list adds). Its rows, every number read off the two cuts' own sets: items published
+whole (and the prefix's stubs that become whole forms, with the system's readings); posts
+published whole; earlier posts (time and text) and posts published by id only (a reply's or a
+quote's target), each by origin (the listed sequences, unlisted sequences beyond the prefix by
+CHECK and DESIGN, the prefix's sequences, sampled posts, posts of no sequence: context a listed
+form needs from an unlisted sequence is sent, and counted here); stubs, those carrying a market
+code and those whose row changes between the cuts; charts, their bytes and those over the store's
+4 MiB limit; the files' bytes. Then: what is offered, the listed forms
+on a post with a form of the prefix (once that form was revealed they open at the step after the
+reveal, stored `blind: false`), the store's pre-database checks (those of
+`AdminStore.publish_bundle` that need no database: PASS, or REFUSED and exit 1, after every other
+line), and the two cuts' digests.
+
+A cut's digest is the sha256 over `<file>\0<sha256>` of its four files in order and
+`media/<name>\0<sha256>` of every image by name. `status` and `verify` print the same digest of
+what the store HOLDS, from its stored hashes; `held-digest [--demo] [--expect HEX]` prints it
+alone and reads only the columns of the schema before the migration, so the prefix alone's digest
+is matched read-only against production (`STORED_DIGEST_DIFFERS` on a mismatch) before the
+migration and before anything is published. `publish-bundle --expect-digest HEX` refuses
+(`CUT_DIGEST_DIFFERS`, nothing uploaded) unless the cut it would upload is the one a check-only
+counted. `eval_tools/listed_transfer_counts.py` (outside this repository) prints the same lines
+with no database address in reach.
 
 The schema adds `reviewer.listed_sequences` and `bundle.listed_sequences` (`init-db`, every
 statement can be run again): run it BEFORE the site's code that reads them is deployed.
@@ -613,7 +641,10 @@ The raise to listed sequences is rehearsed the same way with
 `scripts/hosted_listed_rehearsal_folder.py DIR`: a prefix of 5 finished by REMOTE-1 and
 OWNER-REVIEWER (with one differing form decided and one not), CHECK and DESIGN alternating beyond
 it, two-form posts split across sequences (one form in the prefix and one listed; both listed; one
-listed and one not), a chart on a listed post, and `DIR/listed_sequences.toml`. Take it through
+listed before an unlisted one; one listed after an unlisted one, whose stub carries its market
+code), a listed form whose earlier
+posts include an unlisted sequence's own post and a sampled post, a quoted post, charts on a
+prefix post and a listed post, and `DIR/listed_sequences.toml`. Take it through
 the cutover above at the prefix; then `publish-bundle --check-only --listed DIR/listed_sequences.toml`,
 add the file's line at the top of `DIR/reviewers.toml`, `publish-bundle`, `sync-reviewers`,
 `parity` (it must print the folder script's AFTER lines) and `verify`. The same sequence runs

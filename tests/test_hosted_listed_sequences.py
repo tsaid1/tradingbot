@@ -147,11 +147,18 @@ def test_ordered_offers_the_prefix_then_exactly_the_listed_in_review_order(folde
                                zip(b.sequences[:5], A.ordered(b)[:5], strict=True)]
     with pytest.raises(A.AdjudicationError, match="^LISTED_SEQUENCE_UNKNOWN$"):
         A.ordered(b, A.scope_of(5, ["scs06", "no_such_sequence"]))
-    # The items of no sequence only once every sequence is offered.
+    # A DESIGN id is refused, wherever the bundle carries its sets (inside the prefix too).
+    for design in ("scs04", "scs03"):
+        with pytest.raises(A.AdjudicationError, match="^LISTED_SEQUENCE_IS_DESIGN$"):
+            A.ordered(b, A.scope_of(5, [*LISTED, design]))
+    assert A.listed_by_set(b, A.scope_of(5, [*LISTED, "scs04", "scs02", "nope"])) == (7, 1, 0, 1)
+    # The items of no sequence only once every sequence is offered (a publication carries no
+    # set: there every id may be listed).
     assert None not in [s for s, _ in got]
+    bare = dataclasses.replace(b, sequences=[{**s, "set": None} for s in b.sequences])
     every = [s["sequence_id"] for s in b.sequences[5:]]
-    assert A.ordered(b, A.scope_of(5, every)) == A.ordered(b)
-    assert A.ordered(b, A.scope_of(5, every))[-1][0] is None
+    assert A.ordered(bare, A.scope_of(5, every)) == A.ordered(bare)
+    assert A.ordered(bare, A.scope_of(5, every))[-1][0] is None
 
 
 def test_blind_first_and_the_scope_hold_across_the_list(folder):
@@ -283,20 +290,31 @@ def test_the_raise_from_a_prefix_to_the_prefix_and_the_list_end_to_end(
     own1, ctx1, img1 = _material(full, scope)
     listed_file = base / FOLDER.LIST_FILE
     out = run("publish-bundle", "--demo", base, "--check-only", "--listed", listed_file)
+    first_alone, with_list = (re.search(rf"^cut digest {what}: ([0-9a-f]{{64}})$", out,
+                                        re.MULTILINE).group(1)
+                              for what in ("of the first 5 alone", "with the list"))
+    # What the store holds today IS the first 5 alone: matched read-only, before any publish.
+    assert re.search(rf"^demonstration bundle \w+: published .*, stored digest {first_alone}$",
+                     run("status"), re.MULTILINE)
     assert re.search(r": scope 5 and 6 listed of \d+ sequence\(s\);", out)
     assert ("offered: the first 5 sequence(s), 5 form(s); listed 6 sequence(s) beyond them, 6 "
             "form(s); listed ids inside the first 5, offered once: 0") in out
     assert ("listed forms on a post with a form of the first 5 (no blind step once that form was "
             "revealed): 1") in out  # s14b
-    assert ("new stubs (an unlisted form's place on a listed form's post) 2, of them with a market "
-            "code 1") in out  # s24b after the listed s24a: none; s29a before the listed s29b: one
-    assert "store-side validation (the checks of AdminStore.publish_bundle, no database): PASS" \
+    # The three columns (the first 5 alone | with the list | new), read off the two cuts.
+    assert "  stubs (an unlisted form's place among its post's forms; no reading) | 1 | 2 | 2\n" \
+        in out  # s14b alone; s24b and s29a with the list
+    assert "    of them carrying a market code | 0 | 1 | 1\n" in out  # s29a, before s29b
+    assert "the store's pre-database checks (AdminStore.publish_bundle's, no database): PASS" \
         in out and re.search(r"^cut digest with the list: [0-9a-f]{64}$", out, re.MULTILINE)
     chart = (base / "bundle" / "media" / FOLDER.CHART).read_bytes()
-    assert (f"would leave the Mac beyond the publication of the first 5: new posts (whole) "
-            f"{len(own1 - own0)}, of them published before as an earlier post's text "
-            f"{len((own1 - own0) & ctx0)} | new context posts (time and text) "
-            f"{len(ctx1 - ctx0 - own0)} | new charts 1, {len(chart)} bytes") in out
+    assert (f"  posts published whole (text, numbers, links, charts) | {len(own0)} | {len(own1)} | "
+            f"{len(own1 - own0)}\n") in out
+    assert (f"  earlier posts (time and text), all | {len(ctx0)} | {len(ctx1)} | "
+            f"{len(ctx1 - ctx0 - own0)}\n") in out
+    assert "  charts | 1 | 2 | 1\n" in out  # the prefix's chart, and the listed post's
+    first_chart = (base / "bundle" / "media" / FOLDER.PREFIX_CHART).stat().st_size
+    assert (f"  chart bytes | {first_chart} | {first_chart + len(chart)} | {len(chart)}\n") in out
     assert img0 == {FOLDER.PREFIX_CHART} and img1 - img0 == {FOLDER.CHART}
     assert "chart-p01.png" not in img1  # an unlisted post's chart
     assert "parity with the full bundle: PASS" in out and "nothing uploaded" in out
@@ -315,7 +333,9 @@ def test_the_raise_from_a_prefix_to_the_prefix_and_the_list_end_to_end(
 
     # The owner's paste; the reviewers first is refused and changes nothing.
     paste(base, LISTED)
-    assert run("sync-reviewers", "--demo", code=2) == "refused: SCOPE_NOT_PUBLISHED\n"
+    early = run("sync-reviewers", "--demo", code=2)  # the list's lines, then the refusal
+    assert early.startswith("listed sequences by set: CHECK 6 | DESIGN 0 | no set 0 | inside the "
+                            "first 5 0\n") and early.endswith("\nrefused: SCOPE_NOT_PUBLISHED\n")
     assert {r.alias: (r.scope_sequences, r.listed_sequences) for r in store.reviewers()
             if not r.is_test} == {a: (5, ()) for a in ("REMOTE-1", "REMOTE-2", "OWNER-REVIEWER")}
     checked = run("publish-bundle", "--demo", base, "--check-only")
@@ -323,7 +343,17 @@ def test_the_raise_from_a_prefix_to_the_prefix_and_the_list_end_to_end(
         .replace(" \n", "\n") == checked  # the same cut from the file as from --listed
     assert run("publish-bundle", "--demo", base, "--check-only", "--listed", listed_file,
                code=2) == "refused: REVIEWERS_FILE_ALREADY_LISTS_SEQUENCES\n"
-    assert "published and active" in run("publish-bundle", "--demo", base)
+    refusal = run("publish-bundle", "--demo", base, "--expect-digest", "0" * 64, code=2)
+    assert refusal.endswith("NOT the expected one\nrefused: CUT_DIGEST_DIFFERS\n")
+    assert store.published(demo=True)["listed_sequences"] == ()  # nothing was uploaded
+    published_out = run("publish-bundle", "--demo", base, "--expect-digest", with_list)
+    assert f"cut digest: {with_list}: as expected" in published_out
+    assert "published and active" in published_out
+    assert re.search(rf"^demonstration bundle \w+: published .*, stored digest {with_list}$",
+                     run("status"), re.MULTILINE)  # the store holds exactly the counted cut
+    held = run("verify")
+    assert (f"published digests: of what the store holds {with_list} | of the fresh cut "
+            f"{with_list}\n") in held and "verify: PASS" in held
     published = store.published(demo=True)
     assert (published["scope_sequences"], published["listed_sequences"]) == (5, tuple(LISTED))
 
@@ -348,6 +378,9 @@ def test_the_raise_from_a_prefix_to_the_prefix_and_the_list_end_to_end(
     assert set(ahead["ai"]) == {"family"} and ahead["ai"]["family"]
     texts = {p for p, post in part.posts.items() if post["text"]}
     assert texts == own1 | ctx1
+    # Context is not selection: what a listed form shows of an unlisted DESIGN sequence (its own
+    # post s04, as an earlier post) and of a sampled post (p09) is sent; the quoted s07 by id.
+    assert {"s04", "p09"} <= texts and "s07" in part.posts and "s07" not in texts
     outside = {i["post_ref"] for i in full.items.values()} - own1 - ctx1
     assert not outside & texts  # no other post's text
     assert b"CHECK" not in b"".join(files) and b"DESIGN" not in b"".join(files)
@@ -467,3 +500,151 @@ def test_an_old_database_takes_the_migration_and_its_rows_mean_what_they_did(dsn
         20, (), 20)
     [status] = store.status()
     assert status["scope"] == 20
+
+
+def test_the_stored_digest_is_read_on_the_schema_of_before_the_migration(
+        cli, dsn, folder, tmp_path, monkeypatch, capsys):  # noqa: F811
+    """``held-digest`` reads what the store holds with the columns production has today: the
+    first N alone's digest is matched read-only BEFORE the migration (``status`` cannot be)."""
+    import psycopg
+
+    base, _info = folder
+    monkeypatch.setenv(cli.URL_ENV, dsn)
+    monkeypatch.delenv(cli.UNPOOLED_ENV, raising=False)
+    monkeypatch.setenv(A.DIR_ENV, str(base))
+
+    def run(*argv, code=0) -> str:
+        capsys.readouterr()
+        got = cli.main([str(a) for a in argv])
+        printed = "".join(capsys.readouterr())
+        assert got == code, printed
+        return printed
+
+    run("init-db", "--preview")
+    run("publish-bundle", "--demo", base)
+    _full, files, media = cli.subset(base, 5)
+    first_alone = cli.C.digest(files, media)
+    listed = base / FOLDER.LIST_FILE
+    checked = run("publish-bundle", "--demo", base, "--check-only", "--listed", listed)
+    assert f"cut digest of the first 5 alone: {first_alone}\n" in checked
+    with psycopg.connect(dsn, autocommit=True) as conn:  # production's shape: no list columns
+        conn.execute("ALTER TABLE bundle DROP COLUMN listed_sequences")
+        conn.execute("ALTER TABLE reviewer DROP COLUMN listed_sequences")
+    assert run("status", code=2) == "refused: DATABASE_UndefinedColumn\n"
+    out = run("held-digest", "--demo", "--expect", first_alone)
+    assert re.fullmatch(rf"demonstration bundle \w{{12}}: stored digest {first_alone}\n"
+                        r"stored digest: as expected\n", out)
+    assert run("held-digest", "--demo", "--expect", "0" * 64, code=2).endswith(
+        "NOT the expected one\nrefused: STORED_DIGEST_DIFFERS\n")
+    assert run("held-digest", code=1) == "real bundle: none published\n"
+
+
+def test_the_list_rule_a_design_id_refused_and_the_exact_frozen_list(
+        cli, dsn, folder, tmp_path, monkeypatch, capsys):  # noqa: F811
+    """The owner's rule (4 December 2026): a DESIGN id in the list is refused by every command
+    that takes a list, after the counts by set are printed; ``--expect-list-sha256`` holds the
+    exact frozen list (its canonical form: the list file's own bytes), and on the real data it is
+    required whenever a list is in play."""
+    import hashlib
+
+    base, info = folder
+    monkeypatch.setenv(cli.URL_ENV, dsn)
+    monkeypatch.delenv(cli.UNPOOLED_ENV, raising=False)
+    monkeypatch.setenv(A.DIR_ENV, str(base))
+    from reviewer_web.store import AdminStore
+
+    store = AdminStore(dsn)
+
+    def run(*argv, code=0) -> str:
+        capsys.readouterr()
+        got = cli.main([str(a) for a in argv])
+        printed = "".join(capsys.readouterr())
+        assert got == code, printed
+        return printed
+
+    def lists() -> tuple:
+        return (store.published(demo=True)["listed_sequences"],
+                {r.alias: r.listed_sequences for r in store.reviewers() if not r.is_test})
+
+    run("init-db", "--preview")
+    run("publish-bundle", "--demo", base)
+    run("sync-reviewers", "--demo", "--without-owner")
+    listed_file = base / FOLDER.LIST_FILE
+    good = hashlib.sha256(listed_file.read_bytes()).hexdigest()
+    assert A.list_sha256(info["listed"]) == A.list_sha256(LISTED) == good
+    assert A.list_sha256(LISTED[::-1]) != good  # the order is part of the frozen list
+    by_set = "listed sequences by set: CHECK 6 | DESIGN 0 | no set 0 | inside the first 5 0\n"
+
+    # The check-only from the list file.
+    out = run("publish-bundle", "--demo", base, "--check-only", "--listed", listed_file,
+              "--expect-list-sha256", good)
+    assert out.startswith(by_set) and f"list sha256: {good}: as expected\n" in out
+    out = run("publish-bundle", "--demo", base, "--check-only", "--listed", listed_file,
+              "--expect-list-sha256", "0" * 64, code=2)
+    assert out.endswith("NOT the expected one\nrefused: LIST_DIFFERS\n")
+    assert "transfer accounting" not in out  # refused before anything is cut
+
+    # A DESIGN id: its counts, then the refusal, from every command that takes a list.
+    design = tmp_path / "design.toml"
+    design.write_bytes(A.list_text([*LISTED, "scs04"]))
+    os.chmod(design, 0o600)
+    out = run("publish-bundle", "--demo", base, "--check-only", "--listed", design, code=2)
+    assert out.startswith(by_set.replace("DESIGN 0", "DESIGN 1"))
+    assert out.endswith("refused: LISTED_SEQUENCE_IS_DESIGN\n")
+    paste(base, [*LISTED, "scs04"])
+    for argv in (("publish-bundle", "--demo", base), ("sync-reviewers", "--demo")):
+        out = run(*argv, code=2)
+        assert out.startswith(by_set.replace("DESIGN 0", "DESIGN 1")), out
+        assert out.endswith("refused: LISTED_SEQUENCE_IS_DESIGN\n"), out
+    assert lists() == ((), {"REMOTE-1": (), "REMOTE-2": ()})  # nothing written
+
+    # The exact frozen list, pasted: a wrong hash refuses before anything is written.
+    path = base / "reviewers.toml"
+    path.write_text(path.read_text().split("\n", 1)[1])
+    paste(base, LISTED)
+    for argv in (("publish-bundle", "--demo", base), ("sync-reviewers", "--demo")):
+        out = run(*argv, "--expect-list-sha256", A.list_sha256(LISTED[::-1]), code=2)
+        assert out.startswith(by_set) and out.endswith("refused: LIST_DIFFERS\n"), out
+    assert lists() == ((), {"REMOTE-1": (), "REMOTE-2": ()})
+    assert f"list sha256: {good}: as expected\n" in run("publish-bundle", "--demo", base,
+                                                         "--expect-list-sha256", good)
+    assert f"list sha256: {good}: as expected\n" in run(
+        "sync-reviewers", "--demo", "--without-owner", "--expect-list-sha256", good)
+    assert lists() == (tuple(LISTED), {"REMOTE-1": tuple(LISTED), "REMOTE-2": tuple(LISTED)})
+
+    # On the real data the hash is required whenever a list is in play.
+    out = run("publish-bundle", code=2)
+    assert out.startswith(by_set) and out.endswith("refused: LIST_SHA256_REQUIRED\n")
+    assert run("publish-bundle", "--expect-list-sha256", good, code=2).endswith(
+        "refused: DEMO_BUNDLE_NEEDS_DEMO_FLAG\n")  # past the list's rule: the folder is invented
+    assert run("sync-reviewers", code=2).endswith("refused: LIST_SHA256_REQUIRED\n")
+    out = run("publish-bundle", "--check-only", "--listed", listed_file, code=2)
+    assert out.endswith("refused: REVIEWERS_FILE_ALREADY_LISTS_SEQUENCES\n")
+    # A hash given where there is no list is refused too.
+    path.write_text(path.read_text().split("\n", 1)[1])
+    assert run("publish-bundle", "--demo", base, "--check-only", "--expect-list-sha256", good,
+               code=2).endswith("refused: LIST_DIFFERS\n")
+
+
+def test_the_cut_digest_covers_every_file_and_image_in_a_fixed_order():
+    """The digest's formula, computed here independently, and every change it must see: a byte
+    of a file, the files' order, an image's bytes, an image's name, an image fewer."""
+    import hashlib
+
+    from reviewer_web import cut as C
+
+    def h(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    files, media = [b"manifest", b"sequences", b"items", b"posts"], {"b.png": b"2", "a.png": b"1"}
+    text = "".join(f"{n}\0{h(f)}\n" for n, f in zip(
+        ("manifest.json", "sequences.jsonl", "items.jsonl", "posts.jsonl"), files, strict=True))
+    text += "".join(f"media/{n}\0{h(media[n])}\n" for n in ("a.png", "b.png"))
+    held = C.digest(files, media)
+    assert held == h(text.encode("utf-8"))
+    assert C.digest_from_hashes([h(f) for f in files], {n: h(d) for n, d in media.items()}) == held
+    others = {C.digest([b"Manifest", *files[1:]], media), C.digest(files[::-1], media),
+              C.digest(files, {**media, "a.png": b"one"}), C.digest(files, {"c.png": b"1",
+                                                                             "b.png": b"2"}),
+              C.digest(files, {"a.png": b"1"})}
+    assert len(others) == 5 and held not in others

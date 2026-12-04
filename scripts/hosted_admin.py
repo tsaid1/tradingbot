@@ -2,11 +2,13 @@
 
     python scripts/hosted_admin.py init-db
     python scripts/hosted_admin.py sync-reviewers [--demo [--force] | --test-identity ALIAS LOGIN]
+        [--expect-list-sha256 HEX]
     python scripts/hosted_admin.py revoke ALIAS
     python scripts/hosted_admin.py restore-access ALIAS
     python scripts/hosted_admin.py invite ALIAS --kind continue|start
     python scripts/hosted_admin.py unlock ALIAS
     python scripts/hosted_admin.py publish-bundle [--check-only [--listed FILE]] [--demo DIR]
+        [--expect-list-sha256 HEX] [--expect-digest HEX]
     python scripts/hosted_admin.py import-log [--snapshots DIR]
     python scripts/hosted_admin.py parity
     python scripts/hosted_admin.py export --out FILE
@@ -14,6 +16,7 @@
     python scripts/hosted_admin.py pull-to-local
     python scripts/hosted_admin.py push-returns
     python scripts/hosted_admin.py status
+    python scripts/hosted_admin.py held-digest [--demo] [--expect HEX]
     python scripts/hosted_admin.py test-report ALIAS
     python scripts/hosted_admin.py verify [--snapshots DIR]
     python scripts/hosted_admin.py make-site-role --out FILE [--role NAME]
@@ -198,6 +201,22 @@ def read_listed(path: str) -> tuple[str, ...]:
         raise refused("LISTED_FILE_UNREADABLE") from None
 
 
+def expect_list(args, listed, *, real: bool) -> None:
+    """``--expect-list-sha256 HEX``: the exact frozen list (``A.list_sha256``: its canonical form,
+    the order included), refused when it differs (LIST_DIFFERS); REQUIRED on the real data
+    whenever a list is in play (LIST_SHA256_REQUIRED). Before anything is cut or written."""
+    expected = args.expect_list_sha256
+    if expected is None:
+        if listed and real:
+            raise refused("LIST_SHA256_REQUIRED")
+        return
+    found = A.list_sha256(listed)
+    print(f"list sha256: {found}: " + ("as expected" if found == expected
+                                       else "NOT the expected one"))
+    if found != expected:
+        raise refused("LIST_DIFFERS")
+
+
 def cmd_publish_bundle(args) -> int:
     base = Path(args.demo).expanduser() if args.demo else _base(args)
     reviewers = A.load_reviewers(base / "reviewers.toml")
@@ -210,7 +229,11 @@ def cmd_publish_bundle(args) -> int:
             raise refused("REVIEWERS_FILE_ALREADY_LISTS_SEQUENCES")
         scope = A.scope_of(reviewers.scope_sequences, read_listed(args.listed))
     first, listed = A.scope_parts(scope)
-    full, files, media = subset(base, scope)
+    if listed:  # the list's rule first: a refusal below still reports the counts
+        for line in C.list_lines(A.load_bundle(base / "bundle", A.RESTRICTED), scope):
+            print(line)
+    expect_list(args, listed, real=not args.demo)
+    full, files, media = subset(base, scope)  # an unknown or a DESIGN id refuses here
     if bool(args.demo) != (full.manifest.get("product_commit") == "demo"):
         raise refused("NOT_A_DEMO_BUNDLE" if args.demo else "DEMO_BUNDLE_NEEDS_DEMO_FLAG")
     if not args.demo and not reviewers.remote_full_context_authorized:
@@ -234,16 +257,24 @@ def cmd_publish_bundle(args) -> int:
               "sha256 of the local file; no other image is published"
               if {name for _ref, name in images} == set(media)
               else "images: MORE than the pages show would be published")
-    if listed:  # what the list adds, read off the two cuts (reviewer_web/cut.py)
-        _full0, files0, media0 = subset(base, first)
-        for line in C.transfer_lines(full, scope, (files0, media0), (files, media)):
+    refusal = None
+    if listed:  # the transfer accounting: the two cuts of one read of the bundle (cut.py)
+        once, before, after = C.cuts(base, first, scope)
+        if (once, list(after.files), after.media) != (full, files, media):
+            raise refused("BUNDLE_CHANGED_WHILE_READ")  # the uploaded cut is the counted one
+        for line in C.transfer_lines(full, scope, before, after):
             print(line)
-        if C.store_refusal(files, media):
-            return 1  # the store would refuse it (its line says why): nothing is uploaded
+        refusal = C.store_refusal(files, media)  # said in its line; nothing is uploaded
     for check, item_id in problems[:40]:
         print(f"  differs: {check} of {item_id}")
-    if problems or {name for _ref, name in images} != set(media):
+    if problems or {name for _ref, name in images} != set(media) or refusal:
         return 1
+    if args.expect_digest is not None:
+        found = C.digest(files, media)
+        print(f"cut digest: {found}: " + ("as expected" if found == args.expect_digest
+                                          else "NOT the expected one"))
+        if found != args.expect_digest:
+            raise refused("CUT_DIGEST_DIFFERS")  # nothing is uploaded
     if args.check_only:
         print("checked only: nothing uploaded" + (
             " (the list is the --listed file's, not the reviewers file's)" if args.listed else ""))
@@ -348,7 +379,16 @@ def cmd_sync_reviewers(args) -> int:
                                           listed_sequences=demo["listed_sequences"],
                                           bundle_id=demo["bundle_id"])]
     else:
-        reviewers = A.load_reviewers(_base(args) / "reviewers.toml")
+        base = _base(args)
+        reviewers = A.load_reviewers(base / "reviewers.toml")
+        if reviewers.additional_sequences:  # the list's rule, on the local bundle's sets
+            local = A.load_bundle(base / "bundle", A.RESTRICTED)
+            for line in C.list_lines(local, reviewers.scope):
+                print(line)
+            expect_list(args, reviewers.additional_sequences, real=not args.demo)
+            A.ordered(local, reviewers.scope)  # an unknown or a DESIGN id refuses here
+        else:
+            expect_list(args, (), real=not args.demo)
         with store.exclusive():
             bundle = store.published(demo=args.demo)
             if bundle is None:  # publish-bundle first
@@ -791,27 +831,48 @@ def cmd_parity(args) -> int:
     return int(failed)
 
 
-def _print_bundle(published: dict | None, kind: str) -> None:
+def _print_bundle(published: dict | None, kind: str, held: dict | None = None) -> None:
     if published is None:
         print(f"{kind} bundle: none published")
         return
     print(f"{kind} bundle {published['bundle_id'][:12]}: published "
           f"{_time(published['published_at'])}, scope {A.scope_text(published['scope'])} of "
           f"{published['source_sequences']} sequence(s), {published['bytes']} bytes, "
-          f"{published['images']} image(s) {published['image_bytes']} bytes")
+          f"{published['images']} image(s) {published['image_bytes']} bytes, stored digest "
+          f"{(held or {}).get(published['bundle_id']) or '-'}")
+
+
+def cmd_held_digest(args) -> int:
+    """The digest of what the store HOLDS for the active publication, from its stored hashes
+    (``cut.digest_from_hashes``): read only, and on the schema of before the migration too. With
+    ``--expect HEX`` (a check-only's "cut digest of the first N alone") it refuses on a mismatch."""
+    kind = "demonstration" if args.demo else "real"
+    found = _store().active_held_digest(demo=args.demo)
+    if found is None:
+        print(f"{kind} bundle: none published")
+        return 1
+    bundle_id, held = found
+    print(f"{kind} bundle {bundle_id[:12]}: stored digest {held or '-'}")
+    if args.expect is not None:
+        print("stored digest: " + ("as expected" if held == args.expect else
+                                   "NOT the expected one"))
+        if held != args.expect:
+            raise refused("STORED_DIGEST_DIFFERS")
+    return 0
 
 
 def cmd_status(_args) -> int:
     store = _store()
     with store.connection():
         real, demo = store.published(demo=False), store.published(demo=True)
+        held = {p["bundle_id"]: store.held_digest(p["bundle_id"]) for p in (real, demo) if p}
         anchor, events, rows = store.anchor(), store.events(), store.status()
         mail = store.queued_mail()
         locks = {r.alias: AUTH.locked_until(store, AUTH.key_of(store, r), datetime.now(UTC))
                  for r in store.reviewers()}
         shared = {r.alias: len(store.identities_at(r.sign_in)) for r in store.reviewers()}
-    _print_bundle(real, "real")
-    _print_bundle(demo, "demonstration")
+    _print_bundle(real, "real", held)
+    _print_bundle(demo, "demonstration", held)
     print(f"anchor: {anchor['count']} line(s), head {anchor['head'][:12]}, imported "
           f"{_time(anchor['imported_at'])}" if anchor else "anchor: none (no log imported)")
     for r in rows:
@@ -930,6 +991,9 @@ def published_problems(store, base: Path) -> list[str]:
           f"files {len(files) - files_differ} of {len(files)} equal, images "
           f"{len(names) - images_differ} of {len(names)} equal: "
           f"{'PASS' if not files_differ and not images_differ else 'FAIL'}")
+    held = C.digest_from_hashes(stored_files, stored_media) if len(stored_files) == 4 else "-"
+    print(f"published digests: of what the store holds {held} | of the fresh cut "
+          f"{C.digest(files, media)}")
     return ["PUBLISHED_FILE_DIFFERS"] * bool(files_differ) + \
         ["PUBLISHED_IMAGE_DIFFERS"] * bool(images_differ)
 
@@ -1444,6 +1508,9 @@ def main(argv: list[str] | None = None) -> int:
                         f"{OWNER_ADDRESS_ENV})")
     p.add_argument("--address-changed", action="store_true",
                    help="the owner's address file names another address on purpose")
+    p.add_argument("--expect-list-sha256", metavar="HEX",
+                   help="refuse unless the reviewers file's list is exactly this one (its "
+                        "canonical sha256; required on the real bundle whenever it lists)")
     p.add_argument("--without-owner", action="store_true",
                    help="leave the owner's reviewer identity out on purpose (no address file)")
     p.add_argument("--owner-entry", type=int, metavar="N",
@@ -1467,6 +1534,11 @@ def main(argv: list[str] | None = None) -> int:
                         "sequences this file lists (the one line additional_sequences = [...], "
                         "mode 0600) before the reviewers file holds them")
     p.add_argument("--demo", metavar="DIR", help="publish the invented demo folder DIR instead")
+    p.add_argument("--expect-digest", metavar="HEX",
+                   help="refuse unless the cut's digest is this one (as a check-only printed it)")
+    p.add_argument("--expect-list-sha256", metavar="HEX",
+                   help="refuse unless the list is exactly this one (its canonical sha256, as "
+                        "the list file's; required on the real data whenever a list is in play)")
     p = command("import-log", cmd_import_log,
                 "snapshot the local log and import the remote reviewers' lines")
     p.add_argument("--snapshots", metavar="DIR", help=f"snapshot root (default: <dir>/{SNAPSHOTS})")
@@ -1487,6 +1559,12 @@ def main(argv: list[str] | None = None) -> int:
     command("push-returns", cmd_push_returns,
             "store the approver's standing local returns for the reviewers they concern")
     command("status", cmd_status, "the bundles, and per reviewer: times, counts by phase")
+    p = command("held-digest", cmd_held_digest,
+                "the digest of what the store holds for the active publication (read only; "
+                "runs on the schema of before the migration)")
+    p.add_argument("--demo", action="store_true", help="the demonstration bundle's instead")
+    p.add_argument("--expect", metavar="HEX",
+                   help="refuse unless it is this digest (a check-only's of the first N alone)")
     command("test-report", cmd_test_report,
             "a test identity's sign-in, events and form states").add_argument("alias")
     command("verify", cmd_verify,

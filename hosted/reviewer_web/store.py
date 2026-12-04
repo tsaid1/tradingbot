@@ -747,6 +747,23 @@ class AdminStore(Store):
         out["scope"] = A.scope_of(out["scope_sequences"], out["listed_sequences"])
         return out
 
+    def held_digest(self, bundle_id: str) -> str | None:
+        """The digest of the publication the store holds under this id, from its stored hashes
+        by the formula of a cut's digest (``cut.digest_from_hashes``); None when it holds none.
+        Read only: matched against a check-only's digest before anything is published."""
+        files, images = self.published_files(bundle_id)
+        return C.digest_from_hashes(files, images) if len(files) == 4 else None
+
+    def active_held_digest(self, *, demo: bool) -> tuple[str, str | None] | None:
+        """(bundle id, ``held_digest``) of the active real bundle, or with ``demo`` the active
+        invented one; None when none is active. It reads only columns the schema had before
+        ``listed_sequences`` was added (``bundle_id``, ``is_demo``, ``active``, the four files,
+        ``media``), so it runs on production BEFORE the migration (``status`` does not)."""
+        with self.connection() as conn:
+            row = conn.execute("SELECT bundle_id FROM bundle WHERE active AND is_demo = %s",
+                               (demo,)).fetchone()
+        return None if row is None else (row[0], self.held_digest(row[0]))
+
     def published_files(self, bundle_id: str) -> tuple[list[str], dict[str, str]]:
         """(the sha256 of the four stored files, {image name: sha256 of its stored bytes}) of a
         stored bundle: what ``verify`` compares with a fresh cut of the local bundle."""

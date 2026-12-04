@@ -93,9 +93,17 @@ well as the first `scope_sequences`, after them, in review order; nothing else b
 (the 40 sampled posts still come only once every sequence is offered). An id inside the prefix is
 offered once, where the prefix offers it. The line belongs ABOVE the first `[[reviewer]]`: below it
 TOML makes it a key of that entry, which is refused (`REVIEWERS_FILE_ENTRY`), never ignored. An id
-that is no sequence of the bundle refuses the session (`LISTED_SEQUENCE_UNKNOWN`). Every tool that
-reads this file must run code that knows the key before the line is added: an older one refuses
-the whole file (`REVIEWERS_FILE_UNREADABLE`).
+that is no sequence of the bundle refuses the session (`LISTED_SEQUENCE_UNKNOWN`); so does an id of a
+DESIGN sequence, inside the prefix or beyond it (`LISTED_SEQUENCE_IS_DESIGN`: the owner's rule of
+4 December 2026), in the workspace and in every tool that reads the local bundle with this scope;
+the operator tool prints the list's counts by set first (`CHECK n | DESIGN m | no set k | inside the
+first N i`). Context is not selection: an earlier post, a reply's or quote's target or a stub that a
+listed form needs from an unlisted sequence (DESIGN included) is still published, and counted by
+origin (docs/HOSTED_REVIEWER.md). The list's canonical form is this key with one id per line, in
+the list's order (`A.list_text`): the bytes `eval_tools/untouched_check_ids.py` writes, so the
+sha256 of that file is the list's `--expect-list-sha256`. Every tool that reads this file must run
+code that knows the key before the line is added: an older one refuses the whole file
+(`REVIEWERS_FILE_UNREADABLE`).
 
 ## Who sees and does what
 
@@ -139,7 +147,10 @@ the whole file (`REVIEWERS_FILE_UNREADABLE`).
   automatic, where the field does not apply to the reviewer's reading), saved as AFTER_REVEAL
   (`blind: true`, referring to the independent record). With the switch off, the form starts
   **unanswered** with the system's values beside it (nothing of the system's reading fills an
-  answer, in any mode) and only AFTER_REVEAL is written (`blind: false`).
+  answer, in any mode) and only AFTER_REVEAL is written (`blind: false`). The label must agree
+  with the log: `blind: true` names the login's own independent reading of the form
+  (`AFTER_REVEAL_REFERS_TO_OWN_INDEPENDENT`), and `blind: false` is refused once that reading
+  exists (`NOT_BLIND_BUT_AN_INDEPENDENT_READING_EXISTS`).
 * **The form** (rubric 2.3): "Form k of m for this post" (m = the post's instruction items), a
   "How to review" expander, then field groups A to I, each field labelled with a plain-English
   question and its name in brackets, with a tooltip. A select control (a list or a multiple
@@ -189,6 +200,19 @@ the whole file (`REVIEWERS_FILE_UNREADABLE`).
   on the merged reading, its warnings acknowledged in the approval) or RETURN. A
   rubric-1 record cannot be approved (`RUBRIC_1_RECORD_NOT_APPROVABLE`). Refused when the approver's login wrote any
   reading of that item, and a REVIEWER cannot write APPROVAL.
+* **The APPROVER's page and a listed sequence** (the owner's decision of 4 December 2026): for each
+  form of a sequence the list offers beyond the first `scope_sequences`, the approver's page hides
+  the system's reading, every reviewer's record, the decision and every status, count or queue
+  place built on them, and shows the status `hidden`, until the owner's OWN reading of THAT form
+  after the reveal (rubric 2) is in the log. Per form: a reveal of another form of the same post
+  leaves it hidden; his independent reading is not enough. His identity is the reviewers file's
+  one REVIEWER entry without `@` (the entry `hosted_admin.py sync-reviewers` takes by default); with
+  none or more than one the page cannot tell, and hides every listed form. The guard is on the data:
+  the session holds the bundle without those forms' system readings (loaded again when one is
+  read), and their records are left out of everything the page computes. The first
+  `scope_sequences` sequences are as before, and so are the reviewer's page and the hosted site.
+  The page offers no export and computes no freeze; `adjudication_freeze.py freeze` (the owner's)
+  writes every item with a reading, listed forms included.
 * Navigation: sequences in `review_order` (each with its label-only items). Only the first
   `scope_sequences` (default 20) are offered, shown as "Scope: first 20 ideas"; the 40 sampled
   label-only posts come once the scope covers all sequences. Progress ("sequences completed",

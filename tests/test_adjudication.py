@@ -464,6 +464,11 @@ def test_the_scope_with_listed_sequences_is_offered_and_an_unknown_id_refused(mo
     path = base / "reviewers.toml"
     text = path.read_text().replace("scope_sequences = 40", "scope_sequences = 1")
     path.write_text('additional_sequences = ["scs02"]\n' + text)
+    at = app(monkeypatch, base, "reviewer@example.invalid")  # the demo's scs02 is DESIGN
+    assert [e.value for e in at.error] == [
+        "The adjudication bundle is refused (LISTED_SEQUENCE_IS_DESIGN)."]
+    rewrite(base / "bundle" / "sequences.jsonl",
+            lambda rs: [{**r, "set": "CHECK"} if r["sequence_id"] == "scs02" else r for r in rs])
     at = app(monkeypatch, base, "reviewer@example.invalid")
     assert [o.split(":")[0] for o in at.selectbox(key="aw_pick").options] == [
         "seqB 1", "seqB 2", "scs02 1"]

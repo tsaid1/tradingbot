@@ -846,7 +846,8 @@ def test_status_gives_times_and_counts_by_phase_per_alias(run, store, base):
     bundle = store.active_bundle().bundle_id[:12]
     assert out[0] == "real bundle: none published"
     assert re.match(rf"demonstration bundle {bundle}: published \d{{4}}-\d\d-\d\dT\S+, scope 40 "
-                    r"of 33 sequence\(s\), \d+ bytes, 1 image\(s\) \d+ bytes$", out[1])
+                    r"of 33 sequence\(s\), \d+ bytes, 1 image\(s\) \d+ bytes, stored digest "
+                    r"[0-9a-f]{64}$", out[1])  # the digest of what the store holds
     assert out[2].startswith("anchor: 8 line(s), head ")
     first = json.loads(store.events()[7]["line"])["at"][:19]
     assert out[3] == (f"REMOTE-2: bundle {bundle}, scope 40, invited 2026-03-08T09:00:00+00:00, "

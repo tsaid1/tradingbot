@@ -22,7 +22,7 @@ import os
 import re
 import stat
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -570,12 +570,16 @@ def ordered(bundle: Bundle, scope: int | Scope | None = None
     sequence's time-ordered ``post_refs``), then slot, then order. With ``scope``: only the
     first ``scope`` sequences (a ``Scope``: and its listed ones, in review order), and the items
     of no sequence only once the scope covers all. A listed id that is no sequence of the bundle
-    refuses (LISTED_SEQUENCE_UNKNOWN)."""
+    refuses (LISTED_SEQUENCE_UNKNOWN); so does a listed DESIGN sequence (LISTED_SEQUENCE_IS_DESIGN:
+    the owner's rule, 4 December 2026), wherever the bundle carries its sets (the local bundle;
+    a publication carries none, and the operator tool refuses before it publishes)."""
     out = []
     first, listed = scope_parts(scope)
     if listed and not set(listed) <= {s["sequence_id"] for s in bundle.sequences}:
         raise AdjudicationError("LISTED_SEQUENCE_UNKNOWN")
     wanted = set(listed)
+    if any(s.get("set") == "DESIGN" for s in bundle.sequences if s["sequence_id"] in wanted):
+        raise AdjudicationError("LISTED_SEQUENCE_IS_DESIGN")
     shown = bundle.sequences if scope is None else [
         s for k, s in enumerate(bundle.sequences) if k < first or s["sequence_id"] in wanted]
     for s in shown:  # already in review_order
@@ -983,6 +987,35 @@ def load_reviewers(path: str | Path) -> Reviewers:
     return Reviewers(entries, switch, scope, listed)
 
 
+LIST_KEY = "additional_sequences"
+
+
+def list_text(ids) -> bytes:
+    """A list's CANONICAL form: the reviewers file's key, one id per line, in the list's order;
+    the bytes ``eval_tools/untouched_check_ids.py`` writes as ``untouched_check_sequences.toml``,
+    so ``list_sha256`` of its ids is that file's sha256."""
+    return (f"{LIST_KEY} = [\n" + "".join(f'    "{s}",\n' for s in ids) + "]\n").encode("ascii")
+
+
+def list_sha256(ids) -> str:
+    """The sha256 of ``list_text``: what ``--expect-list-sha256`` compares (the exact frozen list,
+    its order included)."""
+    return hashlib.sha256(list_text(ids)).hexdigest()
+
+
+def listed_by_set(bundle: Bundle, scope: int | Scope | None) -> tuple[int, int, int, int]:
+    """(CHECK, DESIGN, of no set: the listed ids by the bundle's ``set``; the listed ids inside the
+    first N) of a scope. An id that is no sequence of the bundle is not counted (``ordered``
+    refuses it). Reads the sequences only and never refuses: it is printed before a refusal."""
+    first, listed = scope_parts(scope)
+    place = {s["sequence_id"]: (n, s.get("set")) for n, s in enumerate(bundle.sequences, 1)}
+    known = [place[s] for s in listed if s in place]
+    sets = [st for _n, st in known]
+    return (sets.count("CHECK"), sets.count("DESIGN"),
+            len(sets) - sets.count("CHECK") - sets.count("DESIGN"),
+            sum(first is not None and n <= first for n, _st in known))
+
+
 def listed_sequences(raw) -> tuple[str, ...]:
     """The value of ``additional_sequences`` (the reviewers file's, or a file of that one line):
     a list of at most 100 distinct ids of the bundle's id shape; else REVIEWERS_FILE_UNREADABLE."""
@@ -1142,6 +1175,8 @@ def _annotation(bundle: Bundle, session: Session, item_id: str, phase: str, blin
             mine = {r["seq"] for r in _of(new, item_id, bundle.bundle_id, INDEPENDENT, me)}
             if (refers_to in mine) != bool(blind) or (not blind and refers_to is not None):
                 raise AdjudicationError("AFTER_REVEAL_REFERS_TO_OWN_INDEPENDENT")
+            if not blind and mine:  # this form has its independent reading: it was blind
+                raise AdjudicationError("NOT_BLIND_BUT_AN_INDEPENDENT_READING_EXISTS")
             if blind and not all(_of(new, s, bundle.bundle_id, INDEPENDENT, me) or _of(
                     recs, s, bundle.bundle_id, SYSTEM_SHOWN, me) for s in siblings):
                 raise AdjudicationError("BLIND_FIRST_PER_POST")  # every form saved first
@@ -1523,6 +1558,56 @@ def verify_versions(base: str | Path) -> list[tuple[str, bool]]:
     return out
 
 
+HIDDEN = "HIDDEN"  # an approver's status of a listed form not yet read by the owner (below)
+
+
+def owner_reviewer(reviewers: Reviewers) -> str | None:
+    """The owner's own REVIEWER identity: the login of the reviewers file's ONE REVIEWER entry
+    without ``@`` (a local identity; ``hosted_admin.py sync-reviewers`` takes the same entry by
+    default). None when the file has none or more than one: the approver page then cannot tell
+    which readings are the owner's, and hides every listed form (``hidden_from_the_approver``)."""
+    local = [e.login for e in reviewers.entries.values()
+             if e.role == REVIEWER and "@" not in e.login]
+    return local[0] if len(local) == 1 else None
+
+
+def listed_forms(bundle: Bundle, scope: int | Scope | None) -> list[str]:
+    """The forms a scope offers beyond its first N: its listed sequences' forms, in review order
+    (a listed id inside the first N is the prefix's, offered as before). None for a plain count."""
+    first, listed = scope_parts(scope)
+    if not listed:
+        return []
+    prefix = {i["item_id"] for _, items in ordered(bundle, first) for i in items}
+    return [i["item_id"] for _, items in ordered(bundle, scope) for i in items
+            if i["item_id"] not in prefix]
+
+
+def hidden_from_the_approver(bundle: Bundle, records: list[dict], scope: int | Scope | None,
+                             owner: str | None) -> frozenset[str]:
+    """The listed forms (``listed_forms``) the approver page hides: the system's reading, every
+    other reading and every status, count or queue place built on them. Each one PER FORM until
+    the owner's OWN rubric-2 AFTER_REVEAL of THAT form is in ``records`` (his INDEPENDENT is
+    not enough; a reveal of another form of the post leaves this one hidden). ``owner``: his
+    login (``owner_reviewer``); None hides every listed form. The prefix is never hidden."""
+    forms = listed_forms(bundle, scope)
+    if owner is None:
+        return frozenset(forms)
+    read = {r.get("item_id") for r in rubric2(records)
+            if r.get("phase") == AFTER_REVEAL and r.get("bundle_id") == bundle.bundle_id
+            and (r.get("annotator") or {}).get("login") == owner}
+    return frozenset(f for f in forms if f not in read)
+
+
+def without_system_readings(bundle: Bundle, hidden: frozenset[str]) -> Bundle:
+    """The bundle with the system's reading of the ``hidden`` items removed (``ai`` None, no
+    levels, holds or mapping): what a page that hides them holds. The same object when none is."""
+    if not hidden:
+        return bundle
+    return replace(bundle, items={
+        k: ({**i, "ai": None, "levels": [], "holds": {}, "mapping": {}} if k in hidden else i)
+        for k, i in bundle.items.items()})
+
+
 @dataclass
 class Progress:
     done: int = 0
@@ -1532,14 +1617,19 @@ class Progress:
     status: dict[str, str] = field(default_factory=dict)  # item_id -> status
 
 
-def progress(bundle: Bundle, records: list[dict], session: Session) -> Progress:
+def progress(bundle: Bundle, records: list[dict], session: Session,
+             hidden: frozenset[str] = frozenset()) -> Progress:
     """Per item for this session, under rubric 2 (rubric-1 records do not count): a reviewer's
-    OPEN / INDEPENDENT_SAVED / DONE; an approver's NOT_REVIEWED / AWAITING / RETURNED / DECIDED."""
+    OPEN / INDEPENDENT_SAVED / DONE; an approver's NOT_REVIEWED / AWAITING / RETURNED / DECIDED.
+    ``hidden`` (``hidden_from_the_approver``): those items are HIDDEN, never done, whatever
+    their records hold (none of which is read)."""
     records = rubric2(records)
     in_scope = [i["item_id"] for _, items in ordered(bundle, session.scope) for i in items]
     p = Progress(total=len(in_scope))
     for item_id in in_scope:
-        if session.role == REVIEWER:
+        if item_id in hidden:
+            s = HIDDEN
+        elif session.role == REVIEWER:
             phases = {r["phase"] for r in _of(records, item_id, bundle.bundle_id,
                                               login=session.login)}
             s = "DONE" if AFTER_REVEAL in phases else "INDEPENDENT_SAVED" if (
