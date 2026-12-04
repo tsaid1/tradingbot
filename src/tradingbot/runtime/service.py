@@ -202,6 +202,10 @@ SHADOW_CANDIDATE_REFUSED = ("a candidate lexicon may not run in shadow mode: an 
                             "directory, and a shadow run reads a real broker session")
 # Bounds the arithmetic only; max_backoff_seconds still bounds the wait itself.
 MAX_BACKOFF_EXPONENT = 32
+# An operator file's lines never read, unacknowledged: one raised alert per file under this prefix
+# (raised by the operator's own step, ``RuntimeService._operator_notices``; never under "PAPER:",
+# which the paper step sweeps).
+OPERATOR_NEVER_READ_PREFIX = "OPERATOR_LINES_NEVER_READ:"
 # The conditions a source names itself (``alert_conditions``), alerted under this prefix. Only the
 # collector's delivery file names any (runtime.sources.DeliveryFileSource); no other source has
 # the method, so for every other source and mode nothing is raised or resolved under it.
@@ -357,6 +361,43 @@ def _safe_error(exc: BaseException) -> str:
     if isinstance(exc, (SourceError, BrokerError)):
         return f"{type(exc).__name__}: {exc}"[:300]
     return type(exc).__name__
+
+
+def _line_numbers(numbers: list[int]) -> str:
+    return ", ".join(str(n) for n in numbers)
+
+
+def _old_file_unread(detail: dict) -> str:
+    """The new-file alert's word on the old file's unread lines, from the new file's first record
+    (nothing for a file without one: as before). Line numbers only, never their text."""
+    unread = detail.get("old_unread")
+    if unread == OL.UNKNOWN:
+        return (f"; whether its {detail.get('old_last_line')} line(s) were read is NOT KNOWN (no "
+                "runtime store when the new file was started)")
+    if unread:
+        return (f"; {len(unread)} of its {detail.get('old_last_line')} line(s) were NEVER READ "
+                f"(line(s) {_line_numbers(unread)})")
+    return ""
+
+
+def _never_read_message(detail: dict) -> str:
+    """The alert of an operator file started over lines the service never read: their numbers,
+    never their text, and what the owner does."""
+    unread, old = detail["unread"], detail.get("old_file")
+    if unread == OL.UNKNOWN:
+        what = (f"whether the {detail['old_last_line']} line(s) of the old operator file {old} "
+                "were read is not known: no runtime store said what was read when the new file "
+                f"{detail['file']} was started ({detail['started_at']})")
+    else:
+        what = (f"{len(unread)} line(s) of the old operator file {old} were never read by the "
+                f"service and never will be: line(s) {_line_numbers(unread)} of its "
+                f"{detail['old_last_line']}; the new file {detail['file']} was started over them "
+                f"({detail['started_at']}, --new-file --force)")
+    return (f"{what}. Nothing of them was acted on. If an instruction among them still stands, "
+            "write it again with scripts/paper_operator_line.py; then acknowledge: "
+            "scripts/paper_operator_line.py --config <config> --acknowledge-unread. Until then "
+            "this alert stays open and repeats on the session's schedule (docs/RUNTIME.md, paper "
+            "mode)")
 
 
 
@@ -1396,8 +1437,12 @@ class RuntimeService:
     def _operator_notices(self) -> None:
         """What the operator reader found that is not one line's refusal: a broken chain (that
         line and every later line of the file are refused until a new file) and a new file. Each
-        journaled and alerted once, by identifiers only."""
+        journaled and alerted once, by identifiers only. And a file's lines never read: journaled
+        at every opening of the file; while unacknowledged, ONE raised alert keyed by the file,
+        notified at each opening (a start, the switch to it), re-sent on the session's re-alert
+        schedule, resolved once the reader no longer names them (the acknowledgment)."""
         now = self.clock()
+        opened = set()
         for event, detail in self.source.take_notices():
             self.store.event(now, event, **detail)
             if event == OL.CHAIN_BROKEN:
@@ -1417,7 +1462,20 @@ class RuntimeService:
                     "Operator file: a new file is read",
                     f"the operator file is now {detail['file']} (read from its first line); the "
                     f"old file {detail.get('old_file')} was read through line "
-                    f"{detail.get('old_lines_read')}", now)
+                    f"{detail.get('old_lines_read')}" + _old_file_unread(detail), now)
+            elif event == OL.LINES_NEVER_READ:
+                opened.add(OPERATOR_NEVER_READ_PREFIX + detail["file"])
+        keep = set()
+        never_read = self.source.lines_never_read
+        if never_read is not None:
+            key = OPERATOR_NEVER_READ_PREFIX + never_read["file"]
+            if key in opened:  # an opening: a new occurrence, notified at once
+                self.alerter.sweep(key, set(), now)
+            keep.add(key)
+            self.alerter.raise_(key, N.PAPER_OPERATOR_LINES_NEVER_READ,
+                                "Operator lines never read", _never_read_message(never_read), now)
+        if keep or self.store.open_alerts_under(OPERATOR_NEVER_READ_PREFIX):
+            self.alerter.sweep(OPERATOR_NEVER_READ_PREFIX, keep, now)
 
     def _journal_shadow_fills(self) -> None:
         """Records buffered before a journal was attached, and the stream-cap alert."""

@@ -96,6 +96,11 @@ PAPER_REPLAY_LINE_NOT_LIVE = "PAPER_REPLAY_LINE_NOT_LIVE"
 PAPER_OPERATOR_LINE_REFUSED = "PAPER_OPERATOR_LINE_REFUSED"
 PAPER_OPERATOR_CHAIN_BROKEN = "PAPER_OPERATOR_CHAIN_BROKEN"
 PAPER_OPERATOR_NEW_FILE = "PAPER_OPERATOR_NEW_FILE"
+# ... and an operator file started over lines of the file it replaced that the service never read
+# (their numbers; or their reading unknown): one raised alert per file, notified at every opening
+# of the file (each start of the service, the switch to it), re-sent on the session's re-alert
+# schedule, resolved when the owner acknowledges it with the writer.
+PAPER_OPERATOR_LINES_NEVER_READ = "PAPER_OPERATOR_LINES_NEVER_READ"
 
 
 @runtime_checkable
