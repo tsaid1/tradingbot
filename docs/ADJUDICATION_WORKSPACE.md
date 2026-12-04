@@ -219,7 +219,11 @@ code that knows the key before the line is added: an older one refuses the whole
   `scope_sequences` sequences are as before, and so are the reviewer's page and the hosted site.
   The page offers no export and computes no freeze. `adjudication_freeze.py freeze` (the owner's)
   refuses while a listed form hidden from him carries another login's record
-  (`FREEZE_WOULD_REVEAL_LISTED`, nothing written or counted); `--reveal-listed` is his override.
+  (`FREEZE_WOULD_REVEAL_LISTED`, nothing written or counted), and without a reviewers file while
+  the log holds records (`FREEZE_WITHOUT_A_REVIEWERS_FILE`: it cannot tell what is hidden);
+  `--reveal-listed` is his override, and the version's manifest records it: `reveal_listed` and
+  `listed_forms_revealed`, the NUMBER of such forms (never which; null when it cannot be told).
+  The workspace's scorer refuses a version so frozen unless that number is 0.
   Other readers of the log are not guarded: the raw log, `hosted_admin.py export` and the
   workspace's log and scoring tools (the pull request's description names them).
 * Navigation: sequences in `review_order` (each with its label-only items). Only the first

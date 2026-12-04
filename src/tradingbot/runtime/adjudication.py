@@ -142,6 +142,10 @@ class Bundle:
     items: dict[str, dict]  # item_id -> item, in file order
     families: list[str]
     posts: dict[str, dict] | None = None  # FULL only
+    # The sequences file names the sets (a ``set`` key on any row): the local bundle, from its
+    # folder or from its bytes. A publication's file names none. ``ordered`` applies the CHECK
+    # allow-list to a bundle that carries sets, whatever built it.
+    carries_sets: bool = False
 
 
 def _lines(data: bytes, what: str) -> list[dict]:
@@ -439,7 +443,9 @@ def bundle_from_bytes(manifest: bytes, sequences: bytes, items: bytes, posts: by
         raise AdjudicationError("UNKNOWN_VALUE:families")
     families = [f for f in dict.fromkeys(families) if f not in FAMILY_EXTRA]
     by_id = {}
+    carries_sets = False
     for raw in _lines(sequences, "sequences"):
+        carries_sets = carries_sets or "set" in raw
         sid = _id(raw.get("sequence_id"), "sequence_id")
         refs, order = raw.get("post_refs"), raw.get("review_order")
         if sid in by_id or not isinstance(refs, list) or isinstance(order, bool) \
@@ -458,7 +464,7 @@ def bundle_from_bytes(manifest: bytes, sequences: bytes, items: bytes, posts: by
         found[item["item_id"]] = item
     bundle = Bundle(None, access, manifest["bundle_id"], manifest,
                     sorted(by_id.values(), key=lambda s: s["review_order"]), found,
-                    families + list(FAMILY_EXTRA))
+                    families + list(FAMILY_EXTRA), carries_sets=carries_sets)
     if access == FULL:
         if posts is None:
             raise AdjudicationError("MISSING:posts.jsonl")
@@ -572,8 +578,8 @@ def ordered(bundle: Bundle, scope: int | Scope | None = None
     of no sequence only once the scope covers all. A listed id that is no sequence of the bundle
     refuses (LISTED_SEQUENCE_UNKNOWN). The owner's rule (4 December 2026): only CHECK sequences
     may be listed. A listed DESIGN sequence refuses wherever a bundle carries it
-    (LISTED_SEQUENCE_IS_DESIGN); a local bundle (one loaded from its folder: ``root``), which
-    carries every sequence's set, refuses any other listed set too, "no set" included
+    (LISTED_SEQUENCE_IS_DESIGN); a bundle that carries sets (``carries_sets``: the local one,
+    from its folder or its bytes) refuses any other listed set too, "no set" included
     (LISTED_SEQUENCE_NOT_CHECK). A publication carries no set: its reader (the site) cannot
     check, and the operator tool refuses before it publishes. The prefix's own sequences are
     never checked."""
@@ -585,7 +591,7 @@ def ordered(bundle: Bundle, scope: int | Scope | None = None
     sets = [s.get("set") for s in bundle.sequences if s["sequence_id"] in wanted]
     if "DESIGN" in sets:
         raise AdjudicationError("LISTED_SEQUENCE_IS_DESIGN")
-    if bundle.root is not None and any(x != "CHECK" for x in sets):
+    if bundle.carries_sets and any(x != "CHECK" for x in sets):
         raise AdjudicationError("LISTED_SEQUENCE_NOT_CHECK")
     shown = bundle.sequences if scope is None else [
         s for k, s in enumerate(bundle.sequences) if k < first or s["sequence_id"] in wanted]
@@ -1504,14 +1510,18 @@ def listed_hidden_with_readings(base: str | Path, bundle: Bundle, records: list[
                                 ) -> frozenset[str]:
     """The listed forms still hidden from the owner (``hidden_from_the_approver`` under the
     reviewers file's scope and owner) that carry a record of ANOTHER login (any but a marker):
-    what a freeze would put into its file and its counts. None without a reviewers file (no
-    list). A reviewers file that cannot be read refuses."""
+    what a freeze would put into its file and its counts. Without a reviewers file it cannot
+    tell what is hidden: none when the log holds no record (but markers), else refused
+    (FREEZE_WITHOUT_A_REVIEWERS_FILE). A reviewers file that cannot be read refuses."""
     path = Path(base).expanduser() / "reviewers.toml"
     try:
         reviewers = load_reviewers(path)
     except AdjudicationError as exc:
-        if exc.code == "NO_REVIEWERS_FILE":
-            return frozenset()
+        if exc.code == "NO_REVIEWERS_FILE" and not any(
+                r.get("phase") != SYSTEM_SHOWN for r in records):
+            return frozenset()  # nothing to reveal
+        if exc.code == "NO_REVIEWERS_FILE":  # it cannot tell what is hidden: closed
+            raise AdjudicationError("FREEZE_WITHOUT_A_REVIEWERS_FILE") from None
         raise
     owner = owner_reviewer(reviewers)
     hidden = hidden_from_the_approver(bundle, records, reviewers.scope, owner)
@@ -1526,7 +1536,10 @@ def freeze(base: str | Path, now: datetime | None = None, *,
     """Write the next ``versions/ground_truth_v<N>.jsonl`` and its manifest (never overwrites).
     Refused (FREEZE_WOULD_REVEAL_LISTED, nothing written) while a listed form hidden from the
     owner carries another login's record (``listed_hidden_with_readings``): the frozen file
-    and its counts would show them. ``reveal_listed``: the owner's explicit override."""
+    and its counts would show them; without a reviewers file while the log holds records
+    (FREEZE_WITHOUT_A_REVIEWERS_FILE). ``reveal_listed``: the owner's explicit override, which
+    the manifest records with the NUMBER of such forms (never which; None when it cannot be
+    told): ``reveal_listed`` and ``listed_forms_revealed``."""
     base = Path(base).expanduser()
     check_folders(base, media=True)
     bundle = load_bundle(base / "bundle", RESTRICTED)
@@ -1535,7 +1548,13 @@ def freeze(base: str | Path, now: datetime | None = None, *,
     log = read_annotations(base)
     if not log.ok:
         raise AdjudicationError("ANNOTATION_LOG_FAILS_VERIFICATION")
-    if not reveal_listed and listed_hidden_with_readings(base, bundle, log.records):
+    try:
+        revealed: int | None = len(listed_hidden_with_readings(base, bundle, log.records))
+    except AdjudicationError as exc:
+        if exc.code != "FREEZE_WITHOUT_A_REVIEWERS_FILE" or not reveal_listed:
+            raise
+        revealed = None  # overridden, and no reviewers file to tell how many
+    if revealed and not reveal_listed:
         raise AdjudicationError("FREEZE_WOULD_REVEAL_LISTED")
     rows = resolve(log.records, bundle)
     old = [r for r in rows if r["rubric"] != RUBRIC]  # 14.8: never in the /2 file
@@ -1555,6 +1574,7 @@ def freeze(base: str | Path, now: datetime | None = None, *,
                     "created_at": (now or datetime.now(UTC)).astimezone(UTC).isoformat(),
                     "annotation_log": {"count": log.count, "head_sha256": log.head},
                     **_counts([r for r in rows if r["rubric"] == RUBRIC], old),
+                    "reveal_listed": reveal_listed, "listed_forms_revealed": revealed,
                     "rubric1": {"file": old_name, "schema": GROUND_TRUTH_SCHEMA_1,
                                 "sha256": _sha(old_data) if old else None,
                                 "items": len(old)}}

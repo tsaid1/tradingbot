@@ -9,7 +9,9 @@ import re
 import pytest
 from hosted_pg import require_the_site
 
-require_the_site()  # before any import of the site's packages: else the module is skipped
+# FIRST, before any import of the site's packages: where they are missing this skips the
+# module; an import above it makes the module a collection ERROR that fails the core job.
+require_the_site()
 
 import psycopg
 from hosted_pg import dsn  # noqa: F401 - fixtures

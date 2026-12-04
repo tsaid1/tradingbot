@@ -13,7 +13,10 @@ with rubric-1 records only are written to the sibling ``ground_truth_v<N>.rubric
 ``ground_truth/1``), never to the ground_truth/2 file. While a form of a LISTED sequence that is
 still hidden from the owner on his approver page carries another reviewer's record, ``freeze``
 refuses (``FREEZE_WOULD_REVEAL_LISTED``) before it writes or prints anything else: the file and
-its counts by status would show those readings; ``--reveal-listed`` is the owner's override. ``verify`` checks the log's chain and every version against its manifest. Both print
+its counts by status would show those readings; so does a folder without a reviewers file whose
+log holds records (``FREEZE_WITHOUT_A_REVIEWERS_FILE``). ``--reveal-listed`` is the owner's
+override; the manifest records it (``reveal_listed``) with the NUMBER of such forms
+(``listed_forms_revealed``; never which). ``verify`` checks the log's chain and every version against its manifest. Both print
 counts, codes and file names only. ``repair-head`` repairs the head file of the annotation log
 (or, with ``--recommendations``, of the recommendations log beside
 ``TRADINGBOT_VOCAB_REVIEWER_EXPORT``) in exactly two situations: a crash between a line and its
