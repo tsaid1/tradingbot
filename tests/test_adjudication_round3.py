@@ -213,7 +213,7 @@ def test_only_check_sequences_may_be_listed(folder):
             A.ordered(with_set(value), scope)
     assert A.listed_by_set(with_set(None), scope) == (5, 0, 1, 0)  # still counted, first
     assert b.carries_sets  # the local bundle's sequences file names the sets
-    published = dataclasses.replace(b, carries_sets=False)  # a publication carries no set
+    published = dataclasses.replace(b, carries_sets=False, root=None)  # a publication's shape
     assert A.ordered(dataclasses.replace(published, sequences=[
         {**s, "set": None} for s in b.sequences]), scope)
     with pytest.raises(A.AdjudicationError, match="^LISTED_SEQUENCE_IS_DESIGN$"):

@@ -218,8 +218,10 @@ code that knows the key before the line is added: an older one refuses the whole
   read), and their records are left out of everything the page computes. The first
   `scope_sequences` sequences are as before, and so are the reviewer's page and the hosted site.
   The page offers no export and computes no freeze. `adjudication_freeze.py freeze` (the owner's)
-  refuses while a listed form hidden from him carries another login's record
-  (`FREEZE_WOULD_REVEAL_LISTED`, nothing written or counted), and without a reviewers file while
+  refuses while a form beyond the first `scope_sequences` sequences that he has not read after
+  the reveal carries another login's record, whatever the list is now (a form listed before a
+  lowering or a shortening counts; `FREEZE_WOULD_REVEAL_LISTED`, nothing written or counted), and
+  without a reviewers file while
   the log holds records (`FREEZE_WITHOUT_A_REVIEWERS_FILE`: it cannot tell what is hidden);
   `--reveal-listed` is his override, and the version's manifest records it: `reveal_listed` and
   `listed_forms_revealed`, the NUMBER of such forms (never which; null when it cannot be told).

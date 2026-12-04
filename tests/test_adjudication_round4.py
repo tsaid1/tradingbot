@@ -55,6 +55,30 @@ def test_a_bundle_carries_sets_by_its_sequences_file_whatever_built_it(folder):
     assert not published.carries_sets and A.ordered(published, scope)
 
 
+def test_a_local_folder_whose_sequences_name_no_set_refuses_every_listed_id(folder):
+    """Review reply_6 point 2: a sequences file with no ``set`` key on any row does not carry
+    sets, but a bundle LOADED FROM ITS FOLDER is the local one: every listed id is refused
+    (LISTED_SEQUENCE_NOT_CHECK), a DESIGN one included (its set reads as none). The same bytes
+    built as a publication's still pass."""
+    base, info = folder
+    path = base / "bundle" / "sequences.jsonl"
+    path.write_text("".join(json.dumps({k: v for k, v in json.loads(x).items() if k != "set"})
+                            + "\n" for x in path.read_text().splitlines()))
+    manifest = base / "bundle" / "manifest.json"
+    held = json.loads(manifest.read_text())
+    held["bundle_id"] = A.bundle_digest(base / "bundle")
+    manifest.write_text(json.dumps(held))
+    local = A.load_bundle(base / "bundle", A.RESTRICTED)
+    assert not local.carries_sets and local.root is not None
+    for listed in (info["listed"], ["scs04"]):  # CHECK ones, and a DESIGN one
+        with pytest.raises(A.AdjudicationError, match="^LISTED_SEQUENCE_NOT_CHECK$"):
+            A.ordered(local, A.scope_of(5, listed))
+    raw = [(base / "bundle" / n).read_bytes() for n in ("manifest.json", "sequences.jsonl",
+                                                         "items.jsonl")]
+    published = A.bundle_from_bytes(*raw, None, access=A.RESTRICTED)
+    assert A.ordered(published, A.scope_of(5, info["listed"]))  # a publication's shape: passes
+
+
 # ------------------------------------------------------------------ 2. the freeze, closed
 
 
@@ -76,6 +100,48 @@ def test_the_freeze_refuses_without_a_reviewers_file_while_the_log_holds_records
                    "adjudication_demo_bundle.py").write_demo(empty)
     os.remove(empty / "reviewers.toml")
     assert freeze("freeze", "--dir", empty)[0] == 0
+
+
+def test_the_freeze_refuses_after_a_lowering_while_readings_stay_hidden(folder):
+    """Review reply_6 point 3: the freeze's set is every form OUTSIDE the first
+    ``scope_sequences`` that the owner has not read after the reveal and that carries another
+    login's record, whatever the list is now. Its smallest case (the list pasted, REMOTE-1 reads
+    s06a, the list removed: the documented undo) and each clause."""
+    base, info = folder
+    path = base / "reviewers.toml"
+    original = path.read_text()
+
+    def unread() -> set:
+        return set(A.unread_beyond_the_prefix(base, A.load_bundle(base / "bundle", A.RESTRICTED),
+                                              A.read_annotations(base).records))
+
+    paste(base, info["listed"])
+    finish(base, ONE, "s06a")
+    path.write_text(original)  # the undo: the line removed
+    assert unread() == {"s06a"}
+    assert freeze("freeze", "--dir", base) == (2, "", "refused: FREEZE_WOULD_REVEAL_LISTED\n")
+    assert not (base / "versions").exists()
+    paste(base, [sid for sid in info["listed"] if sid != "scs06"])  # a shortened list
+    assert unread() == {"s06a"} and freeze("freeze", "--dir", base)[0] == 2
+    assert freeze("freeze", "--dir", base, "--reveal-listed")[0] == 0
+    manifest = json.loads((base / "versions" / "ground_truth_v1.manifest.json").read_text())
+    assert (manifest["reveal_listed"], manifest["listed_forms_revealed"]) == (True, 1)
+    # Another login's record only: the owner's own reading beyond the prefix is never a reason.
+    save_as(base, OWNER, "s22a", after=False)
+    assert unread() == {"s06a"}
+    # Read by the owner after the reveal: no longer hidden from him.
+    path.write_text(original)
+    paste(base, info["listed"])
+    save_as(base, OWNER, "s06a", after=False)
+    save_as(base, OWNER, "s06a", after=True)
+    path.write_text(original)
+    assert unread() == set() and freeze("freeze", "--dir", base)[0] == 0
+    # Outside the first N only: inside a larger first N the page shows the form to him.
+    path.write_text(original.replace("scope_sequences = 5", "scope_sequences = 6"))
+    finish(base, ONE, "s04a")  # the sixth sequence's form (an unlisted DESIGN one)
+    assert unread() == set()
+    path.write_text(original)
+    assert unread() == {"s04a"} and freeze("freeze", "--dir", base)[0] == 2
 
 
 # ------------------------------------------------------------------ 3. the override's mark

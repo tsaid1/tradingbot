@@ -10,9 +10,10 @@ verification, then writes the next ``versions/ground_truth_v<N>.jsonl`` (never o
 in docs/ADJUDICATION_WORKSPACE.md): per item the approver's accepted or amended reading, else the
 latest AFTER_REVEAL reading marked PROVISIONAL, with the INDEPENDENT reading beside it; items
 with rubric-1 records only are written to the sibling ``ground_truth_v<N>.rubric1.jsonl`` (schema
-``ground_truth/1``), never to the ground_truth/2 file. While a form of a LISTED sequence that is
-still hidden from the owner on his approver page carries another reviewer's record, ``freeze``
-refuses (``FREEZE_WOULD_REVEAL_LISTED``) before it writes or prints anything else: the file and
+``ground_truth/1``), never to the ground_truth/2 file. While a form beyond the first
+``scope_sequences`` sequences that the owner has not read after the reveal carries another
+reviewer's record (a listed form, or one listed before a lowering), ``freeze`` refuses
+(``FREEZE_WOULD_REVEAL_LISTED``) before it writes or prints anything else: the file and
 its counts by status would show those readings; so does a folder without a reviewers file whose
 log holds records (``FREEZE_WITHOUT_A_REVIEWERS_FILE``). ``--reveal-listed`` is the owner's
 override; the manifest records it (``reveal_listed``) with the NUMBER of such forms

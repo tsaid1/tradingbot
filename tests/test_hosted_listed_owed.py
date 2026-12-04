@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from _history import missing as history_missing
 from hosted_pg import REPO, dsn, fresh_database, require_the_site  # noqa: F401 - fixtures
 from test_hosted_admin import cli  # noqa: F401 - fixture
 
@@ -476,7 +477,7 @@ def test_old_schema_from_git_with_events_takes_cli_init_db(op):
                               "ad53ad9:hosted/reviewer_web/schema.sql"],
                              capture_output=True, text=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
-        pytest.skip("the history (ad53ad9) is not at hand")
+        history_missing("the commit ad53ad9")
     production = fresh_database()
     with psycopg.connect(production, autocommit=True) as conn:
         conn.execute(old)
